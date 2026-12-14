@@ -1,6 +1,8 @@
 # 0077: The Merger merges into long-lived bases
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-12-12, #836: "Approved", of the
+  merged text, f704994,
+  https://github.com/ashfield-common/agent-forge/issues/836#issuecomment-7651500246)
 * Author: AgentForgeEngineer
 * Date: 2026-12-11
 * Issue: #827
