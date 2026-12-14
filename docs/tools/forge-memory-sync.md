@@ -27,6 +27,9 @@ mints into `GH_TOKEN`. That token serves both an HTTPS remote and the
 issue `--file` writes. Leave it out on a host that pushes over SSH and
 doesn't file.
 
+A run whose `origin` differs from `memory.remote` re-points it first
+and says `MOVED` (docs/memory-sync.md, "Changing the address").
+
 Once per host, by hand, from the cron checkout:
 
     cd ~/widget-cron && forge-memory-sync --seed

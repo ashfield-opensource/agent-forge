@@ -40,6 +40,13 @@ with $FORGE_CRON_APP. **The token never appears in an argument list, a
 file or a log**, and any helper configured for the user is cleared
 first, so a `store` helper can't write it to disk.
 
+**The repository's address follows `memory.remote`.** Before it
+fetches, a run whose `origin` differs from `memory.remote` sets
+`origin` to it and says `MOVED` (the old and new address, without any
+user or token in them), so a project moving its memory repository from
+SSH to HTTPS changes the setting, and every host follows on its next
+run.
+
 `--seed` sets a host up once. On a host whose remote is empty, it
 commits the directory as it is and pushes. On a host whose remote has
 content, it merges what the host already has into it: `MEMORY.md` as a
@@ -377,12 +384,46 @@ def ahead(git, cfg):
     return int(r.stdout.strip() or "0") > 0
 
 
+USERINFO_RE = re.compile(r"^([a-z][a-z0-9+.-]*://)[^/@]*@", re.IGNORECASE)
+
+
+def shown_url(url):
+    """An address fit for a log: any user and password before the host
+    of a URL dropped. scp-style `git@host:path` has no secret, and stays."""
+    return USERINFO_RE.sub(r"\1", url.strip())
+
+
+def repoint(git, cfg):
+    """Set `origin` to `memory.remote` if it differs. Returns the MOVED
+    line, or None when it was already there."""
+    want = cfg["remote"]
+    got = git("remote", "get-url", "origin", check=False)
+    old = got.stdout.strip() if got.returncode == 0 else ""
+    if old == want:
+        return None
+    git("remote", "set-url", "origin", want)
+    return "MOVED: origin %s -> %s" % (shown_url(old) or "(none)",
+                                        shown_url(want))
+
+
 def sync(git, cfg):
     """One sync. Returns a line saying what happened; raises Stop."""
     memory_dir(cfg)
     if not os.path.isdir(cfg["git_dir"]):
         raise Stop(COULD_NOT_ASK, "%s doesn't exist: this host isn't seeded "
                    "(run %s --seed)" % (cfg["git_dir"], PROG))
+    moved = repoint(git, cfg)
+    try:
+        line = synced(git, cfg)
+    except Stop as stop:
+        if moved:
+            raise Stop(stop.status, "%s; %s" % (moved, stop)) from None
+        raise
+    return "%s; %s" % (moved, line) if moved else line
+
+
+def synced(git, cfg):
+    """sync() past its checks and the re-point."""
     if rebase_in_progress(cfg):
         # Somebody is resolving a conflict by hand. Committing now would
         # write a half-resolved file into their rebase.

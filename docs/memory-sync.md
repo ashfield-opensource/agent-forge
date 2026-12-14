@@ -92,6 +92,13 @@ Whatever the host's git uses for `memory.remote`, with two additions.
   cleared first, so no `store` helper can write the token to disk. The
   token appears in no argument list, file or log.
 
+**Changing the address.** Each run first sets the repository's
+`origin` to `memory.remote` if the two differ, and says `MOVED: origin
+<old> -> <new>`, with any user or token left out. To move from SSH to
+HTTPS, change `memory.remote` (and give the hosts `FORGE_CRON_APP`):
+each host follows on its next run. Keep `memory.ssh_key` until every
+host has said `MOVED`, then drop it.
+
 ## Reference
 
 ### Invocation

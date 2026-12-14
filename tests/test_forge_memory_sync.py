@@ -672,6 +672,67 @@ class Sync(FleetCase):
                              "trunk:MEMORY.md"), "- x\n")
 
 
+class Repoint(FleetCase):
+    """A host whose origin isn't memory.remote follows the setting, as a
+    project moving its memory repository from SSH to HTTPS needs."""
+
+    def set_origin(self, host, url):
+        git("--git-dir", self.fleet.git_dir(host), "remote", "set-url",
+            "origin", url)
+
+    def origin(self, host):
+        return git("--git-dir", self.fleet.git_dir(host), "remote",
+                   "get-url", "origin").strip()
+
+    def test_an_old_origin_is_repointed_and_said(self):
+        self.fleet.two_hosts()
+        self.set_origin("one", "git@example.com:owner/memory.git")
+        self.fleet.memory("one", {"new.md": "learned\n"})
+        status, out, err = self.fleet.run("one")
+        self.assertEqual(status, 0, err)
+        self.assertEqual(self.origin("one"), str(self.fleet.remote))
+        self.assertIn("MOVED: origin git@example.com:owner/memory.git -> %s"
+                      % self.fleet.remote, out)
+        self.assertEqual(self.fleet.remote_file("new.md"), "learned\n")
+
+    def test_an_origin_already_there_is_left_and_not_said(self):
+        self.fleet.two_hosts()
+        status, out, err = self.fleet.run("one")
+        self.assertEqual(status, 0, err)
+        self.assertNotIn("MOVED", out + err)
+        self.assertEqual(self.origin("one"), str(self.fleet.remote))
+
+    def test_the_moved_line_carries_no_user_or_token(self):
+        self.fleet.two_hosts()
+        self.set_origin("one", "https://x-access-token:s3cret@example.com/"
+                               "owner/memory.git")
+        status, out, err = self.fleet.run("one")
+        self.assertEqual(status, 0, err)
+        self.assertNotIn("s3cret", out + err)
+        self.assertNotIn("x-access-token", out + err)
+        self.assertIn("MOVED: origin https://example.com/owner/memory.git ->",
+                      out)
+
+    def test_a_stop_after_the_move_still_says_it(self):
+        self.fleet.two_hosts()
+        self.set_origin("one", "git@example.com:owner/memory.git")
+        status, _, err = self.fleet.run(
+            "one", run=failing("fetch", 128, "could not resolve host"))
+        self.assertEqual(status, 2)
+        self.assertIn("MOVED: origin git@example.com:owner/memory.git", err)
+        self.assertEqual(self.origin("one"), str(self.fleet.remote))
+
+    def test_shown_url_drops_user_and_password_only(self):
+        self.assertEqual(sync.shown_url("https://u:p@h.example/o/r.git\n"),
+                         "https://h.example/o/r.git")
+        self.assertEqual(sync.shown_url("ssh://git@h.example/o/r.git"),
+                         "ssh://h.example/o/r.git")
+        self.assertEqual(sync.shown_url("git@h.example:o/r.git"),
+                         "git@h.example:o/r.git")
+        self.assertEqual(sync.shown_url("/srv/memory.git"),
+                         "/srv/memory.git")
+
+
 class TheToken(FleetCase):
     SENTINEL = "ghs_sentinel_token_value"
 
