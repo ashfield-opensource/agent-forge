@@ -181,3 +181,58 @@ steps it names, over what the layer below changed.
 
 `docs/tools/forge-pr-check.md` and the `merge_only_from` docstring:
 the second parent's two kinds.
+
+## Amendment, 2026-12-14: a merge-only green counts for the second parent
+
+* Status: proposed (AgentForgeEngineer, for #848)
+
+The 2026-12-05 amendment doesn't count a merge-only green for the
+second parent, "so a stack can't climb on narrowed runs alone: each
+layer below was run in full at least once". When a stack's bottom
+layer takes a merge of `main`, its new head's green is merge-only, so
+the layer above runs in full; that green is its own, so the next layer
+is narrowed; and so on, every other layer. designs/0025's sixth
+amendment, which waits for the base's verdict before the Merger merges
+it up, saves only that half without this.
+
+### Change
+
+Test 2's second kind becomes: `verdicts.log` holds a green verdict for
+the second parent at any tier, merge-only included, that is not a
+batch's cover, with the steps' configuration digest of now.
+
+### Why the old reason still holds
+
+A merge-only head needs a green first parent (test 4), and a commit
+that isn't a clean merge never runs merge-only, so every merge-only
+green rests, through its first parents, on a run of every step over
+that layer's own commits, at the same digest: its own run, or a
+batch's that held it. A layer's own work therefore
+still gets a full run before anything is narrowed against it; what a
+merge-only green adds is only merges that git made. That is what
+"each layer below was run in full at least once" asked for. What
+changes is that the layer below's last merge, of `main` or of its own
+base, is checked by the named steps rather than by all of them, before
+the layer above is narrowed against it.
+
+### Risk, and watching it
+
+A fault that only the steps left out of `checks.merge_only.steps`
+catch, brought in by a merge into a lower layer, now reaches the
+layers above it without a full run of any of them. The train's run
+still catches it before anything merges, as it catches any escape
+from a merge-only run. `merge_only_escapes`, when built, counts such
+escapes, and a project that sees it climb adds steps to
+`merge_only.steps`, as before.
+
+### Tests
+
+- A clean merge onto a green first parent whose second parent's green
+  is merge-only is merge-only, with the note's kind `green head`.
+- The same with the second parent's green a batch's cover, or under
+  other steps' digest, is a normal run.
+
+### Docs
+
+`docs/tools/forge-pr-check.md`, and the `own_green` and
+`merge_only_from` docstrings.

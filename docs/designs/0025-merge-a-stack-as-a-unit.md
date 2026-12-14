@@ -470,3 +470,95 @@ have no switch.
 stacked: one read of the base head's statuses, and B's green as
 `merge.own_head_green` already reads it, plus each applying gated
 instance's verdicts.
+
+## Amendment (2026-12-14, sixth): bring a layer up to date after its base's check
+
+* Status: proposed (AgentForgeEngineer, for #848)
+
+**What goes wrong.** The fourth amendment's item 3 merges a base's
+head into the layer above as soon as the layer is behind. When a
+stack's bottom layer gets a new head, such as the Merger's merge of
+`main` into it, that runs up the stack one layer a tick, each merge
+seconds after the one below. designs/0067's 2026-12-05 amendment
+narrows the run of a clean merge onto a green head only when its
+second parent, here the layer below's new head, already has a green
+verdict on the check host. In the cascade it never has one yet, so
+every layer above the bottom runs the whole quick tier. One project, a
+ten-layer stack, 2026-12-14: one update of the bottom gave six new
+heads between it and the top, whose quick runs took 1047, 1765, 1324,
+1363, 1047 and 1247 s, all full. That project counts 8 CPU-hours per
+merge, 1.8 times its week's average, mostly from this. And a second
+update of the bottom while the cascade's runs are in flight starts
+the cascade again, so those runs were for nothing.
+
+**The change.** With `merge.stacks.restack_after_check` true, item 3
+waits for the check host's verdict on the base's head before it merges
+that head into the layer above:
+1. **No verdict yet.** While the base's head waits or runs on the check
+   host (its `state.json` `waiting`, or `running`, which counts
+   helper hosts), the layer is not pushed to. The log says
+   `STALE #N: behind #B; waiting for #B's check of <sha>`, once a
+   tick, and the record's `stale` lists a `WAIT`. Nothing is told:
+   the layer can't merge before its base anyway.
+2. **Green.** The merge is pushed as today, and its run can be
+   narrowed (designs/0067), since its second parent now has a green
+   verdict.
+3. **Red.** The merge is not pushed: the layer would only take on a
+   head that can't merge, and its run would be wasted. The base's next
+   head is merged up when it is green.
+4. **Unknown to the check host** (no verdict, and neither waiting nor
+   running there, such as a draft's head), or the check host's state
+   can't be read: pushed as today.
+
+A base that moves again while the layer waits just gives a newer head
+to wait for, so repeated updates of the bottom cost one run a layer,
+not one each. The rest of item 3 is unchanged: the merge still needs
+an approval that covers the layer's head, happens once per approval
+and head, skips a layer in the Merger's predictions, and says so on
+the pull request. Item 4, a conflict told at once, does not wait: a
+layer whose base's head conflicts with it is told as today, whatever
+that head's check says.
+
+**What it costs.** The cascade becomes serial: the top of an N-layer
+stack gets its new head after the runs of the N-1 layers below it, one
+after another, instead of runs that start together and compete for
+the same slots. An upper layer can't merge before the layers under it
+(designs/0068's reason for `checks.lower_layers_first`), so the stack's
+merge waits only as long as its slowest path through the check queue.
+Not replayed: the fourth amendment's replay found 194 merges with
+item 3's pushes and 191 without them, and this delays those pushes
+rather than dropping them, so it should lose less than that. A project
+turns it on to trade that for CPU; unset, nothing changes.
+
+**How much it saves.** Alone, about half of it. The 2026-12-05
+amendment doesn't count a merge-only green for a second parent, and a
+layer whose base's green was merge-only (the bottom, after a merge of
+`main`, or any layer narrowed in turn) still runs in full. So layers
+alternate: full, narrowed, full. designs/0067's amendment of
+2026-12-14 lets a merge-only green count, and then every layer is
+narrowed. Each can be approved without the other.
+
+**Not done.** The other way #848 offers, waiting until the layer is
+next to merge, is close to dropping item 3's pushes (`STALE_PUSH`
+false), which the replay above found loses merges.
+
+**Configuration.**
+
+```json
+"merge": {
+  "stacks": {"restack_after_check": true}
+}
+```
+
+The Merger then reads the check host's state (`--check-state`, as
+`merge.queued_stall_minutes` does).
+
+**Cost.** None beyond that read, which the Merger already makes with
+those settings.
+
+**Tests.** A behind layer whose base's head waits, or runs, is not
+pushed to and is logged as waiting; one whose base's head is green is
+pushed; red is not pushed, and the next green head is; a base head
+unknown to the check host, or no check state, is pushed as today; a
+conflicting layer is told at once regardless; with the setting unset,
+nothing changes.
