@@ -9993,10 +9993,25 @@ def prune_logs(state_dir, when):
 def own_green(state, sha):
     """Whether `sha` has a green verdict here from a run of its own, with
     the steps' digest of now: not a batch's cover, and not a merge-only
-    run (designs/0067, amendment of 2026-12-05)."""
+    run (designs/0067, amendment of 2026-12-05). A merge-only head's
+    second parent is judged by second_parent_green instead, which
+    counts a merge-only run (amendment of 2026-12-14)."""
     record = state["results"].get(sha) or {}
     return (record.get("ok") is True and not record.get("covered")
             and not record.get("merge_only")
+            and record.get("steps") == steps_digest())
+
+
+def second_parent_green(state, sha):
+    """Whether `sha` has a green verdict here that a merge-only head's
+    second parent may stand on (designs/0067, amendment of 2026-12-14):
+    a run of its own at any tier, merge-only included, with the steps'
+    digest of now, but not a batch's cover. A merge-only green needs a
+    green first parent, so it rests, through its first parents, on a
+    run of every step over that layer's own commits; it only adds
+    merges git made."""
+    record = state["results"].get(sha) or {}
+    return (record.get("ok") is True and not record.get("covered")
             and record.get("steps") == steps_digest())
 
 
@@ -10006,7 +10021,9 @@ def merge_only_from(wt, sha, state, run=sh):
     None). A merge-only head is a two-parent commit whose second parent
     is on the default branch (an ancestor of its remote ref) or, with
     the amendment of 2026-12-05, has a green verdict here of its own
-    (own_green: such as the head of the stack layer below), whose tree
+    (such as the head of the stack layer below; with the amendment of
+    2026-12-14 a merge-only one counts too, a batch's cover doesn't:
+    second_parent_green), whose tree
     is exactly `git merge-tree --write-tree` of its parents (no
     conflict resolved by hand), and whose first parent has a green
     verdict here, at any tier, taken with the steps' digest of now. The
@@ -10019,7 +10036,7 @@ def merge_only_from(wt, sha, state, run=sh):
     if run(["git", "-C", wt, "merge-base", "--is-ancestor", second,
             "refs/remotes/origin/" + MAIN]).returncode == 0:
         onto = "main"
-    elif own_green(state, second):
+    elif second_parent_green(state, second):
         onto = "green head"
     else:
         return None, ("its second parent is not on %s, and has no green "

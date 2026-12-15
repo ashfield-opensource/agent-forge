@@ -244,8 +244,10 @@ less `keep_ignored`), merged with the default branch's tip under
   steps (`steps[].pull_requests`), slow steps run only on the pull
   requests that can break them, last and within `scoped_minutes`.
 * With `merge_only`, a quick run of a head that only merges the
-  default branch cleanly onto a head already green here runs only the
-  steps `merge_only.steps` names, compared with that first parent
+  default branch, or a head green here such as the stack layer below's
+  (merge-only greens included), cleanly onto a head already green here
+  runs only the steps `merge_only.steps` names, compared with that
+  first parent
   ([A merge-only head](../config.md#a-merge-only-head)).
 * With `cache_limit`, the slot's caches are pruned as the run ends
   (`CACHE-PRUNED`, `CACHE-OVER-LIMIT`).

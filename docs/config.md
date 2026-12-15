@@ -1797,9 +1797,11 @@ meaning a normal quick run:
 2. its second parent is on the default branch (an ancestor of the
    remote's default branch), or has a green verdict here from a run of
    its own, such as the head of the stack layer below (designs/0067,
-   amendment of 2026-12-05): with today's steps digest, and neither a
-   batch's cover nor itself a merge-only run, so a stack can't climb on
-   narrowed runs alone;
+   amendments of 2026-12-05 and 2026-12-14): with today's steps digest,
+   at any tier, a merge-only run included, but not a batch's cover. A
+   merge-only green needs a green first parent, so it rests on a run of
+   every step over that layer's own commits; it only adds merges git
+   made;
 3. `git merge-tree --write-tree` of its parents succeeds and gives the
    head's own tree, so no conflict was resolved by hand;
 4. its first parent has a green verdict here, at any tier, taken with

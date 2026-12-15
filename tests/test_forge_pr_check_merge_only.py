@@ -130,8 +130,9 @@ class Recognise(unittest.TestCase):
 
 
 class GreenStackBase(unittest.TestCase):
-    """The amendment of 2026-12-05: a second parent not on the default
-    branch counts when it has a green verdict here of its own."""
+    """The amendments of 2026-12-05 and 2026-12-14: a second parent not
+    on the default branch counts when it has a green verdict here of its
+    own, merge-only included, and not a batch's cover."""
 
     def setUp(self):
         merge_only_on(self)
@@ -154,10 +155,22 @@ class GreenStackBase(unittest.TestCase):
         for second in (None,                                   # unchecked
                        verdict(pr=6, ok=False),                # red
                        verdict(pr=6, steps="0" * 16),          # other steps
-                       verdict(pr=6, merge_only={"from": SHA_B,
-                                                 "steps": []}),  # narrowed
                        verdict(pr=6, covered=SHA_B)):          # a cover
             self.assertEqual(self.check(second), (None, why, None), second)
+
+    def test_a_merge_only_green_counts_for_the_second_parent(self):
+        # The amendment of 2026-12-14: the layer below's merge of `main`
+        # was itself narrowed, and the layer above is narrowed on it.
+        second = verdict(pr=6, tier="quick", merge_only={
+            "from": SHA_B, "steps": ["fmt-check"], "onto": "main"})
+        self.assertEqual(self.check(second), (FIRST, None, "green head"))
+
+    def test_own_green_still_leaves_out_a_merge_only_run(self):
+        state = empty()
+        state["results"][SECOND] = verdict(pr=6, merge_only={
+            "from": SHA_B, "steps": []})
+        self.assertFalse(pc.own_green(state, SECOND))
+        self.assertTrue(pc.second_parent_green(state, SECOND))
 
     def test_the_other_tests_still_apply(self):
         self.assertEqual(self.check(verdict(pr=6), conflict=True),
