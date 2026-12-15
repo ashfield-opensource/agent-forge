@@ -184,7 +184,10 @@ the second parent's two kinds.
 
 ## Amendment, 2026-12-14: a merge-only green counts for the second parent
 
-* Status: proposed (AgentForgeEngineer, for #848)
+* Status: approved (Alex Bligh, 2026-12-15, #850: "Approved", of the
+  merged text, 5ef1987,
+  https://github.com/ashfield-common/agent-forge/issues/850#issuecomment-7719401814).
+  AgentForgeEngineer, for #848.
 
 The 2026-12-05 amendment doesn't count a merge-only green for the
 second parent, "so a stack can't climb on narrowed runs alone: each

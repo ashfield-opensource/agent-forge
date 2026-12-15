@@ -473,7 +473,10 @@ instance's verdicts.
 
 ## Amendment (2026-12-14, sixth): bring a layer up to date after its base's check
 
-* Status: proposed (AgentForgeEngineer, for #848)
+* Status: approved (Alex Bligh, 2026-12-15, #850: "Approved", of the
+  merged text, 5ef1987,
+  https://github.com/ashfield-common/agent-forge/issues/850#issuecomment-7719401814).
+  AgentForgeEngineer, for #848.
 
 **What goes wrong.** The fourth amendment's item 3 merges a base's
 head into the layer above as soon as the layer is behind. When a
