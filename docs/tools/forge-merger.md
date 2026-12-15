@@ -474,6 +474,10 @@ new review is needed. A layer whose base was merged by hand on GitHub
 is found too (`merged-elsewhere.json`). `wait_hours` lets a layer not
 yet ready stay in its stack;
 `predict_restacked` predicts a layer as it will be restacked.
+`restack_after_check` merges an open base's head into a layer behind
+it only once the build check has that head green (`STALE #N: behind
+#B; waiting for #B's check of <sha>`), so the layer's run can be
+narrowed.
 
 ### What each tick prints and records
 

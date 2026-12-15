@@ -906,9 +906,11 @@ anyone with push access can rewrite.
 
 ### `merge.stacks`
 
-`{"max_run": N, "wait_hours": H, "predict_restacked": B}` (`max_run`
-default 0, no limit; designs/0025; `wait_hours` default none,
-designs/0033; `predict_restacked` default false, designs/0042). A pull request
+`{"max_run": N, "wait_hours": H, "predict_restacked": B,
+"restack_after_check": B}` (`max_run` default 0, no limit;
+designs/0025; `wait_hours` default none, designs/0033;
+`predict_restacked` default false, designs/0042; `restack_after_check`
+default false, designs/0025, sixth amendment). A pull request
 built on another open one is stacked on it, and held as `stacked on #Q`
 rather than as based on another branch, so it can be reviewed and
 approved while it waits. Stacks are checked against commits
@@ -923,6 +925,18 @@ the paths.
 If the merge is clean and an approval covers its head, the Merger
 merges that head into it itself, once per approval and head. Without
 an approval it is told once.
+With `restack_after_check: true`, that merge waits for the build
+check's verdict on the base's head, read from its state on this host
+(`--check-state`): while the head waits or runs there, the layer isn't
+pushed to (`STALE #N: behind #B; waiting for #B's check of <sha>`, a
+`WAIT` in the record's `stale`, each tick); when it is green, the merge
+is made, and the layer's run can be narrowed
+([A merge-only head](#a-merge-only-head)); while it is red, it isn't,
+and the base's next green head is. A head the check has no word on,
+or no state read, is merged as without it. A conflict is still told at
+once. So a stack's layers are brought up to date one after another,
+each after the run below it, rather than together, and a base that
+moves again costs each layer one run. Off by default.
 A layer GitHub has on the default branch that holds its base's head,
 and is otherwise ready (approved, green), while the base is red on a
 gate the layer is green on or isn't subject to, can never merge: both

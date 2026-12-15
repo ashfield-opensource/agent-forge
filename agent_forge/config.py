@@ -176,7 +176,8 @@ SAID_SINCE = {"author": bool, "approvals": bool, "quiet": list}
 BLOCKED_BY = ("body", "everywhere")
 RIGHT_OF_WAY = {"after_conflicts": int, "minutes": int, "while_eligible": bool}
 AGE_FIRST = {"after_minutes": int}
-STACKS = {"max_run": int, "wait_hours": int, "predict_restacked": bool}
+STACKS = {"max_run": int, "wait_hours": int, "predict_restacked": bool,
+          "restack_after_check": bool}
 TEST_AHEAD = {"depth": int, "max_age_hours": int, "spare_slots_only": bool,
               "batch": int, "stacks": bool, "batches": int,
               "fixed_order": bool, "hand_back_red_suspect": bool,

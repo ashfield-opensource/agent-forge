@@ -10268,6 +10268,108 @@ class Stacks(RepoCase):
         self.assertFalse([w for w in self.github.writes
                           if "/issues/6/" in w[1] or "/merges" in w[1]])
 
+    def after_check(self):
+        """merge.stacks.restack_after_check on for one test."""
+        m.configure(project(stacks={"restack_after_check": True}))
+
+    def pushed(self):
+        return [w for w in self.github.writes if w[1].endswith("/merges")]
+
+    def test_restack_after_check_waits_while_the_base_is_checked(self):
+        # designs/0025, sixth amendment: #5's head waits, or runs, on the
+        # build check, so #6 isn't pushed to and nothing is recorded as
+        # tried; it is said once a tick.
+        self.after_check()
+        self.stale_but_clean()
+        for minutes, state in enumerate((
+                {"waiting": {self.lower: {"pr": 5}}, "results": {}},
+                {"waiting": {}, "running": [{"pr": 5, "sha": self.lower}],
+                 "results": {}})):
+            record, lines = self.tick([self.bottom(), self.layer()],
+                                      minutes=minutes, check_state=state)
+            self.assertEqual([(d["action"], d["pr"], d["check"])
+                              for d in record["stale"]],
+                             [("WAIT", 6, "waiting")])
+            self.assertFalse(self.pushed())
+            self.assertIn("STALE #6: behind #5; waiting for #5's check of %s"
+                          % self.lower[:12], lines)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.state, m.STALE_RESTACKED_FILE)))
+        # Green: pushed, as without the setting.
+        record, _ = self.tick([self.bottom(), self.layer()], minutes=3,
+                              check_state={"results": {self.lower: {
+                                  "ok": True}}})
+        self.assertEqual([(d["action"], d.get("result"))
+                          for d in record["stale"]], [("RESTACK", "done")])
+        self.assertEqual(self.pushed()[0][2]["head"], self.lower)
+
+    def test_restack_after_check_skips_a_red_base_head(self):
+        self.after_check()
+        self.stale_but_clean()
+        record, lines = self.tick([self.bottom(), self.layer()],
+                                  check_state={"results": {self.lower: {
+                                      "ok": False}}})
+        self.assertEqual([(d["action"], d["check"]) for d in record["stale"]],
+                         [("WAIT", "red")])
+        self.assertFalse(self.pushed())
+        self.assertIn("STALE #6: behind #5; #5's head %s is red, so it waits "
+                      "for a green one" % self.lower[:12], lines)
+        # #5's next head, green, is merged up.
+        self.repo.branch("feature", "feature")
+        self.lower = self.repo.commit("v.txt", "lower fixed\n", "fix")
+        self.repo.publish_pr(5, self.lower)
+        record, _ = self.tick([self.bottom(), self.layer()], minutes=1,
+                              check_state={"results": {self.lower: {
+                                  "ok": True}}})
+        self.assertEqual([(d["action"], d["below"], d.get("result"))
+                          for d in record["stale"]],
+                         [("RESTACK", self.lower, "done")])
+
+    def test_restack_after_check_pushes_a_head_the_check_has_no_word_on(
+            self):
+        # Unknown to the build check, or no state read: as without it.
+        self.after_check()
+        self.stale_but_clean()
+        for minutes, state in enumerate(({"results": {}}, None)):
+            with self.subTest(state=state):
+                record, _ = self.tick([self.bottom(), self.layer()],
+                                      minutes=minutes, check_state=state)
+                self.assertEqual([(d["action"], d.get("result"))
+                                  for d in record["stale"]],
+                                 [("RESTACK", "done")])
+                os.remove(os.path.join(self.state, m.STALE_RESTACKED_FILE))
+
+    def test_restack_after_check_unset_does_not_wait(self):
+        self.stale_but_clean()
+        record, _ = self.tick([self.bottom(), self.layer()], check_state={
+            "waiting": {self.lower: {"pr": 5}}, "results": {}})
+        self.assertEqual([(d["action"], d.get("result"))
+                          for d in record["stale"]], [("RESTACK", "done")])
+
+    def test_restack_after_check_still_tells_a_conflict_at_once(self):
+        self.after_check()
+        self.repo.branch("feature", "feature")
+        self.lower = self.repo.commit("u.txt", "lower's u\n", "lower u.txt")
+        self.repo.publish_pr(5, self.lower)
+        record, _ = self.tick([self.bottom(), self.layer()], check_state={
+            "waiting": {self.lower: {"pr": 5}}, "results": {}})
+        self.assertEqual([(d["action"], d.get("kind"), d.get("result"))
+                          for d in record["stale"]],
+                         [("NOTICE", "conflict", "done")])
+
+    def test_base_check(self):
+        sha = "a" * 40
+        self.assertIsNone(m.base_check(None, sha))
+        self.assertIsNone(m.base_check({"results": {}}, sha))
+        self.assertEqual(m.base_check({"waiting": {sha: {}}, "results": {
+            sha: {"ok": True}}}, sha), "waiting")
+        self.assertEqual(m.base_check({"running": [{"sha": sha}]}, sha),
+                         "waiting")
+        self.assertEqual(m.base_check({"results": {sha: {"ok": True}}}, sha),
+                         "green")
+        self.assertEqual(m.base_check({"results": {sha: {"ok": False}}},
+                                      sha), "red")
+
     def test_a_layer_in_the_mergers_predictions_is_not_pushed_to(self):
         self.stale_but_clean()
         os.makedirs(self.state, exist_ok=True)

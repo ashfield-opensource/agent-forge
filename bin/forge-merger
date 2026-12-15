@@ -1353,6 +1353,10 @@ TRAINS_DRY_FILE = "trains-dry.json"
 # restacked is predicted, and checked early, as the Merger will restack
 # it, not as its head merges plainly.
 PREDICT_RESTACKED = False
+# merge.stacks.restack_after_check (designs/0025, sixth amendment): a
+# layer behind its open base is brought up to date only once the build
+# check has a green verdict on the base's head.
+RESTACK_AFTER_CHECK = False
 # What the build check's status says of a head its batch covered.
 COVERED_TEXT = "covered by batch"
 # designs/0035, second amendment: a red batch's members, kept until the
@@ -1778,6 +1782,7 @@ def configure(project):
     global QUEUED_STALL_AFTER, READ_AS, AHEAD_STACKS, AHEAD_BATCHES, \
         SEARCH_CUTS, WINDOW, WAIT_RUNS
     global AGE_FIRST, PREDICT_RESTACKED, ONCE_PER_HEAD, ROW_WHILE_ELIGIBLE
+    global RESTACK_AFTER_CHECK
     global RERUN_RED_SUSPECT
     global FIXED_ORDER, GREEN_BATCH_FIRST, RED_SUSPECT_OUT, UNSTABLE_AFTER
     global UNSTABLE_BATCHES, TELL_BOARDED, AREAS, AREA_IGNORE, AREA_TELL
@@ -1942,6 +1947,8 @@ def configure(project):
                         and (ahead or {}).get("blocked_by") is True)
     PREDICT_RESTACKED = (STACKS and TEST_AHEAD
                          and stacks.get("predict_restacked") is True)
+    RESTACK_AFTER_CHECK = (STACKS
+                           and stacks.get("restack_after_check") is True)
     UNION = union.globs(merge)
     rules = merge.get("resolve", ())
     BOARD_UNREVIEWED = False
@@ -11301,8 +11308,28 @@ def main_conflicts(state_dir, repo, prs, candidates, said, github, live,
     return done
 
 
+def base_check(check_state, sha):
+    """designs/0025, sixth amendment: what the build check (its
+    state.json, `check_state`) says of the base's head `sha`:
+    "waiting" while it waits or runs there (`running` counts helper
+    hosts), "green" or "red" for its verdict, or None when the check
+    has no word on it, or no state could be read."""
+    if check_state is None:
+        return None
+    if sha in (check_state.get("waiting") or {}) or any(
+            isinstance(r, dict) and r.get("sha") == sha
+            for r in check_state.get("running") or ()):
+        return "waiting"
+    r = (check_state.get("results") or {}).get(sha)
+    if isinstance(r, dict) and r.get("ok") is True:
+        return "green"
+    if isinstance(r, dict) and r.get("ok") is False:
+        return "red"
+    return None
+
+
 def stale_layers(state_dir, repo, prs, graph, said, github, live, held,
-                 when, out, run=sh):
+                 when, out, run=sh, check_state=None):
     """designs/0025, amendment of 2026-11-11: act on each layer that is
     behind its base (`graph`), at most one write a layer a tick.
 
@@ -11321,7 +11348,13 @@ def stale_layers(state_dir, repo, prs, graph, said, github, live, held,
     the Merger's predictions (ahead.json) is left alone: its prediction
     already merged the base's head, and a push would move it. The layers
     above follow on later ticks, each once the one below it is up to
-    date. Returns the decisions, for the record."""
+    date. With merge.stacks.restack_after_check (sixth amendment), that
+    merge waits while the base's head waits or runs on the build check
+    (`check_state`, base_check), and is not made while it is red there,
+    so the layer's run can be narrowed (designs/0067) and a base that
+    moves again costs one run, not two; a head the check has no word
+    on is merged as without it. Returns the decisions, for the
+    record."""
     by_number = {pr["number"]: pr for pr in prs}
     ahead = load_json(os.path.join(state_dir, "ahead.json"), {})
     predicted = {e.get("pr") for e in (ahead or {}).get("entries") or ()
@@ -11400,6 +11433,18 @@ def stale_layers(state_dir, repo, prs, graph, said, github, live, held,
                 if ok:
                     notices[str(n)] = dict(key, at=iso(when))
             done.append(decision)
+            continue
+        verdict = base_check(check_state, base_head) \
+            if RESTACK_AFTER_CHECK else None
+        if verdict in ("waiting", "red"):
+            done.append({"action": "WAIT", "pr": n, "head": pr["headRefOid"],
+                         "after": node["base"], "below": base_head,
+                         "check": verdict})
+            out("STALE #%d: behind #%d; %s" % (
+                n, node["base"], "waiting for #%d's check of %s" % (
+                    node["base"], short(base_head)) if verdict == "waiting"
+                else "#%d's head %s is red, so it waits for a green one" % (
+                    node["base"], short(base_head))))
             continue
         decision = {"action": "RESTACK", "pr": n, "head": pr["headRefOid"],
                     "after": node["base"], "below": base_head,
@@ -11865,7 +11910,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         stale = base_mismatches(state_dir, prs, differ, github, live, when,
                                 out) + stale_layers(
             state_dir, repo, prs, graph, said, github, live, held, when, out,
-            run) + stack_deadlocks(
+            run, check_state) + stack_deadlocks(
             state_dir, repo, prs, graph, differ, open_numbers, github, live,
             when, out, main_tip, check_state, run)
         if live and any(d["action"] == "HAND-BACK" for d in stale):
@@ -13872,7 +13917,8 @@ def main(argv=None, run=sh, out=print, environ=None, mint=mint,
         if (RESOLVE or UNION or STACKS or TRAIN_MERGE) and not args.dry_run:
             RESOLVE_IDENTITY = identity(project, ACT_AS)
         check_state = None
-        if QUEUED_STALL_AFTER is not None or AHEAD_BATCH > 1:
+        if QUEUED_STALL_AFTER is not None or AHEAD_BATCH > 1 \
+                or RESTACK_AFTER_CHECK:
             check_state = load_check_state(
                 os.path.expanduser(args.check_state) if args.check_state
                 else locks.state_dir(project.name, "pr-check", environ))

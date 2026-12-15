@@ -834,6 +834,15 @@ class Check(unittest.TestCase):
         self.assertEqual(self.problems(merge={"stacks": True}),
                          ["merge.stacks must be an object"])
 
+    def test_merge_stacks_restack_after_check(self):
+        # designs/0025, sixth amendment.
+        for value in (True, False):
+            self.assertEqual(self.problems(merge={"stacks": {
+                "restack_after_check": value}}), [])
+        self.assertEqual(self.problems(merge={"stacks": {
+            "restack_after_check": "yes"}}),
+            ["merge.stacks.restack_after_check must be true or false"])
+
     def test_merge_stacks_predict_restacked(self):
         # designs/0042: it changes only the predictions.
         self.assertEqual(self.problems(merge={"stacks": {
