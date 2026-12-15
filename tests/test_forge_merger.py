@@ -2729,6 +2729,207 @@ STALE = ("gh: expected head sha didn\u2019t match current head ref. (HTTP 422)\n
          '#update-a-pull-request-branch","status":"422"}')
 
 
+class ListedBases(RepoCase):
+    """merge.bases (designs/0077): a pull request on a listed base goes
+    through the same rules as one on the default branch, asked of its
+    own base, and merges into it."""
+
+    # Tick's helpers, without running its tests again.
+    item, tick, other_pr = Decide.item, Tick.tick, Tick.other_pr
+
+    def setUp(self):
+        super().setUp()
+        self.advance_main()
+        self.head = self.repo.merge("origin/main")
+        self.repo.publish_pr(5, self.head)
+        m.configure(project(bases=["deploy-*"]))
+        self.addCleanup(m.configure, project())
+        self.repo.branch("deploy-a", "origin/main")
+        self.repo.commit("d.txt", "deploy\n", "deploy")
+        self.repo.push("deploy-a")
+        self.repo.branch("fa", "origin/deploy-a")
+        self.fa = self.repo.commit("fa.txt", "fa\n", "fa")
+        self.repo.publish_pr(7, self.fa)
+        self.repo.branch("feature", "feature")
+
+    def base_tip(self):
+        return run_git(self.repo.path, "rev-parse",
+                       "refs/remotes/origin/deploy-a")
+
+    def listed(self, head=None, approved=None, created=T1):
+        return pr(7, created, base="deploy-a", head=head or self.fa,
+                  reviews=[review(REVIEWER, oid=approved or self.fa)])
+
+    def advance_base(self, name="d2.txt", text="deploy moved\n"):
+        self.repo.branch("deploy-a", "deploy-a")
+        self.repo.commit(name, text, "deploy " + name)
+        self.repo.push("deploy-a")
+        self.repo.branch("fa", "fa")
+
+    def decide_listed(self, head=None, approved=None, run=None,
+                      conclusions=("success",)):
+        item = self.listed(head, approved)
+        if head:
+            self.repo.publish_pr(7, head)
+        self.github = FakeGitHub(answers(conclusions))
+        return m.decide(item, m.approval_of(item), self.repo.path,
+                        self.base_tip(), self.github, {},
+                        run or tools_run(), base="deploy-a")
+
+    # eligible
+
+    def test_a_pull_request_on_a_listed_base_isnt_held_for_its_base(self):
+        self.assertIsNotNone(m.eligible(self.listed(), set())[0])
+        approval, why = m.eligible(pr(base="other"), set())
+        self.assertEqual((approval, why), (None, "based on other, not main"))
+
+    def test_another_pull_requests_branch_is_stacked_even_under_a_star(self):
+        for bases in (["deploy-*"], ["*"]):
+            m.configure(project(bases=bases))
+            approval, why = m.eligible(self.listed(), set(),
+                                       stacked={"deploy-a": 9})
+            self.assertEqual(why, "based on deploy-a, not main", bases)
+
+    def test_hold_labels_and_blocked_by_still_hold_it(self):
+        m.configure(project(bases=["deploy-*"], hold_labels=["Hold"]))
+        self.assertIsNone(m.eligible(labelled(self.listed(), "Hold"),
+                                     set())[0])
+        item = dict(self.listed(), body="Blocked-by: #3")
+        self.assertIn("Blocked-by: #3", m.eligible(item, {3})[1])
+
+    def test_a_change_of_base_after_the_approval_goes_to_the_reviewer(self):
+        for new in ("deploy-b", "main"):
+            item = self.listed()
+            item["timelineItems"] = {"nodes": [{
+                "createdAt": T2, "actor": {"login": AUTHOR},
+                "previousRefName": "deploy-a", "currentRefName": new}]}
+            item["baseRefName"] = new
+            approval, why = m.eligible(item, set())
+            self.assertEqual(why, "change of base from `deploy-a` to `%s` "
+                             "by %s at %s, after the approval"
+                             % (new, AUTHOR, T2))
+            item["reviews"] = [review(REVIEWER, at=T3, oid=self.fa)]
+            self.assertIsNotNone(m.eligible(item, set())[0], new)
+
+    # decide
+
+    def test_green_and_up_to_date_with_its_base_merges(self):
+        self.assertEqual(self.decide_listed(), {"action": "MERGE"})
+
+    def test_behind_its_base_is_updated(self):
+        self.advance_base()
+        self.assertEqual(self.decide_listed(), {"action": "UPDATE"})
+
+    def test_a_conflict_with_its_base_goes_to_the_author_naming_it(self):
+        self.advance_base("fa.txt", "the base's own line\n")
+        self.assertEqual(self.decide_listed(), {
+            "action": "HAND-BACK", "to": "author",
+            "reason": m.BASE_CONFLICT_REASON % "deploy-a",
+            "detail": "It conflicts in `fa.txt`."})
+
+    def test_a_head_already_in_its_base_is_skipped_as_landed(self):
+        self.repo.branch("deploy-a", "deploy-a")
+        self.repo.merge(self.fa)
+        self.repo.push("deploy-a")
+        self.assertEqual(self.decide_listed(), {
+            "action": "SKIP", "reason": m.LANDED_REASON % "deploy-a"})
+
+    def test_an_approval_covers_a_clean_merge_of_its_base(self):
+        self.advance_base()
+        head = self.repo.merge("origin/deploy-a")
+        self.assertEqual(self.decide_listed(head, self.fa),
+                         {"action": "MERGE"})
+
+    def test_a_merge_of_its_base_with_a_change_of_its_own_is_not(self):
+        self.advance_base()
+        run_git(self.repo.path, "merge", "-q", "--no-ff", "--no-commit",
+                "origin/deploy-a")
+        with open(os.path.join(self.repo.path, "fa.txt"), "w") as handle:
+            handle.write("slipped in\n")
+        run_git(self.repo.path, "add", "fa.txt")
+        run_git(self.repo.path, "commit", "-q", "-m", "merge")
+        head = run_git(self.repo.path, "rev-parse", "HEAD")
+        got = self.decide_listed(head, self.fa)
+        self.assertEqual((got["action"], got["to"]), ("HAND-BACK", "Reviewer"))
+
+    def test_a_merge_of_the_default_branch_is_new_code(self):
+        self.advance_main("m9.txt")
+        self.repo.branch("fa", "fa")
+        head = self.repo.merge("origin/main")
+        got = self.decide_listed(head, self.fa)
+        self.assertEqual((got["action"], got["to"]), ("HAND-BACK", "Reviewer"))
+
+    def test_a_gates_base_is_the_listed_bases_tip(self):
+        asked = []
+        passthrough = tools_run()
+
+        def run(args, cwd=None, env=None):
+            if os.path.basename(args[0]) == "forge-commit-identity":
+                asked.append(args[1])
+            return passthrough(args, cwd, env)
+        self.decide_listed(run=run)
+        self.assertEqual(asked, ["%s..%s" % (self.base_tip(), self.fa)])
+
+    # tick
+
+    def test_it_merges_into_its_base_and_isnt_retargeted(self):
+        record, _ = self.tick([self.listed()], live=True)
+        self.assertEqual([(d["pr"], d["action"], d.get("base"))
+                          for d in record["decisions"]],
+                         [(7, "MERGE", "deploy-a")])
+        self.assertIn(("PUT", SLUG + "/pulls/7/merge"),
+                      [w[:2] for w in self.github.writes])
+        self.assertNotIn("PATCH", [w[0] for w in self.github.writes])
+        self.assertEqual(record["bases"], {"7": "deploy-a"})
+        self.assertEqual(m.load_json(os.path.join(
+            self.state, "next.json"), {}).get("base"), "deploy-a")
+
+    def test_its_update_says_it_merged_its_base(self):
+        self.advance_base()
+        record, _ = self.tick([self.listed()], live=True)
+        self.assertEqual(record["decisions"][0]["action"], "UPDATE")
+        notes = [w[2]["body"] for w in self.github.writes
+                 if w[1].endswith("/comments")]
+        self.assertTrue(notes[0].startswith("Merged `deploy-a` into this"),
+                        notes)
+
+    def test_a_conflict_hand_back_says_to_merge_its_base(self):
+        self.advance_base("fa.txt", "the base's own line\n")
+        self.tick([self.listed()], live=True)
+        body = [w[2]["body"] for w in self.github.writes
+                if w[1].endswith("/comments")][0]
+        self.assertIn("it conflicts with deploy-a", body)
+        self.assertIn("Merge `deploy-a` into the branch", body)
+
+    def test_a_red_default_branch_neither_holds_it_nor_puts_it_first(self):
+        state = {"main_red": {"issue": 99}, "results": {self.fa: {
+            "ok": False, "base_red": True, "base": "b" * 40}}}
+        with mock.patch.object(m, "head_base_red", return_value=["test"]):
+            record, _ = self.tick([self.listed()], conclusions=("failure",),
+                                  check_state=state)
+        self.assertEqual(record["decisions"][0]["action"], "HAND-BACK")
+        with mock.patch.object(m, "MAIN_RED_FIXES", frozenset({7})):
+            record, _ = self.tick([self.listed(created=T2), self.other_pr()])
+        self.assertEqual(record["queue"], [6, 7])
+
+    def test_a_base_that_cant_be_fetched_holds_it(self):
+        passthrough = tools_run()
+
+        def run(args, cwd=None, env=None):
+            if "fetch" in args and any("deploy-a" in a for a in args):
+                return subprocess.CompletedProcess(args, 1, "", "gone")
+            return passthrough(args, cwd, env)
+        record, _ = self.tick([self.listed()], run=run)
+        self.assertEqual(record["held"]["7"], m.BASE_FETCH_REASON
+                         % "deploy-a")
+
+    def test_unset_nothing_changes(self):
+        m.configure(project())
+        record, _ = self.tick([self.listed()])
+        self.assertEqual(record["held"]["7"], "based on deploy-a, not main")
+        self.assertNotIn("bases", record)
+
+
 class LostHeadText(unittest.TestCase):
     def test_either_apostrophe_is_a_lost_head(self):
         self.assertTrue(m.LOST_HEAD_RE.search(STALE))

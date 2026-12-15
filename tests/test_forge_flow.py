@@ -742,6 +742,17 @@ class StacksAndTrains(Base):
         html = tool.stacks_html({"stacks": flow.stacks(), "singles": got})
         self.assertIn("Not stacked</b> (2)", html)
 
+    def test_a_pull_request_on_a_listed_base_names_it(self):
+        # designs/0077: the Merger's record says which base each is on.
+        last = rec("10:40:00", [20, 60], [d("WAIT", 20)])
+        last["bases"] = {"60": "deploy-a"}
+        flow = self.flow(records=RECORDS[:-1] + [last])
+        got = flow.singles()
+        self.assertEqual([(o["pr"], o.get("base")) for o in got],
+                         [(20, None), (60, "deploy-a")])
+        html = tool.stacks_html({"stacks": [], "singles": got})
+        self.assertIn("&rarr; <code>deploy-a</code>", html)
+
     def test_a_loop_in_the_holds_does_not_hang(self):
         held = {"21": "stacked on #20", "20": "stacked on #21"}
         self.assertEqual(self.flow(records=self.last(held=held)).stacks(),

@@ -122,7 +122,8 @@ The configuration is always the checkout's own
 
 A pull request is a candidate when all of these hold:
 
-* it is not a draft, and is based on the default branch (or, with
+* it is not a draft, and is based on the default branch, or on a
+  listed long-lived base (see below) (or, with
   [`merge.stacks`](../config.md#mergestacks), on another open pull
   request's head branch: it is then held as `stacked on #Q`);
 * it carries no [`merge.hold_labels`](../config.md#mergehold_labels)
@@ -440,6 +441,24 @@ The pull requests that fix a red default branch, and whether a red is
 only the default branch's, come from the build check's state. That is
 read only with `merge.queued_stall_minutes` or `test_ahead.batch`
 above 1.
+
+### Long-lived bases
+
+With [`merge.bases`](../config.md#mergebases)
+([designs/0077](../designs/0077-merge-into-long-lived-bases.md)), a
+pull request whose base is a listed branch beside the default branch,
+such as one per deployment target, is the Merger's as one on the
+default branch is, judged against its own base. Its approval covers
+only clean merges of that base, and a change of base after the
+approval, to another listed base or to the default branch, sends it
+back to the reviewer, naming both bases, as above. It is updated from
+its base, handed back for a conflict with it, skipped as landed when
+its head is already in it, gated with `{base}` its tip, and merged
+into it, never retargeted. The default branch's red tip doesn't hold
+it or put it first. It merges on its own, never in a batch or train:
+the settings for those are refused with `merge.bases`. The queue is
+one queue; a merge into one base makes nothing on another base, or on
+the default branch, behind.
 
 ### Stacks
 

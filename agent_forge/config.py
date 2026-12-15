@@ -146,7 +146,8 @@ MERGE = {"merger": str, "ci_workflow": str, "gate": list,
          "resolve_slot_minutes": (int, float), "resolve_slot_on": str,
          "mode": str, "code_owner_ask": dict, "code_owner_sequence": bool,
          "approval": str, "gate_tier": str,
-         "area_reviewers": (bool, dict), "train_branch": str}
+         "area_reviewers": (bool, dict), "train_branch": str,
+         "bases": list}
 # merge.train_branch (designs/0057): the prefix the Merger pushes the
 # tops of trains to, for the instances that check trains, when it isn't
 # DEFAULT_TOPS_BRANCH. A branch name's characters, ending in "/" or "-"
@@ -1059,6 +1060,8 @@ def check(data):
                 problems.append("merge.stacks.predict_restacked needs "
                                 "merge.test_ahead")
         _check_merge_0026(merge, data, problems)
+        if "bases" in merge:
+            _check_bases(merge, data, problems)
     for name, allowed in (("labels", LABELS), ("relay", RELAY)):
         section = data.get(name, {})
         for key, kinds in allowed.items():
@@ -1247,6 +1250,36 @@ def _check_board_unreviewed(data, problems):
                         "merge.test_ahead with trains \"live\" and "
                         "train_merge: an unreviewed resolution boards only "
                         "as a train's last member")
+
+
+# designs/0077: the settings merge.bases is refused with in v1. Each
+# reads the default branch's tip in ways v1 doesn't carry to a listed
+# base.
+BASES_REFUSED = ("test_ahead", "stacks", "resolve")
+
+
+def _check_bases(merge, data, problems):
+    """merge.bases (designs/0077): branch names or globs the Merger
+    merges into as they are, refused alongside the settings that read
+    the default branch's tip (BASES_REFUSED, a gate tier of "train" and
+    checks.merge_default)."""
+    bases = merge["bases"]
+    if isinstance(bases, list) and not all(
+            isinstance(b, str) and b.strip() for b in bases):
+        problems.append("merge.bases must be a list of branch names or "
+                        "globs")
+    for key in BASES_REFUSED:
+        # `stacks: {}` turns stacks on; `resolve: []` is no rules.
+        if merge.get(key) not in (None, False, []):
+            problems.append("merge.bases can't be used with merge.%s "
+                            "(designs/0077)" % key)
+    if merge.get("gate_tier") == "train":
+        problems.append('merge.bases can\'t be used with merge.gate_tier '
+                        '"train" (designs/0077)')
+    checks = data.get("checks")
+    if isinstance(checks, dict) and checks.get("merge_default") is True:
+        problems.append("merge.bases can't be used with "
+                        "checks.merge_default (designs/0077)")
 
 
 def _check_merge_0026(merge, data, problems):

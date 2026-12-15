@@ -206,6 +206,19 @@ branch asked about: one with no merged pull request for an hour, the
 rest, and those the Merger merged, for 30 days, so a layer that left
 its stack doesn't come back).
 
+**With `merge.bases`, a pull request merges into a long-lived base**
+(designs/0077; default none). One whose base is a listed branch (a
+name or glob) beside `main`, and not another open pull request's head
+branch, is judged as one on `main` is, against its own base, fetched
+once a tick: its approval covers only clean merges of that base, it
+is updated from it, handed back naming it when it conflicts
+(BASE_CONFLICT_REASON), skipped as landed when already in it, gated
+with `{base}` its tip, and merged into it, never retargeted. `main`'s
+red tip neither holds it nor puts it first, and `early_conflicts` and
+`hold_conflicting` leave it out. A base that can't be fetched holds
+its pull requests. The record's `bases` and `next.json`'s `base` name
+it.
+
 **Stacks are checked against commits** (designs/0025, amendment of
 2026-11-11). Each tick, every open pull request's commits not on
 `main` are listed. One GitHub has on another open pull request's branch
@@ -1087,6 +1100,10 @@ CI_WORKFLOW = "ci"
 # The reason a conflicting head is handed back for. It names no files,
 # so it stays the same while main moves and is said once per head.
 CONFLICT_REASON = "it conflicts with main, so it can't be updated"
+# The same for a pull request on a listed base (designs/0077), naming it.
+BASE_CONFLICT_REASON = "it conflicts with %s, so it can't be updated"
+BASE_CONFLICT_RE = re.compile(r"^it conflicts with (\S+), so it can't be "
+                              r"updated$")
 # What the reviewer is told when an author's merge after the approval
 # isn't git's own (`covered`).
 NOT_CLEAN_MARK = "is not the clean merge of its parents"
@@ -1512,6 +1529,11 @@ YIELD_IGNORES_CONFLICTS = False
 # that conflicts with main is handed back now, not when it reaches the
 # front (designs/0012).
 EARLY_CONFLICTS = False
+# merge.bases (designs/0077): branch names or globs, beside the default
+# branch, that the Merger merges into as they are.
+BASES = ()
+# Each tick: open pull request number -> its listed base (`listed_base`).
+LISTED = {}
 # merge.resolve_slots: at most this many pull requests are back with
 # their authors for a conflict with main at once; the others that
 # conflict wait, held and not told, for a slot (0: no limit).
@@ -1747,6 +1769,7 @@ def configure(project):
     global YIELD_PLACES
     global YIELD_CAP, YIELD_IGNORES_CONFLICTS, RIGHT_OF_WAY, ROW_AFTER
     global ROW_FOR, CODE_OWNERS, CHANGERS, EARLY_CONFLICTS, URGENT_LABEL
+    global BASES
     global KEEP_LABEL, MERGER_NEXT_LABEL
     global STACKS, STACK_MAX_RUN, STACK_WAIT, RESOLVE, HOLD_LABELS, ONLY_LABELS, BLOCKED_BY
     global UNION, RESOLVE_SLOTS, RESOLVE_SLOT_MINUTES, RESOLVE_SLOT_ON
@@ -1896,6 +1919,7 @@ def configure(project):
     AREA_TELL = bool(AREAS) and (setting is True or (
         isinstance(setting, dict) and setting.get("tell", True) is not False))
     EARLY_CONFLICTS = merge.get("early_conflicts", False) is True
+    BASES = tuple(b for b in merge.get("bases") or () if isinstance(b, str))
     RESOLVE_SLOTS = merge.get("resolve_slots", 0)
     RESOLVE_SLOT_MINUTES = merge.get("resolve_slot_minutes")
     RESOLVE_SLOT_ON = merge.get("resolve_slot_on", "hand-back")
@@ -2303,6 +2327,41 @@ def label_hold(pr):
     return None
 
 
+def listed_base(pr, heads=None):
+    """designs/0077: the base of `pr` when it is on a listed base
+    (merge.bases): not the default branch, matching an entry (fnmatch,
+    case sensitive), and not the head branch of another open pull
+    request (`heads`, head branch -> number), which keeps today's
+    stacked or `based on` hold even under "*". Otherwise None."""
+    base = pr.get("baseRefName")
+    if not BASES or not base or base == MAIN or base in (heads or {}):
+        return None
+    if any(fnmatch.fnmatchcase(base, glob) for glob in BASES):
+        return base
+    return None
+
+
+# designs/0077: why a pull request on a listed base waits when the
+# base's tip couldn't be read this tick.
+BASE_FETCH_REASON = "could not fetch its base %s"
+
+
+def listed_tips(repo, bases, run=sh):
+    """designs/0077: {base: tip} for each listed base in `bases`,
+    fetched into its remote ref; a base that can't be fetched is left
+    out, and its pull requests wait (BASE_FETCH_REASON)."""
+    tips = {}
+    for base in sorted(bases):
+        ref = "refs/remotes/origin/" + base
+        if git(repo, "fetch", "-q", "origin", "+refs/heads/%s:%s"
+               % (base, ref), run=run).returncode != 0:
+            continue
+        tip = git(repo, "rev-parse", ref, run=run).stdout.strip()
+        if len(tip) == 40:
+            tips[base] = tip
+    return tips
+
+
 def eligible(pr, open_numbers, now=None, stacked=None, any_base=False):
     """(approval, None) when `pr` is the Merger's, so far as GitHub's
     records say, or (None, reason). Whether the approval covers the head
@@ -2311,10 +2370,12 @@ def eligible(pr, open_numbers, now=None, stacked=None, any_base=False):
     `now` decides whether a `Defer-until:` has passed. With STACKS,
     `stacked` maps each open pull request's head branch to its number,
     so one based on it is held as stacked on it; `any_base` judges the
-    rest as if the base were `main`."""
+    rest as if the base were `main`. One on a listed base (merge.bases,
+    designs/0077) is judged as if on `main`, by the same rules."""
     if pr.get("isDraft"):
         return None, "draft"
-    if pr.get("baseRefName") != MAIN and not any_base:
+    if pr.get("baseRefName") != MAIN and not any_base \
+            and listed_base(pr, stacked) is None:
         below = (stacked or {}).get(pr.get("baseRefName"))
         if STACKS and below is not None:
             return None, STACK_REASON % below
@@ -3195,7 +3256,9 @@ def local_update(repo, decision, branch, main_tip, github, run=sh):
     project, each a hand-back, an author's merge and a fresh check).
     Pushed with a lease on the head it judged, and said on the pull
     request as an update is. "done", "conflict" when git conflicts too,
-    or "refused: why" / "failed: why", as `resolve`."""
+    or "refused: why" / "failed: why", as `resolve`. For a pull request
+    on a listed base (designs/0077), `main_tip` is that base's tip and
+    the decision's `base` names it."""
     if RESOLVE_IDENTITY is None:
         return "failed: identity: the Merger's commit identity is unknown"
     head = decision["head"]
@@ -3213,7 +3276,8 @@ def local_update(repo, decision, branch, main_tip, github, run=sh):
     tree = merged.stdout.split()[0]
     name, email = RESOLVE_IDENTITY
     made = run(["git", "-C", repo, "commit-tree", tree, "-p", head,
-                "-p", main_tip, "-m", LOCAL_UPDATE_MESSAGE % (MAIN, branch)],
+                "-p", main_tip, "-m", LOCAL_UPDATE_MESSAGE % (
+                    decision.get("base") or MAIN, branch)],
                env=dict(os.environ, GIT_AUTHOR_NAME=name,
                         GIT_AUTHOR_EMAIL=email, GIT_COMMITTER_NAME=name,
                         GIT_COMMITTER_EMAIL=email))
@@ -3228,7 +3292,7 @@ def local_update(repo, decision, branch, main_tip, github, run=sh):
         return "refused: " + tail(pushed.stderr + "\n" + pushed.stdout, 2)
     github.write("POST", "repos/%s/issues/%d/comments"
                  % (REPO_SLUG, decision["pr"]), body=UPDATE_NOTE % (
-                     MAIN, head[:10], SIGNATURE))
+                     decision.get("base") or MAIN, head[:10], SIGNATURE))
     return "done"
 
 
@@ -3753,16 +3817,22 @@ LANDED_REASON = ("its head is already on %s; waiting for GitHub to mark "
 
 
 def decide(pr, approval, repo, main_tip, github, env, run=sh, below=(),
-           regenerated=None, now=None, restack=None):
+           regenerated=None, now=None, restack=None, base=None):
     """The action for one eligible pull request, as a dictionary with
     `action`, and `to` and `reason` for a hand-back. Reads, never
     writes. `below` and `regenerated` are passed to `covers_head`;
     `now` is the tick's clock. `restack`, for a stack's layer, is (the
     number of the layer below, which merged, and its final head): when
     `main` conflicts with the layer and the layer lacks that head, a
-    clean merge of it is RESTACK (designs/0025)."""
+    clean merge of it is RESTACK (designs/0025). `base`, for a pull
+    request on a listed base (designs/0077), is that base's name, and
+    `main_tip` is then its tip: every question asked of the default
+    branch is asked of it instead, and the reasons name it."""
     number, head = pr["number"], pr["headRefOid"]
     approver = APPROVERS.get(login(approval), "a reviewer")
+    target = base or MAIN
+    conflict = CONFLICT_REASON if base is None \
+        else BASE_CONFLICT_REASON % base
 
     def back(to, reason):
         return {"action": "HAND-BACK", "to": to, "reason": reason}
@@ -3777,11 +3847,11 @@ def decide(pr, approval, repo, main_tip, github, env, run=sh, below=(),
         # agent-forge #784: it has landed (a train took it) and GitHub
         # hasn't marked it merged yet. An UPDATE now would merge main
         # into a head already in it, so GitHub could never mark it.
-        return {"action": "SKIP", "reason": LANDED_REASON % MAIN}
+        return {"action": "SKIP", "reason": LANDED_REASON % target}
     approved = (approval.get("commit") or {}).get("oid")
     if not approved:
         return back(approver, "the approval names no commit")
-    main_ref = "refs/remotes/origin/" + MAIN
+    main_ref = "refs/remotes/origin/" + target
     covered, why = covers_head(repo, approved, head, main_ref, run, below,
                                regenerated)
     if covered is None:
@@ -3833,8 +3903,8 @@ def decide(pr, approval, repo, main_tip, github, env, run=sh, below=(),
                 return dict(back("author", CONFLICT_REASON),
                             detail=UNION_DETAIL % got.reason)
             detail = conflict_detail(merged.stdout)
-            return (dict(back("author", CONFLICT_REASON), detail=detail)
-                    if detail else back("author", CONFLICT_REASON))
+            return (dict(back("author", conflict), detail=detail)
+                    if detail else back("author", conflict))
         return {"action": "UPDATE"}
     state, said = status_state(github.api(*status_path(head))
         or [], head_context())
@@ -4015,13 +4085,17 @@ def hand_back_text(decision, approver):
     asks for a review."""
     if decision["to"] == "author":
         detail = decision.get("detail")
-        if decision["reason"].startswith(CONFLICT_REASON):
+        main = decision["reason"].startswith(CONFLICT_REASON)
+        listed = not main and BASE_CONFLICT_RE.match(decision["reason"])
+        if main or listed:
+            # designs/0077: a listed base's conflict is resolved from it.
+            advice = conflict_advice() if not listed else \
+                CONFLICT_ADVICE.replace("`main`", "`%s`" % listed.group(1))
             return ("Not merging %s: %s.\n\n%sThis is back with its "
                     "author. %s\n\n%s%s" % (
                         decision["head"][:10], decision["reason"],
                         detail + "\n\n" if detail else "",
-                        conflict_advice(),
-                        others_text(decision["pr"]),
+                        advice, others_text(decision["pr"]),
                         SIGNATURE))
         results = decision.get("results")
         return ("Not merging %s: %s.\n\n%s%sThis is back with its author. "
@@ -4132,7 +4206,8 @@ def carry_out(decision, approval, github, said):
             # nothing: the update stands.
             github.write("POST", "repos/%s/issues/%d/comments"
                          % (REPO_SLUG, number), body=UPDATE_NOTE % (
-                             MAIN, head[:10], SIGNATURE))
+                             decision.get("base") or MAIN, head[:10],
+                             SIGNATURE))
     elif decision["action"] == "RESTACK":
         # GitHub's merges API takes no lease on the head: a push between
         # reading it and this write is merged with, and judged afresh.
@@ -11594,8 +11669,20 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
     when = now()
     heads = {pr["headRefName"]: pr["number"] for pr in prs
              if pr.get("headRefName")}
+    # designs/0077: the pull requests on a listed base, and each such
+    # base's tip, fetched once a tick.
+    global LISTED
+    LISTED = {pr["number"]: listed_base(pr, heads) for pr in prs}
+    LISTED = {n: b for n, b in LISTED.items() if b}
+    tips = listed_tips(repo, set(LISTED.values()), run)
+    # Nor does it go first as a fix of a red default branch (item 8).
+    MAIN_RED_FIXES = MAIN_RED_FIXES - set(LISTED)
     for pr in prs:
         approval, why = eligible(pr, open_numbers, when, heads)
+        if approval is not None and pr["number"] in LISTED \
+                and LISTED[pr["number"]] not in tips:
+            held[str(pr["number"])] = BASE_FETCH_REASON % LISTED[pr["number"]]
+            continue
         if approval is not None:
             candidates.append(pr)
             approvals[pr["number"]] = approval
@@ -11921,7 +12008,8 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         pairs = {k: v for k, v in load_json(pairs_path, {}).items()
                  if v in (0, 1)}
         held_by = conflicts_ahead(
-            repo, queue, run, main_tip, pairs,
+            repo, [pr for pr in queue if pr["number"] not in LISTED], run,
+            main_tip, pairs,
             {pr["number"] for pr in queue
              if handed_back(said, pr, approvals[pr["number"]], when)},
             boarded_numbers(load_json(os.path.join(
@@ -11943,6 +12031,10 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                                if labelled_urgent(pr)),
               "elevated": sorted(pr["number"] for pr in prs
                                  if urgent(pr) and not labelled_urgent(pr))}
+    if LISTED:
+        # designs/0077: each open pull request's listed base, for the
+        # flow page.
+        record["bases"] = {str(n): b for n, b in sorted(LISTED.items())}
     record["decisions"].extend(rerun_backs)
     for pr in own_reds:
         decision = own_red_hand_back(pr, approvals[pr["number"]], github,
@@ -12259,12 +12351,21 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             record["decisions"].append(conflict_hand_back(
                 pr, approval, github, said, live, found_red["reason"]))
             continue
-        decision = decide(pr, approval, repo, main_tip, github, github.env,
-                          run, below if pr["number"] in layers else (),
-                          regenerated, when, restacks.get(pr["number"]))
+        listed = LISTED.get(pr["number"])
+        decision = decide(pr, approval, repo,
+                          tips[listed] if listed else main_tip, github,
+                          github.env, run,
+                          below if pr["number"] in layers else (),
+                          regenerated, when, restacks.get(pr["number"]),
+                          listed)
         decision.update(pr=pr["number"], head=pr["headRefOid"])
+        if listed:
+            decision["base"] = listed
+        # The default branch's red neither holds nor updates one on a
+        # listed base (designs/0077 item 8).
         steps = head_base_red(check_state, pr["headRefOid"]) \
-            if decision["action"] == "HAND-BACK" and decision.get(
+            if decision["action"] == "HAND-BACK" and not listed \
+            and decision.get(
                 "reason", "").startswith(head_context() + " is failure") \
             else None
         if steps and ((check_state.get("main_red") or {}).get("issue")):
@@ -12356,13 +12457,16 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             # queue moves past it.
             pending.append((pr, approval, decision))
             continue
+        conflict = CONFLICT_REASON if not listed \
+            else BASE_CONFLICT_REASON % listed
         if (decision["action"] == "UPDATE"
                 and said.get(str(pr["number"])) == hand_back_key(
-                    approval, pr["headRefOid"], CONFLICT_REASON)):
+                    approval, pr["headRefOid"], conflict)):
             # GitHub already refused this head as a conflict and the
             # author has it; asking again would only be refused again.
             record["decisions"].append(
-                conflict_hand_back(pr, approval, github, said, live))
+                conflict_hand_back(pr, approval, github, said, live,
+                                   conflict))
             continue
         if (decision["action"] in ("UPDATE", "MERGE")
                 and said.get(str(pr["number"])) == hand_back_key(
@@ -12507,12 +12611,13 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             # refused one: GitHub's merge refuses some that git's makes
             # cleanly, so the Merger makes it itself (issue 436).
             local = (local_update(repo, decision, pr["headRefName"],
-                                  main_tip, github, run)
+                                  tips[listed] if listed else main_tip,
+                                  github, run)
                      if live and RESOLVE_IDENTITY is not None else None)
             if local == "done":
                 out("UPDATE #%d: GitHub refused update-branch as a "
                     "conflict, and git merged %s into it cleanly; pushed"
-                    % (pr["number"], MAIN))
+                    % (pr["number"], listed or MAIN))
                 decision["refused"] = decision["result"]
                 decision["result"] = "done"
                 decision["local"] = True
@@ -12523,7 +12628,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 # next tick.
                 if local is not None:
                     decision["local"] = local
-                conflict_back(pr, approval)
+                conflict_back(pr, approval, conflict)
                 continue
         if (live and decision["action"] in ("UPDATE", "MERGE")
                 and LOST_HEAD_RE.search(decision.get("result") or "")):
@@ -12566,8 +12671,11 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             stopped = at + 1
             break
     if EARLY_CONFLICTS:
+        # A listed base's pull requests are asked of their own base, in
+        # the queue, never of the default branch (designs/0077).
         early = early_conflicts(
-            repo, main_tip, queue[stopped:] + instance_held, approvals,
+            repo, main_tip, [pr for pr in queue[stopped:] + instance_held
+                             if pr["number"] not in LISTED], approvals,
             github, said, live and not gate, run, layers,
             restacks if PREDICT_RESTACKED else None)
         by_number = {pr["number"]: pr for pr in queue + instance_held}
@@ -12690,6 +12798,8 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                     record["stalled"]["lost"] = waiting["lost"]
         save_json(said_path, said)
         said_next = {"at": record["at"], "pr": waiting_on}
+        if waiting_on in LISTED:
+            said_next["base"] = LISTED[waiting_on]
         blocked = blocked_prs(held)
         if blocked:
             said_next["blocked"] = blocked

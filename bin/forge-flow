@@ -1399,7 +1399,8 @@ class Flow:
     def singles(self):
         """The candidates at the last tick that are in no stack (neither
         a base nor a layer): the queue's and the held ones, in queue
-        order then by number, each with its status dot."""
+        order then by number, each with its status dot, and its base
+        when the Merger has it on a listed one (designs/0077)."""
         if not self.records:
             return []
         last = self.records[-1]
@@ -1414,10 +1415,14 @@ class Flow:
             if isinstance(pr, int) and pr not in stacked and pr not in order:
                 order.append(pr)
         snap, cut = self.snapshot(), self.trains()
+        bases = last.get("bases") or {}
         out = []
         for pr in order:
             status, why = self.status(pr, cut, snap)
             out.append({"pr": pr, "status": status, "why": why})
+            if bases.get(str(pr)):
+                # designs/0077: on a listed base, not the default branch.
+                out[-1]["base"] = bases[str(pr)]
         return out
 
     def trains(self):
@@ -3099,15 +3104,18 @@ def stack_items(data, node):
 
 
 def singles_html(data):
-    """One line of the candidates in no stack, each with its dot."""
+    """One line of the candidates in no stack, each with its dot, and
+    the base of one on a listed base."""
     singles = data.get("singles") or []
     if not singles:
         return ""
     return ('<p class="singles"><b>Not stacked</b> (%d): %s</p>'
             % (len(singles), " ".join(
-                '<span class="one">%s%s%s</span>' % (
+                '<span class="one">%s%s%s%s</span>' % (
                     dot_html(o.get("status"), o.get("why")),
-                    pr_link(data, o["pr"]), pri_html(data, o["pr"]))
+                    pr_link(data, o["pr"]), pri_html(data, o["pr"]),
+                    " &rarr; <code>%s</code>" % esc(o["base"])
+                    if o.get("base") else "")
                 for o in singles)))
 
 

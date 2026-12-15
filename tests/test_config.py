@@ -1820,5 +1820,40 @@ class ProjectQueries(unittest.TestCase):
             self.p.get("agents.Nobody.kind")
 
 
+class Bases(unittest.TestCase):
+    """merge.bases (designs/0077)."""
+
+    def problems(self, checks=None, **merge):
+        data = example()
+        data["merge"].pop("test_ahead", None)
+        data["merge"]["bases"] = ["deploy-*"]
+        data["merge"].update(merge)
+        if checks is not None:
+            data["checks"] = dict(data.get("checks") or {}, **checks)
+        return [p for p in config.check(data) if "bases" in p]
+
+    def test_alone_it_is_valid(self):
+        self.assertEqual(self.problems(), [])
+        self.assertEqual(self.problems(test_ahead=False, resolve=[]), [])
+
+    def test_entries_must_be_branch_names_or_globs(self):
+        for bad in ("deploy-*", ["deploy-a", 3], [""]):
+            self.assertTrue(self.problems(bases=bad), bad)
+
+    def test_each_setting_that_reads_the_default_branch_is_refused(self):
+        for key, value in (("test_ahead", {"max_age_hours": 24}),
+                           ("stacks", {}),
+                           ("resolve", {"union": ["*.md"]})):
+            self.assertEqual(self.problems(**{key: value}), [
+                "merge.bases can't be used with merge.%s (designs/0077)"
+                % key], key)
+        self.assertIn('merge.bases can\'t be used with merge.gate_tier '
+                      '"train" (designs/0077)',
+                      self.problems(gate_tier="train"))
+        self.assertEqual(self.problems(checks={"merge_default": True}), [
+            "merge.bases can't be used with checks.merge_default "
+            "(designs/0077)"])
+
+
 if __name__ == "__main__":
     unittest.main()
