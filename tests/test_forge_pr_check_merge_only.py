@@ -165,11 +165,10 @@ class GreenStackBase(unittest.TestCase):
             "from": SHA_B, "steps": ["fmt-check"], "onto": "main"})
         self.assertEqual(self.check(second), (FIRST, None, "green head"))
 
-    def test_own_green_still_leaves_out_a_merge_only_run(self):
+    def test_a_merge_only_run_is_a_green_second_parent(self):
         state = empty()
         state["results"][SECOND] = verdict(pr=6, merge_only={
             "from": SHA_B, "steps": []})
-        self.assertFalse(pc.own_green(state, SECOND))
         self.assertTrue(pc.second_parent_green(state, SECOND))
 
     def test_the_other_tests_still_apply(self):

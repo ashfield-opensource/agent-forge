@@ -9990,18 +9990,6 @@ def prune_logs(state_dir, when):
             shutil.rmtree(path, ignore_errors=True)
 
 
-def own_green(state, sha):
-    """Whether `sha` has a green verdict here from a run of its own, with
-    the steps' digest of now: not a batch's cover, and not a merge-only
-    run (designs/0067, amendment of 2026-12-05). A merge-only head's
-    second parent is judged by second_parent_green instead, which
-    counts a merge-only run (amendment of 2026-12-14)."""
-    record = state["results"].get(sha) or {}
-    return (record.get("ok") is True and not record.get("covered")
-            and not record.get("merge_only")
-            and record.get("steps") == steps_digest())
-
-
 def second_parent_green(state, sha):
     """Whether `sha` has a green verdict here that a merge-only head's
     second parent may stand on (designs/0067, amendment of 2026-12-14):
