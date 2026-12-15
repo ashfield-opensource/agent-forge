@@ -870,11 +870,14 @@ of names or globs (fnmatch, case sensitive):
 A pull request is on a listed base when its base isn't the default
 branch, matches an entry, and isn't another open pull request's head
 branch: that one is held as stacked, or as `based on <base>`, as
-without the setting, even under `"*"`. One on a listed base goes
-through the same rules as one on the default branch, asked of its own
-base: hold labels, `Blocked-by:`, `Defer-until:`, drafts, and an
-approval that covers its head, where only a clean merge of **that
-base** after the approval is covered. A merge of the default branch,
+without the setting, even under `"*"`. Any other branch that matches
+is a listed base, including one no open pull request comes from, such
+as a branch left behind after its pull request merged: under `"*"`,
+protect what may be merged into. One on a listed base goes through the
+same rules as one on the default branch, asked of its own base: hold
+labels, `Blocked-by:`, `Defer-until:`, drafts, and an approval that
+covers its head, where only a clean merge of **that base** after the
+approval is covered. A merge of the default branch,
 or of any other branch, goes back to the reviewer. An approval counts
 only for the base the pull request had when it was given: a change of
 base after it, to another listed base or to the default branch, goes

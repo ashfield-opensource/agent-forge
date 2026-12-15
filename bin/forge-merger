@@ -3860,7 +3860,7 @@ def decide(pr, approval, repo, main_tip, github, env, run=sh, below=(),
         # designs/0056 item 3: tested in a train while its reviewer reads
         # the hunks; it merges only once an approval covers its head.
         return {"action": "SKIP", "unreviewed": True,
-                "reason": REVIEW_WAIT_REASON % (MAIN, approver)}
+                "reason": REVIEW_WAIT_REASON % (target, approver)}
     if not covered:
         return dict(back(approver, why),
                     paths=review_paths(repo, approved, head, main_ref, run))
