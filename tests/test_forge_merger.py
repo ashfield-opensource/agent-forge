@@ -8843,6 +8843,132 @@ class CodeOwners(RepoCase):
         self.assertEqual(record["held"], {})
         self.assertEqual(m.codeowners_rules(self.repo.path, "HEAD~5"), [])
 
+    # Which paths count: what the merge would change (merge_changes).
+
+    def on_main(self, name, text="".join("line %d\n" % i
+                                         for i in range(30))):
+        """A commit on main that writes `name`."""
+        self.repo.branch("main", "origin/main")
+        os.makedirs(os.path.join(self.repo.path, os.path.dirname(name)),
+                    exist_ok=True)
+        sha = self.repo.commit(name, text, "main writes " + name)
+        self.repo.push("main")
+        return sha
+
+    def owner_wait(self, head, number=6):
+        self.repo.publish_pr(number, head)
+        return m.code_owner_wait(
+            self.repo.path, pr(number, T1, head=head),
+            m.codeowners_rules(self.repo.path, "refs/remotes/origin/main"),
+            self.repo.main_tip())
+
+    def git_commit(self, *args):
+        run_git(self.repo.path, *args)
+        run_git(self.repo.path, "commit", "-qm", " ".join(args))
+        return run_git(self.repo.path, "rev-parse", "HEAD")
+
+    def criss_cross(self):
+        """agent-forge #838: a branch whose first commit reached main
+        while the branch merged an earlier main, one with an owned
+        change, so the two have two merge bases."""
+        self.repo.branch("crossed", self.repo.main_tip())
+        first = self.repo.commit("c1.txt", "one\n", "crossed one")
+        owned = self.on_main("owned/x.json")
+        self.repo.merge(first)
+        self.repo.push("main")
+        self.repo.branch("crossed", "crossed")
+        self.repo.merge(owned)
+        head = self.repo.commit("c2.txt", "two\n", "crossed two")
+        self.assertEqual(len(run_git(self.repo.path, "merge-base", "--all",
+                                     self.repo.main_tip(), head).split()), 2)
+        return head
+
+    def test_a_criss_cross_doesnt_take_mains_owned_change(self):
+        head = self.criss_cross()
+        self.assertIsNone(self.owner_wait(head))
+        self.assertEqual(m.merge_changes(
+            self.repo.path, self.repo.main_tip(), head), ["c2.txt"])
+
+    def test_a_criss_cross_still_sees_its_own_owned_changes(self):
+        self.criss_cross()
+        mine = self.repo.commit("owned/y.json", "y\n", "mine")
+        self.assertEqual(self.owner_wait(mine),
+                         "waits for code owner @TheOwner: owned/y.json")
+        gone = self.git_commit("rm", "-q", "owned/x.json", "owned/y.json")
+        self.assertEqual(self.owner_wait(gone),
+                         "waits for code owner @TheOwner: owned/x.json")
+
+    def test_a_conflict_counts_what_differs_from_any_base(self):
+        self.criss_cross()
+        self.repo.commit("c3.txt", "mine\n", "mine")
+        head = self.git_commit("rm", "-q", "owned/x.json")
+        self.repo.branch("main", "origin/main")
+        self.repo.commit("c3.txt", "main's\n", "main's")
+        self.repo.push("main")
+        self.assertIn("owned/x.json", m.merge_changes(
+            self.repo.path, self.repo.main_tip(), head))
+        self.assertIn("owned/x.json", self.owner_wait(head))
+
+    def test_a_path_moved_away_counts_by_its_old_name(self):
+        self.on_main("owned/x.json")
+        self.repo.branch("moved", "origin/main")
+        head = self.git_commit("mv", "owned/x.json", "elsewhere.json")
+        self.assertEqual(self.owner_wait(head),
+                         "waits for code owner @TheOwner: owned/x.json")
+        self.assertEqual(m.code_owned_members(
+            self.repo.path, [6], {6: pr(6, T1, head=head)},
+            self.repo.main_tip()), [6])
+
+    def test_names_git_quotes_are_read(self):
+        self.on_main("owned/x.json")
+        self.repo.branch("named", "origin/main")
+        for name in ("owned/\u00e9.json", 'owned/a "b".json'):
+            head = self.repo.commit(name, "x\n", "named")
+            self.assertIn(name, m.merge_changes(
+                self.repo.path, self.repo.main_tip(), head))
+            self.assertIn("@TheOwner", self.owner_wait(head))
+        self.assertEqual(m.listed_paths('a b.txt\n"t\\tab"\n"\\377"\n'),
+                         ["a b.txt", "t\tab", "\ufffd"])
+
+    def test_a_line_break_in_a_name_is_matched_and_shown_on_one_line(self):
+        self.on_main("owned/x.json")
+        self.repo.branch("broken", "origin/main")
+        head = self.repo.commit("owned/new\nline.txt", "x\n", "named")
+        self.assertEqual(
+            self.owner_wait(head),
+            "waits for code owner @TheOwner: 'owned/new\\nline.txt'")
+        found = []
+        m.code_owner_wait(
+            self.repo.path, pr(6, T1, head=head),
+            m.codeowners_rules(self.repo.path, "refs/remotes/origin/main"),
+            self.repo.main_tip(), found=found)
+        self.assertEqual(found, ["'owned/new\\nline.txt'"])
+        for pattern in ("/owned/", "owned", "/owned/**", "*.txt", "*"):
+            self.assertTrue(m.codeowners_match(
+                pattern, "owned/new\nline.txt"), pattern)
+        self.assertFalse(m.codeowners_match("/a.txt", "a.txt\n"))
+
+    def test_a_listed_bases_own_files_are_judged_by_that_base(self):
+        # designs/0077: main has no owned/d.json, so judged by main its
+        # removal from the base would change nothing.
+        m.configure(project(code_owners=True, bases=["deploy-*"]))
+        self.repo.branch("deploy-a", "origin/main")
+        os.makedirs(os.path.join(self.repo.path, "owned"), exist_ok=True)
+        self.repo.commit("owned/d.json", "d\n", "deploy's own")
+        self.repo.push("deploy-a")
+        self.repo.branch("fa", "origin/deploy-a")
+        plain = self.repo.commit("fa.txt", "fa\n", "fa")
+        head = self.git_commit("rm", "-q", "owned/d.json")
+        self.repo.publish_pr(7, plain)
+        self.repo.publish_pr(8, head)
+        self.repo.branch("feature", "feature")
+        record, _ = self.tick([
+            pr(n, T1, base="deploy-a", head=sha,
+               reviews=[review(REVIEWER, oid=sha)])
+            for n, sha in ((7, plain), (8, head))])
+        self.assertEqual(record["held"], {
+            "8": "waits for code owner @TheOwner: owned/d.json"})
+
     def test_paths_that_cannot_be_listed_wait(self):
         def run(args, cwd=None, env=None):
             if "diff" in args:
@@ -9167,6 +9293,19 @@ class AreaReviewers(RepoCase):
         m.configure(area_project())
         self.assertIsNone(self.wait(self.area_pr(7, name="src/x.txt")))
         self.assertIsNone(self.wait(self.area_pr(8, name="top.txt")))
+
+    def test_a_path_moved_away_counts_by_its_old_name(self):
+        self.repo.branch("main", "origin/main")
+        os.makedirs(os.path.join(self.repo.path, "web"), exist_ok=True)
+        self.repo.commit("web/x.txt", "a line\n" * 30, "web")
+        self.repo.push("main")
+        self.repo.branch("moved", "origin/main")
+        run_git(self.repo.path, "mv", "web/x.txt", "top.txt")
+        run_git(self.repo.path, "commit", "-qm", "move it")
+        head = run_git(self.repo.path, "rev-parse", "HEAD")
+        self.repo.publish_pr(6, head)
+        self.assertEqual(self.wait(pr(6, T1, head=head)),
+                         "waits for UIReviewer (web/**): web/x.txt")
 
     def test_paths_that_cannot_be_listed_wait(self):
         def run(args, cwd=None, env=None):

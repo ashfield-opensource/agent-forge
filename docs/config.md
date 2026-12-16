@@ -714,7 +714,8 @@ merge with `gh pr merge N --match-head-commit <head>`.
 With `area_reviewers: true`, or `{"ignore": [...], "tell": ..., "general": ...}`
 ([designs/0058](designs/0058-the-merger-waits-for-each-areas-reviewer.md)),
 `agents.<name>.reviews` decides what merges as well as who
-reviews. A candidate that changes, since the default branch, a path
+reviews. A candidate whose merge would change (as for
+[`code_owners`](#mergecode_owners)) a path
 some reviewer's `reviews` globs match (`fnmatch`, `*` crossing `/`, as
 the routing matches them) is held until a reviewer of that path's
 **area** has approved it: her newest `APPROVED`, `CHANGES_REQUESTED` or
@@ -752,8 +753,8 @@ Off by default.
 
 ### `merge.code_owners`
 
-With `code_owners: true` (designs/0003), a candidate that changes,
-since the default branch, a path its CODEOWNERS file gives owners is
+With `code_owners: true` (designs/0003), a candidate whose merge would
+change a path the default branch's CODEOWNERS file gives owners is
 held until, for each such path, one of its owners wrote the pull
 request or has approved it: their newest review is `APPROVED`, at a
 commit that covers the head as a reviewer's approval must. The file is
@@ -761,7 +762,10 @@ the default branch's `.github/CODEOWNERS`, `CODEOWNERS` or
 `docs/CODEOWNERS`, the first found, read as GitHub reads it (the last
 matching pattern wins). Owners are `@login`s: a path owned by a team or
 an email waits until someone merges it by hand, since the Merger can't
-check those. A pull request whose changed paths git can't list waits
+check those. The paths are those that differ between the base and git's
+merge of the head into it, and a moved file counts by both names; while
+the two conflict, they are those where the head differs from any merge
+base. A pull request whose changed paths git can't list waits
 too. `held` says `waits for code owner @owner: path`. It is a hold, so
 nothing is posted and the author is asked for nothing. Off by default.
 With `train_merge`, such a pull request merges on its own, never in a
@@ -903,9 +907,10 @@ It merges on its own, so the configuration check refuses `bases` with
 `"train"`, and `checks.merge_default`. `early_conflicts` and
 `hold_conflicting` leave these pull requests out, and the build check
 runs their heads as they are, needing no change. Settings that read
-paths against the default branch (`code_owners`, `area_reviewers`, a
-gated instance's `paths`) see the base's divergence too, so they may
-ask for more, never less.
+paths (`code_owners`, `area_reviewers`) go by what the merge would
+change in the pull request's own base, with the default branch's
+CODEOWNERS file. A gated instance's `paths` still compare with the
+default branch, and so see the base's divergence too.
 
 Protect a listed base as the default branch is: under `"*"` with
 protection on only some branches, the Merger would merge into a branch

@@ -4738,12 +4738,19 @@ def merge_ready(repo, github, number, run=sh):
         if problem:
             why.append(problem)
     git(repo, "fetch", "-q", "origin", MAIN, run=run)
-    main_ref = "refs/remotes/origin/" + MAIN
+    main_ref = base_ref = "refs/remotes/origin/" + MAIN
+    base = listed_base(pr, {p["headRefName"]: p["number"] for p in prs
+                            if p.get("headRefName")})
+    if base:
+        # designs/0077: it is judged by its own base.
+        base_ref = listed_tips(repo, {base}, run).get(base)
+        if base_ref is None:
+            return why + [BASE_FETCH_REASON % base]
     have_head(repo, pr, run)
-    if git(repo, "merge-base", "--is-ancestor", main_ref, head,
+    if git(repo, "merge-base", "--is-ancestor", base_ref, head,
            run=run).returncode != 0:
         why.append("it is not current with %s: merge %s into it first"
-                   % (MAIN, MAIN))
+                   % (base or MAIN, base or MAIN))
     open_numbers = {p["number"] for p in prs} | fetch_open_issues(github)
     blocking = sorted(blockers_of(pr) & open_numbers)
     if blocking:
@@ -4751,10 +4758,10 @@ def merge_ready(repo, github, number, run=sh):
             "#%d" % n for n in blocking))
     if CODE_OWNERS:
         rules = codeowners_rules(repo, main_ref, run)
-        held = rules and code_owner_wait(repo, pr, rules, main_ref, run)
+        held = rules and code_owner_wait(repo, pr, rules, base_ref, run)
         if held:
             why.append(held)
-    held = area_wait(repo, pr, AREAS, main_ref, run)
+    held = area_wait(repo, pr, AREAS, base_ref, run)
     if held:
         why.append(held)
     return why
@@ -5962,7 +5969,8 @@ def codeowners_match(pattern, path):
     GitHub applies them. A leading or inner `/` anchors it to the root,
     a trailing one makes it a directory's, `*` and `?` stay within a
     name and `**` crosses directories; a pattern also covers everything
-    under a directory it names."""
+    under a directory it names. A name may hold a line break, so `.`
+    matches one too."""
     body = pattern.lstrip("/")
     directory = body.endswith("/")
     body = body.rstrip("/")
@@ -5985,8 +5993,8 @@ def codeowners_match(pattern, path):
             out.append(re.escape(body[i]))
             i += 1
     regex = (("^" if anchored else "^(?:.*/)?") + "".join(out)
-             + ("/.*$" if directory else "(?:/.*)?$"))
-    return re.match(regex, path) is not None
+             + (r"/.*\Z" if directory else r"(?:/.*)?\Z"))
+    return re.match(regex, path, re.DOTALL) is not None
 
 
 def owners_of(path, rules):
@@ -6201,19 +6209,68 @@ def instance_wait(repo, pr, main_tip, github, cache, run=sh):
     return None
 
 
+def listed_paths(output):
+    """The paths in git's `--name-only` output, one a line. git quotes a
+    name with a byte outside ASCII, a quote or a control character
+    (`"a/\\303\\251"`); that is undone, so a pattern sees the name itself."""
+    paths = []
+    for line in output.splitlines():
+        if line.startswith('"') and line.endswith('"'):
+            line = line[1:-1].encode("ascii", "replace").decode(
+                "unicode_escape").encode("latin-1", "replace").decode(
+                "utf-8", "replace")
+        if line:
+            paths.append(line)
+    return paths
+
+
+def shown(path):
+    """`path` as a held reason gives it: on one line, whatever a file's
+    name holds, since reasons go into logs, comments and issues."""
+    return path if path.isprintable() else repr(path)
+
+
+def merge_changes(repo, base_ref, head, run=sh):
+    """The paths that merging `head` into `base_ref` would change there,
+    as a sorted list, or None when git can't say: `base_ref`'s tree
+    against `git merge-tree --write-tree` of the two (agent-forge #838).
+    A rename counts by both names. When the two conflict there is no
+    such tree, so a path counts if `head` differs from any of their
+    merge bases in it, which can be more than the merge would change,
+    never less."""
+    def diff(old, new):
+        got = git(repo, "-c", "core.quotePath=true", "diff", "--name-only",
+                  "--no-renames", old, new, run=run)
+        return set(listed_paths(got.stdout)) if got.returncode == 0 else None
+    merged = git(repo, "merge-tree", "--write-tree", "--no-messages",
+                 base_ref, head, run=run)
+    if merged.returncode == 0:
+        pairs = [(base_ref, merged.stdout.split("\n", 1)[0].strip())]
+    elif merged.returncode == 1:
+        bases = git(repo, "merge-base", "--all", base_ref, head, run=run)
+        pairs = [(base, head) for base in bases.stdout.split()] \
+            if bases.returncode == 0 else []
+    else:
+        pairs = []
+    found = [diff(old, new) for old, new in pairs]
+    if not found or None in found:
+        return None
+    return sorted(set().union(*found))
+
+
 def code_owner_wait(repo, pr, rules, main_ref, run=sh, regenerated=None,
                     found=None):
-    """Why `pr` waits for a code owner, or None. Each path it changes
-    since `main_ref` that `rules` gives owners needs one of them: its
+    """Why `pr` waits for a code owner, or None. Each path its merge
+    would change in `main_ref` (`merge_changes`; its own base, when that
+    is a listed one) that `rules` gives owners needs one of them: its
     author, or an owner whose newest review is `APPROVED` at a commit
     that covers the head. Owners are `@login`s; a team or an email
     can't be checked, so it is never satisfied. A `found` list is given
     every path still waiting, for the owner's ask (agent-forge #819)."""
     head = pr["headRefOid"]
     have_head(repo, pr, run)
-    got = git(repo, "diff", "--name-only", "%s...%s" % (main_ref, head),
-              run=run)
-    if got.returncode != 0:
+    changed = merge_changes(repo, main_ref, head, run)
+    if changed is None:
         return "waits for a code owner: its changed paths can't be listed"
     latest = newest_verdicts(pr)
     covered = {}
@@ -6231,7 +6288,7 @@ def code_owner_wait(repo, pr, rules, main_ref, run=sh, regenerated=None,
                 regenerated=regenerated)[0])
         return covered[oid]
     waiting = {}
-    for path in got.stdout.split():
+    for path in changed:
         owners = owners_of(path, rules)
         logins = [o[1:].lower() for o in owners
                   if o.startswith("@") and "/" not in o]
@@ -6240,11 +6297,12 @@ def code_owner_wait(repo, pr, rules, main_ref, run=sh, regenerated=None,
     if not waiting:
         return None
     if found is not None:
-        found.extend(sorted(p for ps in waiting.values() for p in ps))
+        found.extend(sorted(shown(p) for ps in waiting.values()
+                            for p in ps))
     who, paths = sorted(waiting.items())[0]
     more = sum(len(p) for p in waiting.values()) - 1
     return "waits for code owner %s: %s%s" % (
-        who, paths[0], " and %d more" % more if more else "")
+        who, shown(paths[0]), " and %d more" % more if more else "")
 
 
 def areas_of(project, setting):
@@ -6297,11 +6355,12 @@ def newest_verdicts(pr, key=lambda review: login(review).lower()):
 def area_wait(repo, pr, areas, main_ref, run=sh, regenerated=None,
               ignore=None):
     """merge.area_reviewers (designs/0058): why `pr` waits for an
-    area's reviewer, or None. Each path it changes since `main_ref`
-    that some reviewer's `reviews` globs match (and no `ignore` glob
-    does) needs, from each area that matches it, a reviewer other than
-    its author whose newest verdict is `APPROVED` at a commit that
-    covers the head. `areas` is `areas_of`'s list."""
+    area's reviewer, or None. Each path its merge would change in
+    `main_ref` (`merge_changes`) that some reviewer's `reviews` globs
+    match (and no `ignore` glob does) needs, from each area that matches
+    it, a reviewer other than its author whose newest verdict is
+    `APPROVED` at a commit that covers the head. `areas` is `areas_of`'s
+    list."""
     return area_reason(area_waits(repo, pr, areas, main_ref, run,
                                   regenerated, ignore))
 
@@ -6327,9 +6386,8 @@ def area_waits(repo, pr, areas, main_ref, run=sh, regenerated=None,
     ignore = AREA_IGNORE if ignore is None else ignore
     head = pr["headRefOid"]
     have_head(repo, pr, run)
-    got = git(repo, "diff", "--name-only", "%s...%s" % (main_ref, head),
-              run=run)
-    if got.returncode != 0:
+    changed = merge_changes(repo, main_ref, head, run)
+    if changed is None:
         return ("waits for an area's reviewer: its changed paths can't "
                 "be listed")
     names = {slug.lower(): name for slug, name in APPROVERS.items()}
@@ -6350,7 +6408,7 @@ def area_waits(repo, pr, areas, main_ref, run=sh, regenerated=None,
                 regenerated=regenerated)[0])
         return covered[oid]
     waiting, paths = {}, set()
-    for path in got.stdout.split():
+    for path in changed:
         if any(fnmatch.fnmatchcase(path, g) for g in ignore):
             continue
         matched = False
@@ -6360,14 +6418,14 @@ def area_waits(repo, pr, areas, main_ref, run=sh, regenerated=None,
             matched = matched or glob is not None
             if glob is None or any(approved(n) for n in counts):
                 continue
-            waiting.setdefault(i, (members, glob, path))
+            waiting.setdefault(i, (members, glob, shown(path)))
             paths.add(path)
         # merge.area_reviewers.general (agent-forge #573): no area
         # claims it, so a general reviewer must have approved it.
         if not matched and AREA_GENERAL and not any(
                 approved(n) for n in AREA_GENERAL[1]):
             waiting.setdefault(len(areas), (AREA_GENERAL[0], GENERAL_GLOB,
-                                            path))
+                                            shown(path)))
             paths.add(path)
     return [waiting[i] + (len(paths),) for i in sorted(waiting)]
 
@@ -9438,9 +9496,9 @@ def poster_github(github):
 
 def code_owned_members(repo, numbers, prs, main_tip, run=sh):
     """With merge.code_owners, the members of `numbers` that change a
-    path the default branch's CODEOWNERS gives an owner, since
-    `main_tip` (agent-forge #459); [] without it. A member whose paths
-    can't be listed counts as one."""
+    path the default branch's CODEOWNERS gives an owner, by what its
+    merge into `main_tip` would change (agent-forge #459); [] without
+    it. A member whose paths can't be listed counts as one."""
     if not CODE_OWNERS:
         return []
     main_ref = "refs/remotes/origin/" + MAIN
@@ -9453,10 +9511,9 @@ def code_owned_members(repo, numbers, prs, main_tip, run=sh):
         if not pr:
             continue
         have_head(repo, pr, run)
-        got = git(repo, "diff", "--name-only",
-                  "%s...%s" % (main_tip, pr["headRefOid"]), run=run)
-        if got.returncode != 0 or any(owners_of(path, rules)
-                                      for path in got.stdout.split()):
+        changed = merge_changes(repo, main_tip, pr["headRefOid"], run)
+        if changed is None or any(owners_of(path, rules)
+                                  for path in changed):
             owned.append(number)
     return owned
 
@@ -11836,13 +11893,18 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         state_dir, repo, candidates, approvals, main_tip, regenerated, run,
         REVIEW_FILE if live else "dry-run-" + REVIEW_FILE) \
         if BOARD_UNREVIEWED else {}
+
+    def base_tip(pr):
+        """The tip of the branch `pr` merges into: what its owned paths
+        and areas are judged by."""
+        return tips.get(LISTED.get(pr["number"]), main_tip)
     rules = None
     if CODE_OWNERS:
         rules = codeowners_rules(repo, "refs/remotes/origin/" + MAIN, run)
         owner_waits, owned = {}, {}
         for pr in list(candidates):
             why = rules and code_owner_wait(
-                repo, pr, rules, main_tip, run, regenerated,
+                repo, pr, rules, base_tip(pr), run, regenerated,
                 found=owned.setdefault(pr["number"], []))
             owner_waits[pr["number"]] = (pr["headRefOid"], why or None)
             if why:
@@ -11860,7 +11922,8 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
     if AREAS:
         area_held = {}
         for pr in list(candidates):
-            found = area_waits(repo, pr, AREAS, main_tip, run, regenerated)
+            found = area_waits(repo, pr, AREAS, base_tip(pr), run,
+                               regenerated)
             why = area_reason(found)
             if why:
                 held[str(pr["number"])] = why
