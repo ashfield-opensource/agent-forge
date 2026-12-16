@@ -212,8 +212,10 @@ class TickTrains(RepoCase):
         """An approved pull request with an author's push after its
         approval."""
         self.repo.branch("pushed", "origin/main")
-        approved = self.repo.commit("o.txt", "other\n", "other")
-        head = self.repo.commit("o.txt", "pushed\n", "a later push")
+        # Not other_pr's o.txt: the two would conflict, unless both were
+        # committed in the same second and so were one commit.
+        approved = self.repo.commit("pushed.txt", "other\n", "pushed")
+        head = self.repo.commit("pushed.txt", "pushed\n", "a later push")
         self.repo.publish_pr(number, head)
         self.repo.branch("feature", "feature")
         return pr(number, T1, head=head,

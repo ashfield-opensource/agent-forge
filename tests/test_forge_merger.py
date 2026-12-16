@@ -13916,6 +13916,54 @@ class CodeOwnerAsk(unittest.TestCase):
         self.asks({5: ("a" * 40, why)}, {5: "a" * 40})
         self.assertEqual(len(self.github.writes), 2)
 
+    def test_the_ask_summarises_the_pull_request(self):
+        """agent-forge #819: title, author, owned paths and the first
+        paragraph, fenced so nothing in them mentions or links."""
+        m.configure(project(code_owners=True, code_owner_ask={
+            "title": "#{pr} {title}: needs an owner"}))
+        pr = {"number": 5, "title": "Fix @bob's #12",
+              "author": {"login": "app/Dev"},
+              "body": "<!-- template -->\n## Why\n\nIt fixes ``x`` for "
+                      "@carol, see #12.\nSecond line.\n\nNot this."}
+        paths = ["p%02d" % i for i in range(12)]
+        m.code_owner_asks(self.dir, self.github,
+                          {5: ("a" * 40, "waits for code owner @alex: p00")},
+                          {5: "a" * 40}, self.lines.append, {5: pr},
+                          {5: paths})
+        fields = self.github.writes[0][2]
+        self.assertEqual(fields["title"], "#5 Fix @bob's #12: needs an owner")
+        body = fields["body"]
+        self.assertIn("By `Dev`.", body)
+        self.assertIn("- `p09`\n- and 2 more", body)
+        self.assertNotIn("p10", body)
+        fenced = body.split("```text\n", 1)[1].split("\n```", 1)[0]
+        self.assertEqual(fenced, "Fix @bob's #12\n\nIt fixes ``x`` for "
+                                 "@carol, see #12.\nSecond line.")
+        # Outside the fence, no mention and no issue link but the hold's.
+        outside = body.replace(fenced, "")
+        self.assertNotIn("@carol", outside)
+        self.assertNotIn("#12", outside)
+
+    def test_a_long_title_and_a_backtick_in_a_path(self):
+        """GitHub refuses an issue title over 256 characters, so the ask
+        would never open; a path's backtick would end its code span."""
+        m.configure(project(code_owners=True, code_owner_ask={
+            "title": "#{pr} {title}"}))
+        m.code_owner_asks(self.dir, self.github, {5: ("a" * 40, "waits")},
+                          {5: "a" * 40}, self.lines.append,
+                          {5: {"number": 5, "title": "x" * 300}},
+                          {5: ["a`@bob`b"]})
+        fields = self.github.writes[0][2]
+        self.assertEqual(len(fields["title"]), 256)
+        self.assertTrue(fields["title"].startswith("#5 xxx"))
+        self.assertIn("- `a'@bob'b`\n", fields["body"])
+
+    def test_first_paragraph_is_cut_at_a_word(self):
+        para = m.first_paragraph("word " * 200, limit=23)
+        self.assertEqual(para, "word word word word …")
+        self.assertEqual(m.first_paragraph(None), "")
+        self.assertEqual(m.first_paragraph("# Only\n\n<!-- x -->"), "")
+
     def test_an_unjudged_pr_keeps_its_ask(self):
         self.asks({5: ("a" * 40, "waits")}, {5: "a" * 40})
         self.assertEqual(set(self.asks({}, {5: "a" * 40})), {"5"})
