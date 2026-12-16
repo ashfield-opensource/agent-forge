@@ -3640,7 +3640,8 @@ def reds_elsewhere(sha, token, run=sh):
 
 
 def take_reruns(state, labelled, labellers, when, state_dir, out=print,
-                others=None, suspects=frozenset(), carried=None):
+                others=None, suspects=frozenset(), carried=None,
+                suspect_prs=frozenset()):
     """labels.rerun, under the state lock, before the heads are queued:
     move each labelled red head's verdict into `reruns`, so note_heads
     queues it as if new, and say what is still to do on GitHub, as
@@ -3668,7 +3669,14 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
     `suspects`, the heads the Merger keeps out as red on their own
     (merger_suspect_heads): under checks.quick, such a head runs again
     on the full tier, forced (`full_rerun`), since only a full green
-    releases it (designs/0044, second amendment).
+    releases it (designs/0044, second amendment). So does the head of
+    a pull request in `suspect_prs` (merger_suspect_prs), the numbers
+    of those suspects: the Merger keeps a suspect at the head it was
+    found red at when its head has since only merged a default branch
+    it already had (agent-forge #627), and it can make that merge
+    itself in the same tick, so the head labelled is then not the one
+    recorded (agent-forge #845: a quick rerun that could release
+    nothing, and three hours out of the queue).
 
     `carried` ({sha: base}, from `carried_heads`): a head carried by an
     earlier head's green (`updated_from`) and never run here has its
@@ -3743,7 +3751,8 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
             # Its tree is green here, and its steps' verdicts are too:
             # a match or a reuse would only post that green again.
             reruns[sha]["force"] = True
-        full = QUICK_CONTEXT is not None and sha in suspects
+        full = QUICK_CONTEXT is not None and (
+            sha in suspects or pr in suspect_prs)
         if full:
             # A quick green releases no suspect: its run is a full one,
             # forced, so no quick verdict or reuse stands for it.
@@ -3837,6 +3846,24 @@ def merger_suspect_heads(merger_dir):
         return frozenset()
     return frozenset(v["head"] for v in saved.values()
                      if isinstance(v, dict) and isinstance(v.get("head"), str))
+
+
+def merger_suspect_prs(merger_dir):
+    """The pull request numbers in the Merger's red-suspects.json whose
+    entries name a head (merger_suspect_heads), or an empty set without
+    a directory or a readable file (agent-forge #845)."""
+    if not merger_dir:
+        return frozenset()
+    try:
+        with open(os.path.join(merger_dir, "red-suspects.json")) as handle:
+            saved = json.load(handle)
+    except (OSError, ValueError):
+        return frozenset()
+    if not isinstance(saved, dict):
+        return frozenset()
+    return frozenset(int(k) for k, v in saved.items()
+                     if isinstance(v, dict) and isinstance(v.get("head"), str)
+                     and str(k).isdigit())
 
 
 def merger_suspects(merger_dir, when):
@@ -8006,6 +8033,7 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             todo = take_reruns(state, labelled, labellers, when, state_dir,
                                out, others,
                                suspects=merger_suspect_heads(suspects_dir),
+                               suspect_prs=merger_suspect_prs(suspects_dir),
                                carried=carried)
             # A carried head the label runs (agent-forge #735) was left
             # out by `reviewed` this tick: queued now, not a tick late.

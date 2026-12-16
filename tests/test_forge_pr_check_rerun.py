@@ -398,6 +398,19 @@ class RerunSuspectFullTier(base.StateCase):
         self.assertTrue(pc.full_rerun(self.state(), SHA_A))
         self.assertEqual(self.spawned, [((SHA_A, 7, True, 1), {})])
 
+    def test_a_suspect_the_merger_updated_since_runs_full(self):
+        # agent-forge #845: the Merger keeps a suspect at the head it
+        # was found red at after merging the default branch into it in
+        # the same tick (#627), so the labelled head isn't the one
+        # recorded; its rerun is still the suspect's, and full.
+        self.suspect(sha=SHA_B)
+        self.write_state({"results": {SHA_A: dict(green(), tier="quick")}})
+        self.tick()
+        self.assertTrue(pc.full_rerun(self.state(), SHA_A))
+        self.assertEqual(self.spawned, [((SHA_A, 7, True, 1), {})])
+        logged = pathlib.Path(self.state_dir, "verdicts.log").read_text()
+        self.assertIn("on the full tier, a red suspect", logged)
+
     def test_any_other_labelled_head_runs_quick(self):
         self.suspect(sha=SHA_B, pr=8)
         self.write_state({"results": {SHA_A: dict(red(), tier="quick")}})
@@ -439,6 +452,33 @@ class MergerSuspectHeads(unittest.TestCase):
         self.assertEqual(pc.merger_suspect_heads(self.dir), frozenset())
         self.write("[]")
         self.assertEqual(pc.merger_suspect_heads(self.dir), frozenset())
+
+
+class MergerSuspectPrs(unittest.TestCase):
+    """agent-forge #845: the numbers of the Merger's red suspects."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = self._tmp.name
+
+    def write(self, text):
+        with open(os.path.join(self.dir, "red-suspects.json"), "w") as h:
+            h.write(text)
+
+    def test_the_numbers_of_entries_naming_a_head(self):
+        self.write(json.dumps({"7": {"head": SHA_A, "reason": "r"},
+                               "8": {"head": SHA_B}, "9": "junk",
+                               "10": {"head": 5}, "x": {"head": SHA_A}}))
+        self.assertEqual(pc.merger_suspect_prs(self.dir), frozenset({7, 8}))
+
+    def test_nothing_without_a_directory_or_a_readable_file(self):
+        self.assertEqual(pc.merger_suspect_prs(None), frozenset())
+        self.assertEqual(pc.merger_suspect_prs(self.dir), frozenset())
+        self.write("{not json")
+        self.assertEqual(pc.merger_suspect_prs(self.dir), frozenset())
+        self.write("[]")
+        self.assertEqual(pc.merger_suspect_prs(self.dir), frozenset())
 
 
 class RerunVerdict(base.StateCase):
