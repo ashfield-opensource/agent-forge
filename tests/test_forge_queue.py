@@ -349,7 +349,10 @@ class Order(QueueTest):
         tickets = [self.submit("pair", *self.job_command(record),
                                real_time=True) for _ in range(4)]
         events = self.runners(tickets, record)
-        self.assertEqual([t for t, e in events if e == "start"], tickets)
+        # Two jobs let in together write their "start" in either order.
+        starts = [t for t, e in events if e == "start"]
+        self.assertEqual([set(starts[:2]), set(starts[2:])],
+                         [set(tickets[:2]), set(tickets[2:])])
         running = peak = 0
         for _, e in events:
             running += 1 if e == "start" else -1

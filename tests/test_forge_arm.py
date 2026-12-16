@@ -246,6 +246,41 @@ class Ticking(Case):
         self.assertEqual(self.records(), {})
         self.assertEqual(self.out, ["APPROVED #7 aaaaaaaaaa"])
 
+    def train_project(self, quick):
+        data = example()
+        data.setdefault("labels", {})["armed"] = LABEL
+        data.setdefault("merge", {})["gate_tier"] = "train"
+        data.setdefault("checks", {})["quick"] = quick
+        return config.Project(data, str(EXAMPLE))
+
+    def test_under_gate_tier_train_it_waits_on_the_quick_context(self):
+        # A head under gate_tier "train" gets only checks.quick's
+        # context; waiting on checks.context never approved (#842).
+        train = self.train_project({"context": "vm/check-head"})
+        self.green("vm/check-head", "vm/mac")
+        self.run_tool("--tick", project=train)
+        self.assertEqual(self.out, ["APPROVED #7 aaaaaaaaaa"])
+
+    def test_under_gate_tier_train_the_full_context_isnt_waited_on(self):
+        train = self.train_project({"context": "vm/check-head"})
+        self.green("vm/build-and-test", "vm/mac")
+        self.run_tool("--tick", project=train)
+        self.assertEqual(self.gh.did("POST", "/reviews"), [])
+        self.assertIn("7", self.records())
+
+    def test_the_quick_context_defaults_from_checks_context(self):
+        train = self.train_project({})
+        self.green("vm/build-and-test/quick", "vm/mac")
+        self.run_tool("--tick", project=train)
+        self.assertEqual(self.out, ["APPROVED #7 aaaaaaaaaa"])
+
+    def test_a_red_quick_context_disarms(self):
+        train = self.train_project({"context": "vm/check-head"})
+        self.gh.statuses[SHA] = {"vm/check-head": "failure"}
+        self.run_tool("--tick", project=train)
+        self.assertEqual(self.out,
+                         ["RED #7 aaaaaaaaaa: vm/check-head; disarmed"])
+
     def test_a_red_check_disarms_without_approving(self):
         self.gh.statuses[SHA] = {"vm/build-and-test": "success",
                                  "vm/mac": "failure"}

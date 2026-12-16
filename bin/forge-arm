@@ -37,8 +37,10 @@ records:
 - the pull request is closed or merged: the record is dropped (GONE);
 - its head moved: the label comes off and the record is dropped
   (MOVED), since the review was of the old head;
-- `checks.context` or an `--also` context is red (`failure` or
-  `error`) on the head: the label comes off and the record is dropped
+- the head's context or an `--also` context is red (`failure` or
+  `error`) on the head (the head's context is `checks.context`, or
+  `checks.quick`'s under `merge.gate_tier` "train", as forge-merger
+  judges a head): the label comes off and the record is dropped
   (RED), for the reviewer to re-read at a fix;
 - every one of them is green: the approval is posted on that head
   (`APPROVE`, with the recorded body, `commit_id` the head), the label
@@ -89,6 +91,21 @@ def iso(when):
     return when.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def head_context(project):
+    """The context a pull request's head is judged by, as forge-merger
+    judges it: checks.quick's (default checks.context + "/quick") with
+    merge.gate_tier "train" and a checks.quick table, else
+    checks.context. Under "train" a head gets only the quick context;
+    the full one is a train's."""
+    checks = project.section("checks")
+    context = checks.get("context", DEFAULT_CONTEXT)
+    quick = checks.get("quick")
+    if (project.section("merge").get("gate_tier", "head") == "train"
+            and isinstance(quick, dict)):
+        return quick.get("context", context + "/quick")
+    return context
+
+
 class Arm:
     """One agent's armed approvals on one project."""
 
@@ -96,8 +113,7 @@ class Arm:
                  environ=None, out=print):
         self.repo = project.repo
         self.label = project.section("labels").get("armed")
-        self.context = project.section("checks").get("context",
-                                                     DEFAULT_CONTEXT)
+        self.context = head_context(project)
         self.token, self.call, self.out = token, call, out
         self.login = project.bot_login(agent).lower()
         self.path = os.path.join(
