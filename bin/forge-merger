@@ -359,6 +359,9 @@ or a value that is not a time, holds it. An approved pull request held
 by one that is not a time is told so once per head and value, with
 `Blocked-by: #N` as the way to wait for another (agent-forge #622;
 `held-undated.json` in the state directory remembers what was said).
+One held by a `Blocked-by:` line that doesn't parse is told so the same
+way, quoting the line and the forms that do (agent-forge #844;
+`held-unparsed.json`).
 
 **The gate, on a head that contains `main`'s tip:**
 
@@ -1521,6 +1524,9 @@ BASE_CHANGE_TEXT = (
 # agent-forge #622: approved pull requests held by a `Defer-until:` that
 # isn't a time, each head and value said once.
 UNDATED_FILE = "held-undated.json"
+# Which holds for a `Blocked-by:` line that doesn't parse were said.
+UNPARSED_FILE = "held-unparsed.json"
+UNPARSED_REASON = "unparsed Blocked-by line: %s"
 # merge.yield_after_hand_back: places a lately handed-back pull request
 # yields per hand-back (0: off), counting at most YIELD_CAP of them
 # within YIELD_WINDOW.
@@ -2403,7 +2409,7 @@ def eligible(pr, open_numbers, now=None, stacked=None, any_base=False):
             login(standing[0]), standing[0].get("submittedAt"))
     named, unparsed = blocker_state(pr)
     if unparsed:
-        return None, "unparsed Blocked-by line: %s" % unparsed[:60]
+        return None, UNPARSED_REASON % unparsed[:60]
     still = sorted(named & set(open_numbers))
     if still:
         return None, "Blocked-by: %s" % ", ".join("#%d" % n for n in still)
@@ -6548,17 +6554,34 @@ def undated_text(value):
             "itself.\n\n%s" % (value, SIGNATURE))
 
 
-def tell_undated(state_dir, github, prs, undated, live):
-    """[{pr, head, value, result}] for each approved pull request held by
-    a `Defer-until:` that isn't a time (`undated` maps its number to the
-    value). When `live`, each head and value is said once, UNDATED_FILE
+def unparsed_text(line):
+    """What the Merger says on an approved pull request held because
+    `line` starts `Blocked-by:` but doesn't parse (agent-forge #844). The
+    line is quoted in a fence, which `markers_of` drops, so with
+    `merge.blocked_by` "everywhere" this comment holds nothing itself."""
+    return ("Not-a-review\n\nHolding this: the Merger can't read this "
+            "line, and holds the pull request until it is changed:\n\n"
+            "```\n%s\n```\n\n"
+            "To wait for pull requests or issues in this repository, give "
+            "only their numbers: `Blocked-by: #N`, or `Blocked-by: #N, #M`. "
+            "That lifts by itself when they close. If nothing blocks this, "
+            "write `Blocked-by: none` or remove the line. Put any note on "
+            "a line of its own. To wait for something elsewhere, keep the "
+            "line, and change it to `none` when that is done.\n\n%s"
+            % (line, SIGNATURE))
+
+
+def tell_once(state_dir, name, github, prs, held, text, live):
+    """[{pr, head, value, result}] for each pull request in `held`, a
+    map of its number to the value that holds it. When `live`, `text` of
+    the value is said on it once per head and value, the file `name`
     remembering it; pull requests no longer open are forgotten."""
-    path = os.path.join(state_dir, UNDATED_FILE)
+    path = os.path.join(state_dir, name)
     heads = {pr["number"]: pr["headRefOid"] for pr in prs}
     said = {k: v for k, v in load_json(path, {}).items()
             if k.isdigit() and int(k) in heads}
     told = []
-    for number, value in sorted(undated.items()):
+    for number, value in sorted(held.items()):
         key = {"head": heads[number], "value": value}
         entry = dict(key, pr=number)
         if live:
@@ -6568,7 +6591,7 @@ def tell_undated(state_dir, github, prs, undated, live):
                 ok, why = github.write(
                     "POST", "repos/%s/issues/%d/comments" % (REPO_SLUG,
                                                            number),
-                    body=undated_text(value))
+                    body=text(value))
                 entry["result"] = "done" if ok else "refused: " + why
                 if ok:
                     said[str(number)] = key
@@ -11710,7 +11733,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         MAIN_RED_FIXES = MAIN_RED_FIXES | red_fixes_of(
             prs, instance_red_issues(github))
     candidates, approvals, held, spoken = [], {}, {}, []
-    undated = {}
+    undated, unparsed = {}, {}
     when = now()
     heads = {pr["headRefName"]: pr["number"] for pr in prs
              if pr.get("headRefName")}
@@ -11736,6 +11759,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             m = UNDATED_RE.match(why or "")
             if m and not pr.get("isDraft"):
                 undated[pr["number"]] = m.group(1)
+            if (why or "").startswith(UNPARSED_REASON % "") \
+                    and not pr.get("isDraft"):
+                unparsed[pr["number"]] = blocker_state(pr)[1]
             said_after = said_since(pr, approval_of(pr)) \
                 or rebased_since(pr, approval_of(pr))
             if said_after and not pr.get("isDraft"):
@@ -12153,8 +12179,11 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
     if spoken or os.path.exists(os.path.join(state_dir, HELD_FILE)):
         record["spoken"] = tell_spoken(state_dir, github, prs, spoken, live)
     if undated or os.path.exists(os.path.join(state_dir, UNDATED_FILE)):
-        record["undated"] = tell_undated(state_dir, github, prs, undated,
-                                         live)
+        record["undated"] = tell_once(state_dir, UNDATED_FILE, github, prs,
+                                      undated, undated_text, live)
+    if unparsed or os.path.exists(os.path.join(state_dir, UNPARSED_FILE)):
+        record["unparsed"] = tell_once(state_dir, UNPARSED_FILE, github, prs,
+                                       unparsed, unparsed_text, live)
     if HOLD_CONFLICTING or RIGHT_OF_WAY:
         record["holds"] = tell_holds(state_dir, github, prs,
                                      {**held_by, **row_held}, live,

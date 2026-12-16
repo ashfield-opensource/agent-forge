@@ -1123,7 +1123,10 @@ strict line in that text counts: `Blocked-by: #N`, or several numbers
 on one line, `Blocked-by: #N, #M` (commas, semicolons, `and` or
 spaces between them). `Blocked-by: none` (or `(none)`) clears, and a
 line that starts `Blocked-by:` but doesn't parse holds the pull
-request, `unparsed Blocked-by line: ...`, since it was meant as a hold.
+request, `unparsed Blocked-by line: ...`, since it was meant as a hold;
+the Merger says so on an approved one, once per head and line. Another
+repository's number or URL doesn't parse either: such a line holds
+until someone changes it to `none`.
 With [`merge.test_ahead`](#mergetest_ahead)'s `blocked_by`, one held
 only by approved, queued pull requests is still held, but tested ahead
 straight after them.

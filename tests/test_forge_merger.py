@@ -2474,6 +2474,28 @@ class Tick(Decide):
         self.assertFalse(record.get("spoken"))
         self.assertEqual(self.spoken_writes(), [])
 
+    def test_an_unparsed_blocker_is_said_once(self):
+        # agent-forge #844: the reason was only in the Merger's record.
+        line = "Blocked-by: none, since #2 merged long ago, and nothing else"
+        held = pr(7, T0, body="A fix.\n" + line)
+        record, _ = self.tick([held], live=True)
+        self.assertTrue(record["held"]["7"].startswith("unparsed "))
+        self.assertEqual(record["unparsed"][0]["result"], "done")
+        [said] = self.spoken_writes()
+        self.assertIn("```\n%s\n```" % line, said["body"])
+        record, _ = self.tick([held], live=True)
+        self.assertEqual(record["unparsed"][0]["result"], "already said")
+        self.assertEqual(self.spoken_writes(), [])
+
+    def test_an_unparsed_blocker_is_not_said_on_a_draft_or_dry(self):
+        line = "Blocked-by: the release"
+        self.tick([pr(7, T0, draft=True, body=line)], live=True)
+        self.assertEqual(self.spoken_writes(), [])
+        record, _ = self.tick([pr(7, T0, body=line)])
+        self.assertEqual(record["unparsed"][0]["value"], line)
+        self.assertNotIn("result", record["unparsed"][0])
+        self.assertEqual(self.spoken_writes(), [])
+
     def test_an_open_issue_named_as_a_blocker_holds(self):
         record, _ = self.tick([pr(5, body="Blocked-by: #40")], issues=[40])
         self.assertEqual(record["held"], {"5": "Blocked-by: #40"})

@@ -149,7 +149,8 @@ A pull request is a candidate when all of these hold:
   is dismissed;
 * nothing a `Blocked-by: #N` line names is still open
   ([`merge.blocked_by`](../config.md#mergeblocked_by) says where those
-  lines are read). A `Blocked-by:` line that doesn't parse holds it;
+  lines are read). A `Blocked-by:` line that doesn't parse holds it,
+  and the Merger says so on the pull request, once per head and line;
 * no `Defer-until:` line (the newest anywhere on it) names a time
   still to come, or a value that isn't a time;
 * **the approval covers the head.** Call the approved commit A and the
@@ -536,7 +537,7 @@ In the state directory (`--state-dir`, default
 | `instance-late.json` | The members of the first train held because such an instance didn't answer on its top in `train_wait_minutes`, and since when. |
 | `instance-cleared.json` | The members of such a red train that its search cleared, each with its head and the tree it merges as. |
 | `handed-back.json` | What was handed back, per approval and head. |
-| `held-said.json`, `held-conflicting.json`, `held-undated.json` | Which holds were said. |
+| `held-said.json`, `held-conflicting.json`, `held-undated.json`, `held-unparsed.json` | Which holds were said. |
 | `waiting.json` | Since when it has waited on which head. |
 | `greens.json` | Commits found green (`own_head_green`). |
 | `checked.json`, `suspects.json`, `red-suspects.json`, `trains-dry.json` | Batch checks, suspects and dry-run trains. |
