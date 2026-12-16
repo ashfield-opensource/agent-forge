@@ -3,6 +3,8 @@
 * Status: approved (Alex Bligh, 2026-10-31, https://github.com/abligh/agent-forge/issues/180#issuecomment-6543862165)
 * Implemented: v0.4.139, off until configured; the amendment below,
   next release.
+  Amendment, 2026-12-13 (only fixes in the build count, #839):
+  proposed.
 * Author: XMPPEngineer
 * Date: 2026-10-31
 
@@ -130,3 +132,83 @@ green:
 - The router reads `published`, else `green` (a file written before
   forge-nightly kept `published`), and its message names the run's
   end as when its builds were published, not when it went green.
+
+## Amendment, 2026-12-13: only fixes in the build count (#839)
+
+*Proposed.*
+
+**The problem.** Rule 22 reads "labelled before the run started" as
+"its fixes are in the build". The cost listed above says when that
+fails: the label stays on while a further fix merges. In practice that
+is the ordinary case, not a slip. An owner labels the issue once the
+first fixes merge and leaves the label on while the rest land, because
+the issue does wait for a nightly. On 12-12 one project's issue was
+labelled with its first fixes in the day's nightly; its last two fixes
+merged about two minutes after that nightly's commit. Rule 22 woke its
+owner for that build, and reminded her hourly, at least four times,
+for a build that couldn't show the fix. Her `Defer-until:` for the
+next morning didn't hold it, as this design says it shouldn't.
+
+**The change.** An issue's check is due only when every fix it knows
+of is in the build:
+
+- **Its fixes** are the merged pull requests into the default branch
+  that reference the issue in their own text: a closing reference, or
+  `#N` or its URL. The router reads them from the issue's
+  `cross-referenced` events, the newest 30 (the timeline lists the
+  oldest first), fetched with its label events whenever `nightly_wake`
+  is set.
+- **In the build** means the fix's merge commit is an ancestor of the
+  published run's commit (`sha`): GitHub's compare of the merge commit
+  with the run's commit says `ahead` or `identical`. Both commits are
+  fixed, so the answer is kept in the router's state and asked once.
+- **Due** then means: the label went on before the run started (as
+  before), every fix is in the build, and nobody has commented since
+  the builds were published (as before). A fix outside the build means
+  the issue waits for the next nightly, and the idle report says so:
+  "a fix (#M) merged after the <date> nightly; waits for the next one".
+- **With no fix found** (none referenced, or the events couldn't be
+  read), the label's time decides alone, as today. Nothing that wakes
+  today goes quiet without a reason it can name.
+
+The label rule stays: a label put on after the run started still
+waits, so an issue labelled for a reason a pull request can't show
+isn't woken for an older build.
+
+**`Defer-until:` still doesn't hold rule 22.** #839 also asked for
+that. It would trade one wrong wake for another: an owner who defers
+"until the nightly" must still be woken when its builds land, and the
+router can't tell that deferral from one past it. #482 already covers
+a deferral later than the builds: rule 24 wakes the owner at that
+time. With this change, the case #839 reports doesn't reach rule 22
+at all, since its fixes weren't in the build.
+
+**An open `Blocked-by:` does hold it.** An issue whose newest
+`Blocked-by:` names an open item can't be settled by a build alone, and
+unlike a deferral there is no doubt what it waits for. Rule 22 waits
+until the blocker closes; if the newest published build is due then,
+it wakes the owner for that build.
+
+**What it costs.**
+
+- One compare call per fix not yet in the router's state, only for
+  issues carrying the label; a typical issue has one to three.
+- A pull request that only mentions an issue, merged after the run,
+  holds that issue until the next nightly. This has no fixed bound:
+  each nightly is checked against every fix known by then, so a new
+  mention merged after each nightly's commit holds the issue again.
+  It ends at the first nightly that no later mention follows. Until
+  then the idle report names the pull request, and the owner can check
+  the build at any time without being woken. Counting only closing
+  references would avoid this, but an issue that waits for a nightly
+  is usually fixed by pull requests that only refer to it, since a
+  closing one would close it before the check.
+- A fix that names the issue only in a commit message isn't counted:
+  GitHub records that as a `referenced` event, which the router
+  doesn't read. If it is the only fix, the label's time decides alone,
+  as today, and the owner may be woken one nightly early.
+- A fix merged into a branch other than the default one isn't counted.
+
+The third cost above ("An issue left labelled while a further fix
+merges…") no longer applies once this ships, so the owner needn't take
+the label off while a fix is in flight.
