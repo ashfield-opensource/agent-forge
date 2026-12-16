@@ -375,7 +375,11 @@ references one, and rule 21, run in `sweep` beside the idle offer,
 reads `directory` too. With `router.nightly_wake` (rule 22), the
 `published nightly` lookup reads the newest run that published its
 builds, red or green, from forge-nightly's state on the same host the
-same way, for the issues carrying its label. `previous` is the
+same way, for the issues carrying its label, and asks GitHub which of
+their merged fixes that build lacks. The answers never change, so the
+lookup itself keeps them, in `nightly-fixes.json` in the router's
+state directory, whether or not the run sends; a lost file is only
+asked for again. `previous` is the
 last sending run's decisions (`previous.json`, above), read only for a
 module whose `wants_previous` is true after `configure`; it is None on
 the first run, or when the file can't be read, which a module must read

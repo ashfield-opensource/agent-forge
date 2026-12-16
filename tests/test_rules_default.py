@@ -808,6 +808,169 @@ class Rule22(RedFirstCase):
                                              None))
 
 
+class FixesInTheBuild(RedFirstCase):
+    """agent-forge #839: an issue's check is due only on a build that has
+    every merged fix known of."""
+
+    REPO = "example/widget"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(setattr, rules, "ENVIRON", rules.ENVIRON)
+        rules.ENVIRON = {"FORGE_STATE_DIR": tmp.name, "HOME": tmp.name}
+        self.root = tmp.name
+        self.use(wake_project(idle_offer={}))
+        self.status, self.calls, self.refs = {}, [], {}
+
+    def pr(self, number, body="Refs #60", **more):
+        commit = "%040d" % number
+        return dict({"number": number, "merged": True, "body": body,
+                     "baseRefName": merger.MAIN,
+                     "repository": {"nameWithOwner": self.REPO},
+                     "mergeCommit": {"oid": commit},
+                     "closingIssuesReferences": {"nodes": []}}, **more)
+
+    def api(self, *args):
+        self.calls.append(args[0])
+        if args[0] == "graphql":
+            if self.refs is None:
+                raise RuntimeError("gh failed")
+            return {"data": {"repository": {
+                "i%d" % n: {"timelineItems": {"nodes": [
+                    {"source": pr} for pr in prs] + [{"source": {}}, {}]}}
+                for n, prs in self.refs.items()}}}
+        commit = args[0].split("/compare/")[1].split("...")[0]
+        self.assertIn("..." + GREEN["sha"], args[0])
+        status = self.status.get(int(commit))
+        if status is None:
+            raise RuntimeError("gh failed")
+        return {"status": status}
+
+    def look(self, *issues):
+        self.calls = []
+        rules.attach_missing_fixes(self, self.REPO, GREEN["sha"],
+                                   [i for i in issues
+                                    if rules.nightly_due(i)])
+
+    def wakes(self, item):
+        return [d for d in rules.decide(item, self.ctx(issues=[item]))
+                if d.rule == 22]
+
+    def why(self, item):
+        [(_, kind, why)] = rules.owned_issue_states(
+            "LeadDev", self.ctx(issues=[item]))
+        return kind, why
+
+    def test_every_fix_in_the_build(self):
+        self.refs = {60: [self.pr(7), self.pr(8)]}
+        self.status = {7: "ahead", 8: "identical"}
+        item = waiting_issue()
+        self.look(item)
+        self.assertNotIn("missingFixes", item)
+        self.assertEqual(len(self.wakes(item)), 1)
+
+    def test_a_fix_merged_after_the_build_waits_for_the_next(self):
+        for status in ("behind", "diverged"):
+            with self.subTest(status=status):
+                self.setUp()
+                self.refs = {60: [self.pr(7), self.pr(9)]}
+                self.status = {7: "ahead", 9: status}
+                item = waiting_issue()
+                self.look(item)
+                self.assertEqual(self.wakes(item), [])
+                self.assertEqual(self.why(item), (
+                    "waiting", WAITS + " (a fix (#9) merged after the "
+                    "2026-10-09 nightly; waits for the next one)"))
+
+    def test_several_are_all_named(self):
+        self.refs = {60: [self.pr(9), self.pr(8)]}
+        self.status = {8: "behind", 9: "behind"}
+        item = waiting_issue()
+        self.look(item)
+        self.assertEqual(self.why(item)[1], WAITS + " (fixes (#8, #9) "
+                         "merged after the 2026-10-09 nightly; waits for "
+                         "the next one)")
+
+    def test_what_is_no_fix(self):
+        # Only a comment of 10's names the issue; the rest aren't merged
+        # into this repository's default branch.
+        self.refs = {60: [
+            self.pr(10, body="tidy"), self.pr(11, merged=False),
+            self.pr(12, baseRefName="release"),
+            self.pr(13, repository={"nameWithOwner": "example/other"}),
+            self.pr(14, body="Refs #601")]}
+        item = waiting_issue()
+        self.look(item)
+        self.assertEqual(self.calls, ["graphql"])
+        self.assertEqual(len(self.wakes(item)), 1)
+
+    def test_a_closing_reference_is_a_fix(self):
+        self.refs = {60: [self.pr(9, body="", closingIssuesReferences={
+            "nodes": [{"number": 60}]})]}
+        self.status = {9: "behind"}
+        item = waiting_issue()
+        self.look(item)
+        self.assertEqual(item["missingFixes"], [9])
+
+    def test_when_github_cant_say_the_label_decides(self):
+        self.refs = {60: [self.pr(9)]}      # no comparison for 9
+        item = waiting_issue()
+        self.look(item)
+        self.assertEqual(len(self.wakes(item)), 1)
+        # Not kept: asked again next time.
+        self.status = {9: "behind"}
+        self.look(item)
+        self.assertEqual(self.wakes(item), [])
+        self.refs, item = None, waiting_issue()
+        self.look(item)
+        self.assertEqual(len(self.wakes(item)), 1)
+
+    def test_each_comparison_is_asked_once_for_a_build(self):
+        self.refs = {60: [self.pr(7), self.pr(9)]}
+        self.status = {7: "ahead", 9: "behind"}
+        self.look(waiting_issue())
+        self.assertEqual(len(self.calls), 3)
+        self.status, item = {}, waiting_issue()
+        self.look(item)
+        self.assertEqual(self.calls, ["graphql"])
+        self.assertEqual(item["missingFixes"], [9])
+        # Another build's answers are another matter.
+        path = os.path.join(self.root, "widget", "router",
+                            rules.NIGHTLY_FIXES_FILE)
+        with open(path) as handle:
+            kept = json.load(handle)
+        with open(path, "w") as handle:
+            json.dump(dict(kept, sha="0" * 40), handle)
+        self.status = {7: "ahead", 9: "ahead"}
+        item = waiting_issue()
+        self.look(item)
+        self.assertEqual(len(self.calls), 3)
+        self.assertNotIn("missingFixes", item)
+
+    def test_nothing_is_asked_when_the_label_already_says_no(self):
+        late = waiting_issue(labelled="2026-10-09T12:30:00Z")
+        self.look(late)
+        self.assertEqual(self.calls, [])
+
+    def test_an_open_blocker_holds_it_until_it_closes(self):
+        item = waiting_issue(body="Blocked-by: #70")
+        item["blockedBy"] = {70: {"state": "OPEN", "closedAt": None}}
+        self.assertEqual(self.wakes(item), [])
+        self.assertEqual(self.why(item), ("blocked",
+                                          "Blocked-by #70 (open)"))
+        item["blockedBy"] = {70: {"state": "CLOSED",
+                                  "closedAt": "2026-10-09T13:50:00Z"}}
+        self.assertEqual(len(self.wakes(item)), 1)
+
+    def test_a_blocker_in_a_comment_is_not_read(self):
+        item = waiting_issue()
+        item["comments"] = [note(LEADDEV, "2026-10-09T11:30:00Z",
+                                 body="Blocked-by: #70")]
+        item["blockedBy"] = {}
+        self.assertEqual(len(self.wakes(item)), 1)
+
+
 class NightlyWaitIsNotActionable(RedFirstCase):
     """An issue carrying the label waits: rule 15 offers her real work."""
 

@@ -4,7 +4,9 @@
 * Implemented: v0.4.139, off until configured; the amendment below,
   next release.
   Amendment, 2026-12-13 (only fixes in the build count, #839):
-  proposed.
+  approved (Alex Bligh, 2026-12-16, #863: "Approved",
+  https://github.com/ashfield-common/agent-forge/issues/863#issuecomment-7776358044);
+  implemented, next release.
 * Author: XMPPEngineer
 * Date: 2026-10-31
 
@@ -135,7 +137,7 @@ green:
 
 ## Amendment, 2026-12-13: only fixes in the build count (#839)
 
-*Proposed.*
+*Approved, 2026-12-16 (#863).*
 
 **The problem.** Rule 22 reads "labelled before the run started" as
 "its fixes are in the build". The cost listed above says when that

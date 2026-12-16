@@ -207,8 +207,15 @@ key):
     red or green: the owner's, "check it on that build now", naming the
     run, its commit and when it ended, and on a red run what was red
     ("the run is red: build-and-test (test-slow)", from forge-nightly's
-    record; agent-forge #241). A label that old means the fixes
-    were in the build. It
+    record; agent-forge #241). Every fix known of must be in the
+    build too (agent-forge #839): each pull request merged into the
+    default branch whose own text references the issue, among its
+    newest 30 cross-references, with its merge commit an ancestor of
+    the run's. One merged later holds the issue until the next nightly;
+    with none found, or GitHub unable to say, the label's time decides
+    alone. An open item its `Blocked-by:` lines name holds it until
+    that closes, and it is then woken for the newest build if its check
+    is due. It
     applies whatever the issue's `Defer-until:` says: no rule above
     reads one on an issue (only rule 15's offer does). Only while
     neither the project's owner nor an agent has commented on the issue
@@ -250,7 +257,7 @@ agents with nothing to do (off without it):
     on the owner nor on someone outside (nor, with
     `router.nightly_wake`, on a nightly: rule 22, unless its check is
     due: the newest nightly run that published its builds started after
-    the label went on, and neither the owner nor an agent has commented
+    the label went on and has every fix known of, and neither the owner nor an agent has commented
     on the issue since those builds were published), every item its `Blocked-by:`
     lines name is closed or merged (a number naming nothing is left
     out, as for rule 14), and no open pull request by the agent
@@ -419,6 +426,7 @@ Each rule is written as `route_pr` or `route_issue` returning the dict
 `Decision`.
 """
 
+import contextlib
 import dataclasses
 import datetime
 import fnmatch
@@ -2432,6 +2440,30 @@ def red_fallbacks(ctx):
 
 # --- a published nightly wakes what waits for it (rule 22) ---------------------
 
+# The newest cross-references of each issue labelled before the newest
+# published nightly started: among them, the fixes whose merge commits
+# rule 22 looks for in that build.
+FIXES_QUERY = """
+query($owner:String!, $name:String!) {
+  repository(owner:$owner, name:$name) {
+%s
+  }
+}"""
+FIXES_FIELD = (
+    "    i%d: issue(number:%d) {\n"
+    "      timelineItems(last:30, itemTypes:[CROSS_REFERENCED_EVENT]) {\n"
+    "        nodes { ... on CrossReferencedEvent { source {\n"
+    "          ... on PullRequest { number merged baseRefName body\n"
+    "            repository { nameWithOwner } mergeCommit { oid }\n"
+    "            closingIssuesReferences(first:20) { nodes { number } }\n"
+    "          } } } }\n"
+    "      }\n"
+    "    }")
+# In the router's state directory: {"sha": the build's commit, "in":
+# {merge commit: whether the build has it}}. Both commits are fixed, so
+# an answer never goes stale; another build's are dropped.
+NIGHTLY_FIXES_FILE = "nightly-fixes.json"
+
 
 def published_nightly(project, environ=None, now=None):
     """The newest nightly run that published its builds, red or green,
@@ -2463,8 +2495,10 @@ def published_nightly(project, environ=None, now=None):
 def attach_published_nightly(github, repo, prs, issues):
     """Rule 22's lookup, with `router.nightly_wake`: give each open issue
     carrying its label `publishedNightly`, the newest nightly run that
-    published its builds, as `published_nightly` reads it. It reads
-    forge-nightly's state on this host, not GitHub."""
+    published its builds, as `published_nightly` reads it, from
+    forge-nightly's state on this host. Then, for those whose check
+    would be due by the label's time, ask GitHub which of their fixes
+    that build lacks (`attach_missing_fixes`)."""
     if NIGHTLY_WAKE is None or PROJECT is None:
         return
     built = None
@@ -2475,6 +2509,73 @@ def attach_published_nightly(github, repo, prs, issues):
             built = published_nightly(PROJECT, ENVIRON) or {}
         if built:
             issue["publishedNightly"] = dict(built)
+    if built:
+        attach_missing_fixes(github, repo, built["sha"],
+                             [i for i in issues if nightly_due(i)])
+
+
+def merged_fixes(answer, number, repo):
+    """{pull request: merge commit} from one issue's answer to
+    `FIXES_QUERY`: the pull requests of this repository merged into the
+    default branch whose own text references the issue. GitHub lists one
+    whose comments alone name it too; that is no fix."""
+    found = {}
+    for node in ((answer or {}).get("timelineItems") or {}).get("nodes") \
+            or ():
+        pr = (node or {}).get("source") or {}
+        home = (pr.get("repository") or {}).get("nameWithOwner") or ""
+        commit = (pr.get("mergeCommit") or {}).get("oid")
+        if pr.get("merged") and commit and home.lower() == repo.lower() \
+                and pr.get("baseRefName") == merger.MAIN \
+                and number in referenced_by(pr):
+            found[pr["number"]] = commit
+    return found
+
+
+def attach_missing_fixes(github, repo, sha, issues):
+    """Give each of `issues` with a fix that isn't in the build of `sha`
+    `missingFixes`, those pull requests' numbers, in order. What GitHub
+    can't say (the events, or a comparison) holds nothing: the label's
+    time then decides alone."""
+    if not issues:
+        return
+    owner, name = repo.split("/")
+    query = FIXES_QUERY % "\n".join(
+        FIXES_FIELD % (i["number"], i["number"]) for i in issues)
+    try:
+        answer = github.api("graphql", "-f", "query=" + query,
+                            "-F", "owner=" + owner, "-F", "name=" + name
+                            )["data"]["repository"]
+    except Exception:  # noqa: BLE001 - gh's failures vary
+        return
+    kept = state.load(os.path.join(locks.state_dir(
+        PROJECT.name, "router", ENVIRON, create=False), NIGHTLY_FIXES_FILE))
+    known = kept.get("in") if kept.get("sha") == sha else None
+    known = dict(known) if isinstance(known, dict) else {}
+    before = dict(known)
+    for issue in issues:
+        fixes = merged_fixes(answer.get("i%d" % issue["number"]),
+                             issue["number"], repo)
+        missing = []
+        for number, commit in sorted(fixes.items()):
+            if commit not in known:
+                try:
+                    status = github.api(
+                        "/repos/%s/compare/%s...%s?per_page=1" % (
+                            repo, commit, sha),
+                        "--jq", "{status: .status}")["status"]
+                except Exception:  # noqa: BLE001 - gh's failures vary
+                    continue
+                known[commit] = status in ("ahead", "identical")
+            if not known[commit]:
+                missing.append(number)
+        if missing:
+            issue["missingFixes"] = missing
+    if known != before:
+        with contextlib.suppress(OSError):
+            state.save(os.path.join(locks.state_dir(
+                PROJECT.name, "router", ENVIRON), NIGHTLY_FIXES_FILE),
+                {"sha": sha, "in": known})
 
 
 def awaits_nightly(issue):
@@ -2501,8 +2602,8 @@ def deferred_past_nightly(issue):
 def nightly_due(issue):
     """Whether an issue carrying `router.nightly_wake`'s label has its
     check due: the newest nightly run that published its builds started
-    after the label went on (so its fixes are in them, as rule 22 reads
-    it), and nobody in `BLOCKER_WRITERS` (the project's owner and its
+    after the label went on, every fix known of is in them (none is in
+    `missingFixes`), and nobody in `BLOCKER_WRITERS` (the project's owner and its
     agents) has commented on the issue since those builds were
     published. A comment after them says what is left, so the issue
     waits again until the next nightly. The idle offer (rule 15) counts
@@ -2515,7 +2616,8 @@ def nightly_due(issue):
             or not built.get("ended"):
         return False
     labelled = labelled_at(issue, NIGHTLY_WAKE["label"])
-    if labelled is None or labelled >= built["started"]:
+    if labelled is None or labelled >= built["started"] \
+            or issue.get("missingFixes"):
         return False
     said = [as_stamp(c.get("createdAt"))
             for c in issue.get("comments") or ()
@@ -2527,15 +2629,21 @@ def nightly_due(issue):
 def nightly_wait_reason(issue):
     """Why an issue carrying `router.nightly_wake`'s label isn't due, as
     the idle report says it: no nightly has published its builds since
-    the label went on, or one has and an agent commented after them,
-    which reads as the work left waiting for the next nightly. The
-    second names that nightly, so an owner whose work left is a turn on
+    the label went on; or one has, without a fix that merged later; or
+    an agent commented after them, which reads as the work left waiting
+    for the next nightly. The last two name that nightly, so an owner whose work left is a turn on
     its builds can see the label is the wrong one (see docs/router.md:
     take it off and set a `Defer-until:` instead)."""
     built = issue.get("publishedNightly")
     if isinstance(built, dict) and built.get("started") \
             and built.get("ended"):
         labelled = labelled_at(issue, NIGHTLY_WAKE["label"])
+        missing = issue.get("missingFixes")
+        if missing:
+            return "%s (%s) merged after the %s nightly; waits for the " \
+                "next one" % ("a fix" if len(missing) == 1 else "fixes",
+                              ", ".join("#%d" % n for n in missing),
+                              built["started"][:10])
         if labelled is not None and labelled < built["started"]:
             return "commented after the %s nightly; waits for the next " \
                 "one" % built["started"][:10]
@@ -2556,9 +2664,10 @@ def labelled_at(issue, label):
 
 def nightly_turn(issue, roster, ctx):
     """Rule 22: an open issue carrying `router.nightly_wake`'s label,
-    with an owner, not parked, labelled before the newest nightly run
-    that published its builds started (so its fixes are in those
-    builds), red or green, and that neither the project's owner nor an
+    with an owner, not parked, whose `Blocked-by:` lines name nothing
+    open, labelled before the newest nightly run that published its
+    builds started, red or green, with every fix known of in those
+    builds, and that neither the project's owner nor an
     agent has commented on since those builds were published
     (`nightly_due`), is its owner's turn: the event is the run's end,
     so it is woken once for that run, then reminded about hourly until
@@ -2571,7 +2680,7 @@ def nightly_turn(issue, roster, ctx):
             or not built.get("ended"):
         return None
     owner = issue_owner(issue, roster)
-    if not owner or parked(issue):
+    if not owner or parked(issue) or blocked(issue):
         return None
     if not nightly_due(issue):
         return None

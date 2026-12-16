@@ -1508,30 +1508,41 @@ nightly.json on the router's host (one whose `nightly.release_jobs`
 succeeded; without that key, a green run), else `green`, while the
 file is fresh; a record without `started` (written before
 forge-nightly kept it) wakes nobody. A later such run wakes her again
-while the label stays on, so she takes it off once she has checked,
-and while a further fix is in flight, and puts it back when that fix
-merges.
+while the label stays on, so she takes it off once she has checked.
+A build counts only when it has every fix the router knows of: the
+pull requests merged into the default branch whose own text references
+the issue (a closing reference, `#N` or its URL; a fix named only in a
+commit message isn't seen), among the issue's newest 30
+cross-references. When one merged after that nightly's commit, the
+issue waits for the next nightly, and the idle report says
+`<label> (a fix (#M) merged after the <date> nightly; waits for the
+next one)`, so the label can stay on while a further fix is in flight.
+With no fix found, or when GitHub can't say, the label's time decides
+alone. An open item named by the issue's `Blocked-by:` lines holds the
+wake too, until it closes; the lines are read in the issue's body only,
+so one in a comment holds nothing, unless `router.issue_blocked_by` is
+`"agents"` (agent-forge #839).
 An issue carrying the label is also not actionable for the idle offer,
 the merge notice or the hand-over count, while it waits: as a waiting
 label makes it wait. Its check is due, and it is actionable again,
-once a run that published its builds started after the label went on
-and neither the project's owner nor an agent has commented on the
-issue since those builds were published. Without that, the owner was
-woken once by rule 22, and the issue then sat as waiting however many
-nightlies came after. A comment after the builds (what is left, such
-as a half that needs another machine) makes it wait again until the
-next such run; a `Defer-until:` still to come, or another waiting
-label, keeps it waiting. So the label means "needs a newer nightly":
-when what is left is a turn on builds already published (a half on
-another machine, say), take the label off and set a `Defer-until:` for
-the turn instead. If the label stays on, a `Defer-until:` later than
-the newest published nightly's builds still counts: rule 24 wakes the
-owner when it passes, and until then the idle report lists it as
-`Defer-until`. An earlier one doesn't: while the label is on, rule 24
-doesn't remind about it, and the idle report lists the issue as
-`<label> (commented after the <date> nightly; waits for the next one)`,
-or `(no nightly since the label went on)` (agent-forge #482).
-Needs the `nightly` section. Off without the key.
+once a run that published its builds started after the label went on,
+with every fix in its build, and neither the project's owner nor an
+agent has commented on the issue since those builds were published.
+Without that, the owner was woken once by rule 22, and the issue then
+sat as waiting however many nightlies came after. A comment after the
+builds (what is left, such as a half that needs another machine) makes
+it wait again until the next such run; a `Defer-until:` still to come,
+or another waiting label, keeps it waiting. So the label means "needs a
+newer nightly": when what is left is a turn on builds already published
+(a half on another machine, say), take the label off and set a
+`Defer-until:` for the turn instead. If the label stays on, a
+`Defer-until:` later than the newest published nightly's builds still
+counts: rule 24 wakes the owner when it passes, and until then the idle
+report lists it as `Defer-until`. An earlier one doesn't: while the
+label is on, rule 24 doesn't remind about it, and the idle report lists
+the issue as `<label> (commented after the <date> nightly; waits for the
+next one)`, or `(no nightly since the label went on)` (agent-forge
+#482). Needs the `nightly` section. Off without the key.
 `agent_forge/rules_default.py` (rule 22) has the detail, and
 [designs/0040](designs/0040-a-green-nightly-wakes-what-waits-for-it.md)
 the reasons.
