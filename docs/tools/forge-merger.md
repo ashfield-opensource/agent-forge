@@ -487,7 +487,12 @@ Each tick ends with one line:
     TICK 4 eligible, 2 approved but held; #12 UPDATE (done)
 
 (`DRY-RUN` instead of `TICK` under `--dry-run`; `nothing to do` when
-there are no decisions), plus a `STALLED:` line when stalled. It
+there are no decisions), plus a `STALLED:` line when stalled. A live
+tick that waits on a head says why on a line of its own, `WAIT #N
+<sha>: <reason>`, when it starts waiting on that head and again each
+time the reason changes, so a log shows what a long wait is for before
+it is `STALLED` (agent-forge #876; the reason is kept in
+`waiting.json`). It
 appends one JSON record to `merger.jsonl`: the default branch's tip,
 `held` with reasons, the `queue`, the `decisions` (each with `pr`,
 `action`, `to`, `reason` and `result`), `urgent` (every open pull

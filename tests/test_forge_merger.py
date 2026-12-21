@@ -2387,8 +2387,13 @@ class Tick(Decide):
     def test_live_hands_back_then_waits_on_the_next(self):
         record, lines = self.tick([self.item(), self.unreviewed()],
                                   conclusions=(), live=True)
-        self.assertEqual(lines, ["TICK 2 eligible, 0 approved but held; "
-                                 "#4 HAND-BACK to Reviewer (done); #5 WAIT"])
+        self.assertEqual(lines[:1], ["TICK 2 eligible, 0 approved but held; "
+                                     "#4 HAND-BACK to Reviewer (done); #5 "
+                                     "WAIT"])
+        # agent-forge #876: why #5 waits, said once.
+        self.assertEqual(lines[1:], ["WAIT #5 %s: vm/build-and-test is "
+                                     "absent" % record["decisions"][1]
+                                     ["head"][:10]])
 
     # The queue.
 
@@ -2524,6 +2529,27 @@ class Tick(Decide):
         self.waits(0)
         record, lines = self.waits(29)
         self.assertNotIn("stalled", record)
+        self.assertEqual(len(lines), 1)
+
+    def test_a_waits_reason_is_said_once_each_time_it_changes(self):
+        # agent-forge #876: a WAIT on the TICK line named no reason.
+        _, lines = self.waits(0)
+        self.assertEqual(lines[1:], ["WAIT #5 %s: vm/build-and-test is "
+                                     "pending" % self.head[:10]])
+        _, lines = self.waits(1)
+        self.assertEqual(lines[1:], [])
+        path = os.path.join(self.state, "waiting.json")
+        saved = m.load_json(path, {})
+        self.assertEqual(saved["reason"], "vm/build-and-test is pending")
+        # A changed reason is said again, and keeps the wait's start.
+        saved["reason"] = "something else"
+        m.save_json(path, saved)
+        record, lines = self.waits(30)
+        self.assertEqual(lines[1], "WAIT #5 %s: vm/build-and-test is "
+                         "pending" % self.head[:10])
+        self.assertEqual(record["stalled"]["minutes"], 30)
+        # A dry run says nothing of it.
+        _, lines = self.waits(31, live=False)
         self.assertEqual(len(lines), 1)
 
     def test_a_wait_of_30_minutes_on_one_head_is_stalled(self):
@@ -3252,7 +3278,9 @@ class CiStale(RepoCase):
             "run": 7, "status": "in_progress",
             "since": "2026-10-07T11:40:00Z"}])
         self.assertEqual(self.github.writes, [])
-        self.assertEqual(len(lines), 1)
+        # agent-forge #876: the TICK line, then why it waits.
+        self.assertEqual(lines[1:], ["WAIT #5 %s: ci has not finished on "
+                                     "the head" % decision["head"][:10]])
 
     def test_jobs_github_cannot_read_are_unfinished(self):
         def broken():

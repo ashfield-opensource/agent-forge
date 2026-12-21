@@ -4374,10 +4374,18 @@ def stalled_for(state_dir, waiting, when, check_state=None, repo=None,
                                                  waiting["head"])
     except (KeyError, TypeError, ValueError):
         same = False
-    if not same:
-        began = when
-        save_json(path, {"pr": waiting["pr"], "head": waiting["head"],
-                         "since": iso(when)})
+    reason = waiting.get("reason") if waiting.get("action") == "WAIT" \
+        else None
+    if not same or since.get("reason") != reason:
+        # agent-forge #876: the log says why, once each time the
+        # reason changes, as `waiting["said"]`.
+        if not same:
+            began = when
+        if reason:
+            waiting["said"] = reason
+        save_json(path, dict({"pr": waiting["pr"], "head": waiting["head"],
+                              "since": iso(began)},
+                             **({"reason": reason} if reason else {})))
     waited = when - began
     limit, since = STALL_AFTER, began
     if waiting.get("action") == "WAIT":
@@ -13585,6 +13593,10 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                         " to %s" % d["to"] if "to" in d else "",
                         " (%s)" % d["result"] if "result" in d else "")
         for d in record["decisions"]) or "nothing to do"))
+    if waiting is not None and waiting.get("said"):
+        # agent-forge #876: why the head waits, once per reason.
+        out("WAIT #%d %s: %s" % (waiting["pr"], waiting["head"][:10],
+                                waiting["said"]))
     stalled = record.get("stalled")
     wait = (record.get("train_waits") or {}).get(str((stalled or {}).get(
         "pr")))
