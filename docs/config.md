@@ -1473,8 +1473,10 @@ red for `fallback_hours` with no comment by its owner for as long, is
 offered to the developer idle longest, other than its owner, once for
 each time it is reported red (rule 21); nothing is reassigned
 automatically. A quiet label, or a label starting `Status:waiting-`,
-parks it, as for any issue. A step issue of `nightly.step_issues`
-(designs/0051) is a red-build issue of its own, its owner's turn.
+parks it, as for any issue, and a `Blocked-by:` naming an open item
+or a `Defer-until:` still to come holds it (agent-forge #875). A step
+issue of `nightly.step_issues` (designs/0051) is a red-build issue of
+its own, its owner's turn.
 With `everyone: true` (needs `nightly.step_issues`), the idle offer
 (rule 15) gives every idle developer an open step issue first, oldest
 first and whoever owns it, skipping one a pull request references, and

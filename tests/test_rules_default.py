@@ -283,6 +283,20 @@ class Rule20(RedFirstCase):
         got = self.decided(red_issue(owner=None))
         self.assertNotEqual(got.rule, 20)
 
+    def test_held_by_a_defer_until_or_an_open_blocker(self):
+        # agent-forge #875: as every other offer is.
+        item = red_issue()
+        item["body"] = "Defer-until: 2026-10-10T11:30:00Z"
+        self.assertNotEqual(self.decided(item).rule, 20)
+        item["body"] = "Defer-until: 2026-10-09T13:30:00Z"
+        self.assertEqual(self.decided(item).rule, 20)
+        item["body"] = "Blocked-by: #70"
+        item["blockedBy"] = {70: {"state": "OPEN", "closedAt": None}}
+        self.assertNotEqual(self.decided(item).rule, 20)
+        item["blockedBy"] = {70: {"state": "CLOSED",
+                                  "closedAt": "2026-10-09T13:50:00Z"}}
+        self.assertEqual(self.decided(item).rule, 20)
+
     def test_without_the_runs_context_it_never_applies(self):
         self.assertNotEqual(rules.route_issue(red_issue(), self.roster)
                             ["rule"], 20)
@@ -367,6 +381,14 @@ class EveryoneOffered(RedFirstCase):
         offers = {d.agent: d.line for d in got if d.rule == 15}
         self.assertTrue(offers["Helper"].startswith("#30 "), offers)
 
+    def test_not_one_deferred(self):
+        # agent-forge #875.
+        step = step_issue(50, "test-slow")
+        step["body"] = "Defer-until: 2026-10-10T11:30:00Z"
+        got = self.sweep([step, plain_issue(30, "Helper")])
+        offers = {d.agent: d.line for d in got if d.rule == 15}
+        self.assertTrue(offers["Helper"].startswith("#30 "), offers)
+
     def test_without_everyone_a_step_is_its_owners_turn(self):
         self.use(red_project({}, idle_offer={}))
         item = step_issue(50, "test-slow", owner="Helper")
@@ -403,7 +425,7 @@ class Rule21(RedFirstCase):
             None, "UIDev", 21, "#40 " + RED,
             "#40 says the nightly is red since 11:00Z, and for 2 h no pull "
             "request has referenced it and its owner, LeadDev, hasn't "
-            "commented. You are idle: take it (move its owner label to "
+            "commented in that time. You are idle: take it (move its owner label to "
             "Owner:UIDev and say so on the issue) and fix it first, unless "
             "a pull request is about to reference it.",
             reminder=router.ONCE)])
@@ -452,6 +474,32 @@ class Rule21(RedFirstCase):
     def test_not_when_parked(self):
         self.assertEqual(self.fallbacks(issues=[red_issue(
             labels=["Status:waiting-backlog"])]), [])
+
+    def test_not_while_deferred_or_blocked(self):
+        # agent-forge #875: a future Defer-until, or a Blocked-by naming
+        # an open item, in the body holds the offer; one passed doesn't.
+        item = red_issue()
+        item["body"] = "Defer-until: 2026-10-10T11:30:00Z"
+        self.assertEqual(self.fallbacks(issues=[item]), [])
+        item["body"] = "Defer-until: 2026-10-09T13:30:00Z"
+        self.assertEqual([d.agent for d in self.fallbacks(issues=[item])],
+                         ["UIDev"])
+        item["body"] = "Blocked-by: #70"
+        item["blockedBy"] = {70: {"state": "OPEN", "closedAt": None}}
+        self.assertEqual(self.fallbacks(issues=[item]), [])
+        item["blockedBy"] = {70: {"state": "CLOSED",
+                                  "closedAt": "2026-10-09T13:50:00Z"}}
+        self.assertEqual([d.agent for d in self.fallbacks(issues=[item])],
+                         ["UIDev"])
+
+    def test_the_owners_app_counts_as_the_owner(self):
+        # The owner's comments come from her App; within fallback_hours
+        # they hold the offer, with or without REST's "[bot]".
+        for login in (LEADDEV, LEADDEV + "[bot]"):
+            with self.subTest(login=login):
+                said = note(login, "2026-10-09T12:30:00Z")
+                self.assertEqual(self.fallbacks(
+                    issues=[red_issue(comments=[said])]), [])
 
     def test_not_to_a_developer_with_a_turn(self):
         busy = plain_issue(31, owner="UIDev")

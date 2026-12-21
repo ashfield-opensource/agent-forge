@@ -179,7 +179,9 @@ build check's poster, else its creation. It is **in hand** when an
 open pull request, by anyone, references it (as rule 15 reads a
 reference). It is **parked** when it has a quiet label or a label
 starting `Status:waiting-` (the labels' `status_prefix`). It is
-**rerunning** while forge-nightly has dispatched a rerun with
+**held** when its `Blocked-by:` lines name an open item or its newest
+`Defer-until:` is still to come, as for any issue (agent-forge #875).
+It is **rerunning** while forge-nightly has dispatched a rerun with
 `nightly.defer_until` (designs/0048 §5), its expected end
 (`dispatched.until`) is still to come, and no red run has ended since
 the dispatch: nobody is woken to say there is nothing to do while it
@@ -187,8 +189,8 @@ runs. The `red builds` lookup reads the tools' state. Off without the
 key:
 
 20. after rules 9-11 and 18, and before rule 12: an open red-build
-    issue with an owner (the item owner), not parked, not in hand, not
-    rerunning, on
+    issue with an owner (the item owner), not parked, not held, not in
+    hand, not rerunning, on
     which the owner hasn't commented since its red event: the owner's,
     "red builds go first", reminded as any turn. The event is the red
     event, so a new red run wakes her again; her comment ends it, and
@@ -269,8 +271,9 @@ agents with nothing to do (off without it):
     With `red_first.everyone` (designs/0051), an idle developer (as
     rule 16 reads one) is offered instead an open step issue of a red
     nightly (`nightly.step_issues`), whoever owns it, oldest first and
-    one not yet offered that run if there is one, skipping a parked one,
-    one a pull request references and one rerunning: "take it".
+    one not yet offered that run if there is one, skipping a parked or
+    held one, one a pull request references and one rerunning: "take
+    it".
     The event is when the idle period began, and it is about no item,
     so it is offered once per idle period, never reminded, and the
     next idle period offers again. With `idle_offer.retell_minutes`
@@ -309,8 +312,8 @@ false` keeps her issues: rule 16 never asks for one to be handed on.
 
 With `router.red_first` as well (designs/0039; off without either):
 
-21. an open red-build issue, not parked, not in hand and not
-    rerunning, whose red
+21. an open red-build issue, not parked, not held, not in hand and
+    not rerunning, whose red
     event is at least `red_first.fallback_hours` old and whose owner
     hasn't commented on it for as long: the idle developer (as rule 16
     reads one) idle longest, the name breaking a tie, other than its
@@ -2352,13 +2355,25 @@ def parked(issue):
         or any(l.startswith(WAITING_PREFIX) for l in labels)
 
 
+def held(issue, ctx):
+    """Whether something written on the issue holds it: a `Blocked-by:`
+    naming an open item, or a `Defer-until:` time still to come, as
+    every other offer reads them. Rules 15, 20 and 21 then leave a
+    red-build issue alone, as they leave a parked one (agent-forge
+    #875)."""
+    if blocked(issue):
+        return True
+    until = deferred_until(issue)
+    return until is not None and until > ctx.when
+
+
 def red_turn(issue, owner, comments, roster, ctx):
     """Rule 20: an open red-build issue the owner hasn't commented on
     since its red event, and that no open pull request references, is
     the owner's turn, reminded as any turn is. None otherwise."""
     red = red_build(issue)
     if red is None or ctx is None or not owner or parked(issue) \
-            or rerunning(red, ctx):
+            or held(issue, ctx) or rerunning(red, ctx):
         return None
     n = issue["number"]
     if in_hand(n, ctx) or \
@@ -2374,7 +2389,8 @@ def red_turn(issue, owner, comments, roster, ctx):
 def open_steps(ctx):
     """With `router.red_first.everyone` (designs/0051): the open step
     issues of a red nightly, oldest first, that rule 15 offers every
-    idle developer: not parked, not in hand, not rerunning. [] without
+    idle developer: not parked, not held, not in hand, not rerunning.
+    [] without
     it."""
     if RED_FIRST is None or not RED_FIRST.get("everyone"):
         return []
@@ -2382,7 +2398,8 @@ def open_steps(ctx):
     for issue in ctx.issues:
         red = red_build(issue)
         if red is None or not red.get("step") or parked(issue) \
-                or in_hand(issue["number"], ctx) or rerunning(red, ctx):
+                or held(issue, ctx) or in_hand(issue["number"], ctx) \
+                or rerunning(red, ctx):
             continue
         found.append(issue)
     return sorted(found, key=lambda i: (i.get("createdAt") or "",
@@ -2391,7 +2408,7 @@ def open_steps(ctx):
 
 def red_fallbacks(ctx):
     """Rule 21: ([Decision], {agent offered}): each open red-build issue
-    not parked and not in hand, whose red event is `fallback_hours` old
+    not parked, held or in hand, whose red event is `fallback_hours` old
     and whose owner hasn't commented on it for as long, offered to the
     idle developer idle longest (the name breaks a tie), other than its
     owner (or her stand-in), with no turn of her own and of a kind rule
@@ -2408,8 +2425,9 @@ def red_fallbacks(ctx):
     for issue in sorted(ctx.issues, key=lambda i: i["number"]):
         red = red_build(issue)
         n = issue["number"]
-        if red is None or parked(issue) or in_hand(n, ctx) \
-                or red["event"] > cutoff or rerunning(red, ctx):
+        if red is None or parked(issue) or held(issue, ctx) \
+                or in_hand(n, ctx) or red["event"] > cutoff \
+                or rerunning(red, ctx):
             continue
         if red.get("step") and RED_FIRST.get("everyone"):
             # Rule 15 offers it to everyone idle already.
@@ -2432,7 +2450,8 @@ def red_fallbacks(ctx):
             "request is about to reference it." % (
                 n, red["what"], since_text(red["event"], ctx.when),
                 "%g" % hours,
-                "its owner, %s, hasn't commented" % owner if owner
+                "its owner, %s, hasn't commented in that time" % owner
+                if owner
                 else "nobody owns it", OWNER_PREFIX + pick),
             reminder=ONCE))
     return decisions, taken
