@@ -6031,6 +6031,41 @@ class TickAhead(RepoCase):
                                           {}))
         red = {"results": {"x": {"tree": "t6", "ok": False}}}
         self.assertIsNone(m.train_boarded(last, five, red))
+        # agent-forge #874: nor one whose top the build check gave up
+        # on, which it never runs again: its members are updated as
+        # if it were red, rather than wait for ever.
+        entries[1]["sha"] = "top"
+        gave_up = {"ahead_errors": {"top": m.CHECK_MAX_ERRORS}}
+        self.assertIsNone(m.train_boarded(last, five, gave_up))
+        trying = {"ahead_errors": {"top": m.CHECK_MAX_ERRORS - 1}}
+        self.assertEqual(m.train_boarded(last, five, trying), 2)
+        other = {"ahead_errors": {"else": m.CHECK_MAX_ERRORS}}
+        self.assertEqual(m.train_boarded(last, five, other), 2)
+        self.assertEqual(m.train_boarded(last, five,
+                                         {"ahead_errors": []}), 2)
+
+    def test_a_given_up_train_top_is_not_in_the_way(self):
+        # agent-forge #874: a top the build check started and gave up
+        # on will never finish, so a merge outside the train spends
+        # nothing; while it is still being tried, it waits.
+        entries = [{"pr": 5, "head": "a", "tree": "t5", "sha": "top"}]
+        last = {"trains": True, "entries": entries,
+                "batch": {"size": 1, "trees": ["t5"]}}
+        seven = {"number": 7, "headRefOid": "c"}
+        started = {"ahead_started": {"top": "2026-12-21T08:00:00Z"}}
+        self.assertEqual(m.train_in_the_way(last, seven, started),
+                         entries)
+        self.assertEqual(m.train_in_the_way(
+            last, seven, dict(started, ahead_errors={
+                "top": m.CHECK_MAX_ERRORS - 1})), entries)
+        self.assertIsNone(m.train_in_the_way(
+            last, seven, dict(started, ahead_errors={
+                "top": m.CHECK_MAX_ERRORS})))
+
+    def test_check_max_errors_is_the_build_check_s(self):
+        # agent-forge #874: the Merger's copy of forge-pr-check's limit.
+        self.assertEqual(m.CHECK_MAX_ERRORS,
+                         load_tool("forge-pr-check").MAX_ERRORS)
 
     def test_later_batches_are_written_and_fixed_once_started(self):
         # designs/0035 part 2.

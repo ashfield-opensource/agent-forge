@@ -1308,7 +1308,8 @@ LOGS_AGE = datetime.timedelta(days=14)
 LOGS_MAX = 64 * 1024 * 1024
 # How long a timed-out step's process group has between SIGTERM and SIGKILL.
 KILL_GRACE_S = 10
-# Failures to prepare a head's worktree before it is given up on.
+# Failures to prepare a head's worktree before it is given up on (and
+# forge-merger's CHECK_MAX_ERRORS, which a test pins equal).
 MAX_ERRORS = 3
 # How long a head just started is left to its worker before another
 # tick may start it: longer than a worker takes to take its lock.
