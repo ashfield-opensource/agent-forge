@@ -50,12 +50,21 @@ itself: the caller reads every owner comment after the ask as the
 answer, so one whose text no longer matches what was written makes the
 set untrustworthy. The remedy is one fresh comment.
 
+**An ask edited after the decision isn't what was decided.** A comment
+older than the ask's last edit is left out, with a
+`BEFORE-THE-ASK-WAS-EDITED` line; if none is newer, exit 2. A comment's
+edit time is in its `updated_at`. A body's is only in GraphQL, which
+needs a token, so with none a decision on `body` is exit 2.
+
 **Reads only**, as $FORGE_AGENT's App if set, else $GH_TOKEN, else
-anonymously. `--repo` defaults to the project's.
+anonymously, which can't answer for `body`. `--repo` defaults to the
+project's.
 
 Exit 0 a decision of record exists (printed); 1 none does; 2 it could
-not tell: the API failed, the named ask isn't on that item, or a
-candidate was edited. A check never answers "don't know" with "no".
+not tell: the API failed, the named ask isn't on that item, a candidate
+was edited, the ask was edited after every decision, or no token could
+read whether it was. A check never answers "don't know" with "no", nor
+with "yes".
 """
 import argparse
 import os
@@ -96,12 +105,35 @@ def edited(comment):
     return comment.get("updated_at") != comment.get("created_at")
 
 
+BODY_EDITED_QUERY = """query($o:String!,$n:String!,$i:Int!){
+  repository(owner:$o,name:$n){issueOrPullRequest(number:$i){
+    ... on Issue{lastEditedAt} ... on PullRequest{lastEditedAt}}}}"""
+
+
+def body_edited_at(repo, issue, token, call):
+    """When the item's body was last edited, None if it never was. REST
+    has no such field: an issue's `updated_at` moves with every comment."""
+    owner, name = repo.split("/", 1)
+    status, doc = github.graphql(token, BODY_EDITED_QUERY,
+                                 {"o": owner, "n": name, "i": issue}, call)
+    doc = doc if isinstance(doc, dict) else {}
+    item = ((doc.get("data") or {}).get("repository")
+            or {}).get("issueOrPullRequest")
+    if status != 200 or doc.get("errors") or not item \
+            or "lastEditedAt" not in item:
+        raise DecisionError("cannot read whether the body of %s#%d was "
+                            "edited (%s)" % (repo, issue, status))
+    return item["lastEditedAt"]
+
+
 def decisions(repo, issue, answering, token=None, call=github.api_call,
               configured=None, notes=None):
     """Owner comments on `issue` newer than the ask `answering` names (a
     comment id, or "body"). `configured` is the configuration's `owner`,
     who decides on an organization's repository; `notes` collects what
-    the answer must say beside it (UNVERIFIED-ORG-ROLE)."""
+    the answer must say beside it (UNVERIFIED-ORG-ROLE,
+    BEFORE-THE-ASK-WAS-EDITED)."""
+    notes = [] if notes is None else notes
     status, info = github.rest(token, "GET", "/repos/%s" % repo, call=call)
     owner = (info.get("owner") or {}).get("login") if status == 200 else None
     if not owner:
@@ -117,7 +149,7 @@ def decisions(repo, issue, answering, token=None, call=github.api_call,
             raise DecisionError(
                 "%s is not an active admin of %s, so their comments are no "
                 "decision of record there" % (configured, owner))
-        if role is None and notes is not None:
+        if role is None:
             notes.append("UNVERIFIED-ORG-ROLE: could not read whether %s is "
                          "an admin of %s" % (configured, owner))
         owner = configured
@@ -142,6 +174,10 @@ def decisions(repo, issue, answering, token=None, call=github.api_call,
                 "than; a decision is scoped to the item it was written on"
                 % (answering, repo, issue))
         asked_at = ask.get("created_at", "")
+        if not ask.get("updated_at"):
+            raise DecisionError("cannot read whether comment %d was edited"
+                                % answering)
+        ask_edited = ask["updated_at"] if edited(ask) else None
     found = [c for c in all_comments
              if is_owner_comment(c, owner, organization)
              and c.get("created_at", "") > asked_at]
@@ -152,7 +188,29 @@ def decisions(repo, issue, answering, token=None, call=github.api_call,
             "edited decision is not a decision: ask for a fresh one"
             % (stale[0]["id"], stale[0].get("updated_at"),
                stale[0].get("created_at")))
-    return found
+    if not found:
+        return found
+    if answering == "body":
+        if not token:
+            raise DecisionError(
+                "%s#%d has a comment by the owner, but reading whether the "
+                "body was edited since needs a token: set FORGE_AGENT or "
+                "GH_TOKEN" % (repo, issue))
+        ask_edited = body_edited_at(repo, issue, token, call)
+    if not ask_edited:
+        return found
+    current = [c for c in found if c.get("created_at", "") > ask_edited]
+    if not current:
+        raise DecisionError(
+            "the ask on %s#%d was edited at %s, after every decision on it, "
+            "so none is about the text that stands now: ask for a fresh one"
+            % (repo, issue, ask_edited))
+    for c in found:
+        if c not in current:
+            notes.append("BEFORE-THE-ASK-WAS-EDITED: comment %d is older "
+                         "than the edit at %s, so it is left out"
+                         % (c["id"], ask_edited))
+    return current
 
 
 def ask_id(text):

@@ -17,10 +17,11 @@ def comment(cid, at, login=OWNER, kind="User", assoc="OWNER", updated=None,
 
 class FakeGitHub:
     def __init__(self, comments, owner=OWNER, opened="2026-10-01T00:00:00Z",
-                 fail=None, org=None, membership=None):
+                 fail=None, org=None, membership=None, body_edited=None):
         self.comments, self.owner, self.opened, self.fail = \
             comments, owner, opened, fail
         self.org, self.membership = org, membership
+        self.body_edited = body_edited
         self.tokens = set()
 
     def __call__(self, url, token, scheme="Bearer", method="GET", body=None):
@@ -28,6 +29,9 @@ class FakeGitHub:
         path = url.split("api.github.com", 1)[1]
         if self.fail and self.fail in path:
             return 502, {}
+        if path == "/graphql":
+            return 200, {"data": {"repository": {"issueOrPullRequest": {
+                "lastEditedAt": self.body_edited}}}}
         if path.startswith("/repos/example/widget/issues/7/comments"):
             page = int(path.rsplit("page=", 1)[1])
             return 200, self.comments[(page - 1) * 100:page * 100]
@@ -48,12 +52,12 @@ class FakeGitHub:
 
 class Decisions(unittest.TestCase):
 
-    def run_tool(self, gh, answering="1", *extra):
+    def run_tool(self, gh, answering="1", *extra, environ=None):
         self.out, self.err = [], []
         return tool.main(["--issue", "7", "--answering", answering, *extra],
                          self.out.append, self.err.append, gh,
                          lambda: config.Project(example(), str(EXAMPLE)),
-                         {"GH_TOKEN": "t"})
+                         {"GH_TOKEN": "t"} if environ is None else environ)
 
     ASK = comment(1, "2026-10-02T00:00:00Z", login="leaddevwidgetagent[bot]",
                   kind="Bot", assoc="NONE", body="May I?")
@@ -95,6 +99,59 @@ class Decisions(unittest.TestCase):
         gh = FakeGitHub([comment(2, "2026-10-01T01:00:00Z")],
                         opened="2026-10-02T00:00:00Z")
         self.assertEqual(self.run_tool(gh, "body"), 1)
+
+    def test_a_body_edited_after_the_decision_is_2(self):
+        yes = comment(2, "2026-10-02T00:00:00Z")
+        gh = FakeGitHub([yes], body_edited="2026-10-02T00:00:01Z")
+        self.assertEqual(self.run_tool(gh, "body"), 2)
+        self.assertIn("ask for a fresh one", self.err[0])
+        gh = FakeGitHub([yes], body_edited="2026-10-01T12:00:00Z")
+        self.assertEqual(self.run_tool(gh, "body"), 0)
+
+    def test_only_decisions_on_the_edited_text_count(self):
+        gh = FakeGitHub([comment(2, "2026-10-02T00:00:00Z", body="old"),
+                         comment(3, "2026-10-04T00:00:00Z", body="new")],
+                        body_edited="2026-10-03T00:00:00Z")
+        self.assertEqual(self.run_tool(gh, "body"), 0)
+        self.assertTrue(self.out[0].startswith(
+            "BEFORE-THE-ASK-WAS-EDITED: comment 2 "))
+        self.assertIn("  | new", self.out)
+        self.assertNotIn("  | old", self.out)
+
+    def test_an_ask_comment_edited_after_the_decision_is_2(self):
+        ask = comment(1, "2026-10-02T00:00:00Z", kind="Bot", assoc="NONE",
+                      updated="2026-10-04T00:00:00Z")
+        gh = FakeGitHub([ask, comment(2, "2026-10-03T00:00:00Z")])
+        self.assertEqual(self.run_tool(gh), 2)
+        gh = FakeGitHub([ask, comment(2, "2026-10-05T00:00:00Z")])
+        self.assertEqual(self.run_tool(gh), 0)
+
+    def test_an_unreadable_edit_time_is_2(self):
+        yes = comment(2, "2026-10-02T00:00:00Z")
+        self.assertEqual(self.run_tool(
+            FakeGitHub([yes], fail="/graphql"), "body"), 2)
+        ask = dict(self.ASK, updated_at=None)
+        self.assertEqual(self.run_tool(FakeGitHub(
+            [ask, comment(2, "2026-10-03T00:00:00Z")])), 2)
+
+    def test_without_a_token_the_body_as_the_ask_is_2(self):
+        gh = FakeGitHub([comment(2, "2026-10-02T00:00:00Z")])
+        self.assertEqual(self.run_tool(gh, "body", environ={}), 2)
+        self.assertIn("needs a token", self.err[0])
+        self.assertEqual(self.out, [])
+        gh = FakeGitHub([])
+        self.assertEqual(self.run_tool(gh, "body", environ={}), 1)
+        gh = FakeGitHub([self.ASK, comment(2, "2026-10-03T00:00:00Z")])
+        self.assertEqual(self.run_tool(gh, environ={}), 0)
+
+    def test_a_token_that_cannot_be_minted_is_no_yes(self):
+        from unittest import mock
+        gh = FakeGitHub([comment(2, "2026-10-02T00:00:00Z")])
+        with mock.patch.object(tool.github, "token", side_effect=(
+                tool.github.MintError(401, "no key"))):
+            self.assertEqual(self.run_tool(
+                gh, "body", environ={"FORGE_AGENT": "LeadDev"}), 2)
+        self.assertIn("needs a token", self.err[0])
 
     def test_api_failures_are_2_not_no(self):
         for part in ("/comments", "/repos/example/widget"):

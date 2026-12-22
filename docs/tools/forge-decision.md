@@ -41,7 +41,7 @@ issue's `created_at`.
 | Variable | Meaning |
 | --- | --- |
 | `FORGE_AGENT` | If set, and its App's token mints, GitHub is read as that App. |
-| `GH_TOKEN` | Else this token is used for reading. Else it reads anonymously, which public repositories allow at a low rate. |
+| `GH_TOKEN` | Else this token is used for reading. Else it reads anonymously, which public repositories allow at a low rate, and which can't confirm a decision with `--answering body`. |
 | `FORGE_CONFIG` | The configuration file itself. |
 | `FORGE_PROJECT_ROOT` | The project's checkout, used when `FORGE_CONFIG` is not set. |
 | `FORGE_GITHUB_API` | The GitHub API base URL. Default `https://api.github.com`. |
@@ -54,8 +54,10 @@ With no configuration found, `--repo` is required and only `GH_TOKEN`
 It reads [`repo`](../config.md#keys) for the default `--repo`, and the
 App fields of `FORGE_AGENT` (see
 [forge-app-token](forge-app-token.md#configuration)) to read as that
-App. It does not use the configuration's `owner`: the owner is the
-repository's own `owner.login`, read from GitHub.
+App. On a repository a person owns, the owner is the repository's own
+`owner.login`, read from GitHub. On one an organization owns, it is the
+configuration's [`owner`](../config.md#keys), so there the tool must run
+with a configuration that sets it, `--repo` or not.
 
 ## What it does
 
@@ -73,6 +75,13 @@ item itself. A comment is a decision of record when all of these hold:
 4. it was created after the ask. A decision can't come before its
    question.
 
+On a repository an organization owns, GitHub never reports a person as
+`OWNER`. There rules 2 and 3 become one: `user.login` is the
+configuration's `owner`. Where the token can read the person's role in
+the organization, they must also be an active admin, else the tool exits
+2. Where it can't, as when reading anonymously, it still answers, and
+prints `UNVERIFIED-ORG-ROLE` first.
+
 This holds only because agents write through their own Apps. An agent
 writing with a person's `gh` login would post as that person, and this
 could not tell them apart.
@@ -81,6 +90,15 @@ could not tell them apart.
 itself: a comment whose `updated_at` differs from its `created_at` no
 longer shows what was written. The remedy is to ask the owner for a
 fresh comment.
+
+**A decision counts only for the text it answered.** When the ask was
+edited, a comment older than that edit is left out, with a
+`BEFORE-THE-ASK-WAS-EDITED` line naming it. If no comment is newer than
+the edit, the tool exits 2, and the remedy is again a fresh comment. So
+settle an ask's wording before the owner answers. An item's body has its
+edit time only in GitHub's GraphQL API, which needs a token. So with
+`--answering body` and no token, or one that couldn't be minted, a
+comment by the owner is exit 2, not a yes.
 
 For each decision found, it prints:
 
@@ -98,7 +116,7 @@ writes to GitHub.
 | --- | --- |
 | 0 | A decision of record exists; each is printed. |
 | 1 | None does. |
-| 2 | It could not tell: the configuration was unreadable and there was no `--repo`, the API failed, the named comment is not on that item, a candidate was edited, or a usage error (including an `--answering` that is neither a number nor `body`). A failure never reads as "no". |
+| 2 | It could not tell: the configuration was unreadable and there was no `--repo`, an organization owns the repository and no `owner` is configured, the API failed, the named comment is not on that item, a candidate was edited, the ask was edited after every decision, no token could read whether the body was edited, or a usage error (including an `--answering` that is neither a number nor `body`). A failure never reads as "no". |
 
 ## See also
 
