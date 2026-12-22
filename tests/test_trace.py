@@ -244,6 +244,17 @@ class Preload(unittest.TestCase):
 
 class Strace(unittest.TestCase):
 
+    def test_strace_names_outside_ascii(self):
+        # Read as other characters, such a file matched no change, and
+        # the step that read it was skipped when it changed.
+        with tempfile.NamedTemporaryFile("w", suffix=".trace") as handle:
+            handle.write(
+                '1 openat(AT_FDCWD, "a/\\303\\251", O_RDONLY) = 3\n'
+                '1 openat(4</wt/\\303\\251>, "b", O_RDONLY) = 3\n')
+            handle.flush()
+            self.assertEqual(trace.read_strace(handle.name, "/wt"), [
+                ("o", "/wt/a/\u00e9"), ("o", "/wt/\u00e9/b")])
+
     def test_the_lines_strace_writes(self):
         text = textwrap.dedent("""\
             1234 execve("/usr/bin/make", ["make", "test"], 0x7ff /* 3 vars */) = 0

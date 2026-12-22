@@ -4,14 +4,20 @@ scope: were they to differ, the Merger would wait for a check that
 never runs."""
 
 
+def unescaped(text):
+    """A path as git quotes it or strace prints it, its backslash escapes
+    undone: both write a byte outside ASCII in octal (`a/\\303\\251`)."""
+    return text.encode("utf-8").decode("unicode_escape", "replace").encode(
+        "latin-1", "replace").decode("utf-8", "replace")
+
+
 def unquoted(name):
     """A path as git prints it, without its quoting: git quotes a name
     with a quote, a control character or, by default, a byte outside
     ASCII (`"a/\\303\\251"`)."""
     if len(name) < 2 or not (name[0] == name[-1] == '"'):
         return name
-    return name[1:-1].encode("utf-8").decode("unicode_escape").encode(
-        "latin-1", "replace").decode("utf-8", "replace")
+    return unescaped(name[1:-1])
 
 
 def listed(output):

@@ -413,6 +413,17 @@ class TraceParsing(unittest.TestCase):
         self.assertEqual(listings, {"z"})
         self.assertEqual(gits, [])
 
+    def test_a_name_outside_ascii_is_read_as_it_is(self):
+        # strace writes such a byte in octal; undone wrongly, the unit's
+        # own file looked like a read its entry doesn't cover.
+        lines = ['1 chdir("/r/\\303\\251") = 0\n',
+                 '1 open("x\\"y", O_RDONLY) = 3\n',
+                 '1 openat(5</r/\\303\\251>, "\\303\\251.py", O_RDONLY) = 3\n',
+                 '2 openat(AT_FDCWD</r/\\303\\251>, "/r/z", O_RDONLY) = 3\n',
+                 '2 open("w", O_RDONLY) = 3\n']
+        self.assertEqual(tool.reads(lines, "/r")[0],
+                         {'\u00e9/x"y', "\u00e9/\u00e9.py", "z", "\u00e9/w"})
+
     def test_a_vfork_child_that_moved_before_the_parent_says_so(self):
         # The order strace -f gave on a real trace: the child's chdir,
         # its execve unfinished, the parent's vfork resumed, then the

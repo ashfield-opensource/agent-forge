@@ -128,11 +128,6 @@ STRACE_TO = ("rename", "renameat", "renameat2", "link", "linkat", "symlink",
 STRACE_OK = re.compile(r"\)\s+=\s+0(?:\s|$)")
 
 
-def _unescape(text):
-    return text.encode("latin-1", "backslashreplace").decode(
-        "unicode_escape", "replace")
-
-
 def read_strace(path, cwd):
     """[(kind, path)] from strace's output. A path relative to the
     working directory is taken as relative to `cwd`, since strace
@@ -144,9 +139,10 @@ def read_strace(path, cwd):
     found = []
 
     def absolute(base, name):
-        name = _unescape(name)
+        name = git_paths.unescaped(name)
         if name and not name.startswith("/"):
-            name = os.path.join(base or cwd, name)
+            name = os.path.join(git_paths.unescaped(base or "") or cwd,
+                                name)
         return name
     try:
         with open(path, errors="replace") as handle:

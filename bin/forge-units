@@ -291,8 +291,8 @@ NOT_READS = {"getcwd", "statfs", "fstatfs", "umount2", "mount"}
 
 
 def unquote(text):
-    """A strace string's text, its common escapes undone."""
-    return re.sub(r'\\(["\\])', r"\1", text)
+    """A strace string's text, its escapes undone."""
+    return git_paths.unescaped(text)
 
 
 def calls(lines):
@@ -427,7 +427,7 @@ def reads(lines, root):
             continue
         fd = FDCWD_RE.search(args)
         if fd:
-            cwd[pid] = fd.group(1)
+            cwd[pid] = unquote(fd.group(1))
         if name in FORKS and result.isdigit():
             child = int(result)
             # A vfork's parent can report the child after the child has
@@ -459,7 +459,7 @@ def reads(lines, root):
         m = PATH_RE.match(args)
         if not m:
             continue
-        base = m.group(1) or cwd.get(pid, root)
+        base = unquote(m.group(1) or "") or cwd.get(pid, root)
         path = os.path.normpath(os.path.join(base, unquote(m.group(2))))
         if name == "chdir" and result == "0":
             cwd[pid] = path
