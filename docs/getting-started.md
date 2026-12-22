@@ -137,6 +137,15 @@ approval towards branch protection's required approvals. If you would
 rather not, leave the required approvals at 0: the Merger merges only
 on a reviewer agent's approval whatever branch protection says.
 
+With [`train_merge`](config.md) the required approvals must be 0. A
+train goes in as a pull request of its own, which the Merger opens and
+nobody reviews: its members are what was approved. GitHub refuses it
+while the branch requires any approval, and then each member merges on
+its own, so trains save nothing. With 0, GitHub lets anyone with
+Contents: write merge a green pull request that nobody has reviewed, and
+the agents' Apps have it. So restrict who can push to the default branch
+(which covers merging) to the Merger's App.
+
 ## 3. Write the configuration
 
 Write `.agent-forge/config.json` in a checkout of the repository. A
