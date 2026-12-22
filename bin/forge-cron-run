@@ -81,17 +81,26 @@ before its successor is launched rather than piling up behind a hung
 job. A give-up is written to the job's log as a run that couldn't ask
 its question, `exit=2`, since cron has nowhere else to put it.
 
+One wait is no failure: the run that holds the tool's lock is itself
+still waiting for forge-install (`PIN-WAIT`, up to twice as long by
+default), and is the same job: tool, arguments, checkout and App. It
+hasn't started, so it will do whatever this run would. This one logs
+`COVERED: <why>` and exits 0. If that run never starts, it says so
+itself, with its own exit 2.
+
 A fetch that loses a ref-lock race to another fetch of the same
 repository is retried once after `$FORGE_CRON_FETCH_RETRY_S` (default
 5); any other failure is not, since a retry would only hide it.
 
 Exit: the tool's own status, unchanged, so a tool's "cannot check" (2)
-never turns into "found something" (1) a layer up; or 2 when the tool
+never turns into "found something" (1) a layer up; 0 when the run was
+`COVERED` by one that hasn't started; or 2 when the tool
 did not run: no checkout, a failed sync, an installation not at the
 pin, no such tool, no lock in time, or no App token.
 """
 import datetime
 import fcntl
+import json
 import os
 import re
 import subprocess
@@ -122,15 +131,17 @@ def now():
         "%Y-%m-%dT%H:%M:%SZ")
 
 
-def lock(handle, exclusive, deadline, clock=time.monotonic, nap=time.sleep):
-    """flock `handle`, waiting no later than `deadline`; False on timeout."""
+def lock(handle, exclusive, deadline, clock=time.monotonic, nap=time.sleep,
+         unless=lambda: False):
+    """flock `handle`, waiting no later than `deadline`; False on timeout,
+    or as soon as it is held and `unless()` is true."""
     mode = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
     while True:
         try:
             fcntl.flock(handle, mode)
             return True
         except OSError:
-            if clock() >= deadline:
+            if unless() or clock() >= deadline:
                 return False
             nap(0.2)
 
@@ -520,9 +531,30 @@ def main(argv=None, environ=None, mint=default_mint, clock=time.monotonic,
         err("forge-cron-run: %s for %gs; giving up" % (what, wait))
         return 2
 
+    # What the tool's lock file says while its holder waits for
+    # forge-install, having started nothing: which job it is.
+    job = json.dumps({"waits_for_install": [
+        tool, args, os.path.realpath(repo), environ.get("FORGE_CRON_APP")]})
+
+    def note(text):
+        tool_lock.truncate(0)
+        tool_lock.write(text)
+        tool_lock.flush()
+
+    def covered():
+        with open(tool_lock.name) as handle:
+            return handle.read() == job
+
     try:
-        if not lock(tool_lock, True, deadline, clock, nap):
+        if not lock(tool_lock, True, deadline, clock, nap, covered):
+            if covered():
+                write(header)
+                write("COVERED: the %s run before this one is still waiting "
+                      "for forge-install, and will do this one's work" % name)
+                write("exit=0")
+                return 0
             return give_up("another %s run held its own lock" % name)
+        note("")
         exclusive = not gens and os.path.exists(wanted)
         if not lock(repo_lock, exclusive, deadline, clock, nap):
             return give_up("another job held the checkout's lock")
@@ -622,9 +654,11 @@ def main(argv=None, environ=None, mint=default_mint, clock=time.monotonic,
                         if pin_wait > 0:
                             write("PIN-WAIT: %s; waiting up to %gs for "
                                   "forge-install" % (e, pin_wait))
+                            note(job)
                     if clock() >= pin_deadline:
                         raise
                     nap(PIN_POLL_S)
+            note("")    # from here a later run is no longer covered
             if pin_deadline is not None:
                 write("PIN-WAITED %ds" % (clock() - waiting_since))
             path = tool_path(here, tool)

@@ -173,6 +173,14 @@ When a lock isn't had within `FORGE_CRON_LOCK_WAIT_S`, it logs
 says the same on standard error. A waiter so gives up before its
 successor is launched, rather than piling up behind a hung job.
 
+One such wait is no failure. When the run holding the tool's lock is
+the same job (tool, arguments, checkout and App) and is itself still
+waiting for `forge-install` (step 8), it hasn't started, so it will do
+whatever this run would. This one logs `COVERED: <why>` and `exit=0` at
+once. Without that, each pin bump could fail the runs that came next,
+as `FORGE_CRON_PIN_WAIT_S` is longer than `FORGE_CRON_LOCK_WAIT_S`. If
+the run ahead never starts, it logs its own `exit=2`.
+
 Every line that stops a run before the tool starts is written to the
 log, followed by `exit=2`: `NO-CHECKOUT`, `SYNC-FAILED`,
 `INSTALL-PENDING`, `PIN-MISMATCH`, `BAD-PIN`, `NO-SUCH-TOOL`,
@@ -185,7 +193,7 @@ All in the log directory (`FORGE_CRON_LOGDIR`, default `~/cron-logs`):
 | File | What it is |
 | --- | --- |
 | `<TOOL>.log` | Every run of the tool, appended: header, `at`, `waited=`, the tool's output, `ended`, `exit=`. |
-| `.<TOOL>.lock` | One run of each tool at a time. |
+| `.<TOOL>.lock` | One run of each tool at a time. Names the job while its holder waits for `forge-install`. |
 | `.forge-cron.<checkout>.lock` | The checkout's lock. `<checkout>` is its real path with `/` and other odd characters made `_`. `FORGE_CRON_LOCK` replaces it. |
 | `.forge-cron.<checkout>.sync-wanted` | Without generations: left while a job waits to reset the checkout. |
 | `.forge-cron.<checkout>.base.lock` | Held while a job resets the checkout itself; a job that finds it held leaves the reset to that one. |

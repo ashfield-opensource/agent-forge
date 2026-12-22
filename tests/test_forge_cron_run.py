@@ -222,6 +222,71 @@ class CronRun(unittest.TestCase):
         self.assertIn("PIN-WAITED 30s", log)
         self.assertIn("cwd=", log)
 
+    def second_run(self, args=("report",), app=None, during="wait"):
+        """A run started while the first waits for forge-install, or
+        (`during="run"`) while the first's tool runs. (its exit, its part
+        of the log, the first's exit)."""
+        install, old = self.install_at()
+        self.r.git(install, "-c", "user.name=t", "-c", "user.email=t@t",
+                   "commit", "-q", "--allow-empty", "-m", "v1")
+        new = self.r.git(install, "rev-parse", "HEAD").stdout.strip()
+        self.r.git(install, "checkout", "-q", old)
+        self.pin("%s v1\n" % new)
+        clock, second = [0.0], []
+
+        def again():
+            before = len(self.log())
+            later = [0.0]
+            env = dict(self.env, FORGE_CRON_PIN_WAIT_S="600")
+            if app:
+                env["FORGE_CRON_APP"] = app
+            second.append(tool.main(
+                list(args), env, lambda repo, app: "x",
+                clock=lambda: later[0],
+                nap=lambda s: later.__setitem__(0, later[0] + s),
+                err=self.err.append, install=install))
+            second.append(self.log()[before:])
+
+        def nap(seconds):
+            clock[0] += seconds
+            if during == "wait" and not second:
+                again()
+            self.r.git(install, "checkout", "-q", new)
+        call = subprocess.call
+
+        def running(*a, **kw):
+            if during == "run" and not second:
+                again()
+            return call(*a, **kw)
+        with mock.patch.object(tool.subprocess, "call", running):
+            first = tool.main(
+                ["report"], dict(self.env, FORGE_CRON_PIN_WAIT_S="600"),
+                lambda repo, app: "x", clock=lambda: clock[0], nap=nap,
+                err=self.err.append, install=install)
+        return second[0], second[1], first
+
+    def test_a_run_behind_one_waiting_for_forge_install_is_covered(self):
+        got, log, first = self.second_run()
+        self.assertEqual((got, first), (0, 0))
+        self.assertIn("COVERED: the report run before this one", log)
+        self.assertTrue(log.endswith("exit=0\n"))
+        self.assertNotIn("LOCK-TIMEOUT", log)
+        self.assertEqual(self.log().count("cwd="), 1)
+        self.assertEqual(self.err, [])
+
+    def test_a_different_job_isnt_covered(self):
+        for kw in ({"args": ("report", "--daily")}, {"app": "A"}):
+            with self.subTest(kw):
+                self.setUp()
+                got, log, _ = self.second_run(**kw)
+                self.assertEqual(got, 2)
+                self.assertIn("LOCK-TIMEOUT: another report run", log)
+
+    def test_a_run_behind_one_that_has_started_isnt_covered(self):
+        got, log, _ = self.second_run(during="run")
+        self.assertEqual(got, 2)
+        self.assertIn("LOCK-TIMEOUT: another report run", log)
+
     def releases(self):
         """forge-install --versions' layout: `install` links to the release
         at `install.d/<sha>`, a git repository. Returns (link, old
