@@ -909,9 +909,12 @@ so name file types, not whole directories.
 **While a quiet hold is live on the host, a tick starts nothing**
 (`quiet.dir`, agent_forge/quiet.py, `forge-quiet`): someone is timing
 something here, and a run started now would spoil it. A tick says
-`QUIET:` with each hold, and runs already going carry on. A hold ends by
-itself, at most `quiet.max_minutes` after it was taken. $FORGE_QUIET_DIR,
-which `forge-quiet` reads too, names another directory on a host where
+`QUIET:` with each hold, and runs already going carry on. A run that
+waited for the host's lock reads the holds again once it has the lock,
+and under one lets the lock go and logs `QUIET` with no verdict, tried
+again later (issue 880). A hold ends by itself, at most
+`quiet.max_minutes` after it was taken. $FORGE_QUIET_DIR, which
+`forge-quiet` reads too, names another directory on a host where
 `quiet.dir` can't exist, such as a Mac's.
 
 **With `quiet.untimed.enabled`, a tick also thaws untimed work** when no
@@ -9004,8 +9007,11 @@ def take_host_lock(state_dir, name, sha, out=print,
     started: after a wait, the run's start falls inside the previous
     holder's time (issue 450). While another holder has it, wait,
     looking every HOST_LOCK_POLL_S, up to its `wait_minutes`, and log
-    LOCK-WAITED once it is taken. The directory once taken, else None
-    after the wait, with why: (folder, why)."""
+    LOCK-WAITED once it is taken. A quiet hold placed since the tick
+    looked (QUIET_DIR), often in the same second a holder let go, is
+    read again once the lock is taken: under one, the lock is let go
+    and nothing starts (issue 880). The directory once taken, else
+    None, with why: (folder, why); why starts "QUIET:" for a hold."""
     folder = os.path.expanduser(HOST_LOCK["dir"])
     wait = 60 * HOST_LOCK.get("wait_minutes", HOST_LOCK_WAIT_MINUTES)
     began = clock()
@@ -9026,6 +9032,11 @@ def take_host_lock(state_dir, name, sha, out=print,
                     % (folder, told))
             sleep(HOST_LOCK_POLL_S)
     taken = now()
+    holds = quiet.live(QUIET_DIR, taken) if QUIET_DIR else []
+    if holds:
+        os.rmdir(folder)
+        return None, "QUIET: %s; read again once the host's lock was " \
+            "taken" % "; ".join(quiet.describe(holds))
     if told is not None:
         log(state_dir, "LOCK-WAITED %d s for %s %s: %s" % (
             clock() - began, name, sha[:10], told), taken, out)
@@ -11633,6 +11644,13 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 for step, own in STEP_CACHES.items()}
         if HOST_LOCK is not None:
             host_lock, why = take_host_lock(state_dir, name, sha, out)
+            if host_lock is None and why.startswith("QUIET:"):
+                # Issue 880: a hold placed while the run waited.
+                log(state_dir, "QUIET%s %s %s: %s; no verdict, tried "
+                    "again later" % (" AHEAD" if ahead else "", name,
+                                     sha[:10], why[len("QUIET: "):]),
+                    now_utc(), out)
+                return 2
             if host_lock is None:
                 # The host is busy, not broken: not counted toward
                 # MAX_ERRORS' error.

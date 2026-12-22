@@ -2242,6 +2242,37 @@ class HostLock(StateCase):
             os.path.join(self.state_dir, "verdicts.log")))
         pc.release_host_lock(folder)
 
+    def test_a_hold_placed_while_waiting_lets_the_lock_go(self):
+        """Issue 880: the holder let go and a quiet hold was placed in
+        the same second; the waiting run took the lock and started."""
+        from agent_forge import quiet
+        holds = os.path.join(self.state_dir, "quiet")
+        os.makedirs(holds)
+        os.mkdir(self.folder)
+        taken = pc.parse("2026-12-22T01:20:29Z")
+
+        def sleep(seconds):  # the holder lets go and holds the host
+            os.rmdir(self.folder)
+            quiet.hold(holds, "Carol", 60, "a click first",
+                       taken - datetime.timedelta(seconds=2))
+        with mock.patch.object(pc, "QUIET_DIR", holds):
+            folder, why = pc.take_host_lock(
+                self.state_dir, "#7", "a" * 40, lambda line: None,
+                sleep=sleep, now=lambda: taken)
+        self.assertIsNone(folder)
+        self.assertTrue(why.startswith("QUIET: Carol until "), why)
+        self.assertIn("a click first", why)
+        self.assertFalse(os.path.exists(self.folder), "let go")
+
+    def test_no_hold_once_taken_keeps_the_lock(self):
+        holds = os.path.join(self.state_dir, "quiet")
+        os.makedirs(holds)
+        with mock.patch.object(pc, "QUIET_DIR", holds):
+            folder, why = pc.take_host_lock(self.state_dir, "#7", "a" * 40,
+                                            lambda line: None)
+        self.assertEqual((folder, why), (self.folder, None))
+        pc.release_host_lock(folder)
+
     def test_a_lock_someone_else_holds_now_is_not_released(self):
         os.mkdir(self.folder)
         pathlib.Path(self.folder, "owner").write_text(
@@ -2284,6 +2315,20 @@ class WorkerHostLock(Worker):
         log = pathlib.Path(self.state_dir, "verdicts.log").read_text()
         self.assertIn("HOST-FAULT #7 aaaaaaaaaa: the host's lock is held; "
                       "no verdict", log)
+
+    def test_a_hold_found_with_the_lock_is_quiet_not_a_fault(self):
+        self.queue()
+        with mock.patch.object(pc, "take_host_lock", return_value=(
+                None, "QUIET: Carol until 02:20Z: a click first; read "
+                "again once the host's lock was taken")):
+            run = self.run_for()
+            self.assertEqual(self.work(run), 2)
+        self.assertFalse([c for c in run.calls if c["args"] == ["make", "test"]])
+        log = pathlib.Path(self.state_dir, "verdicts.log").read_text()
+        self.assertIn("QUIET #7 aaaaaaaaaa: Carol until 02:20Z: a click "
+                      "first; read again once the host's lock was taken; "
+                      "no verdict, tried again later", log)
+        self.assertNotIn("HOST-FAULT", log)
 
 
 class HolderFields(unittest.TestCase):

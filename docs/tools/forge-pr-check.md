@@ -146,7 +146,10 @@ and *Contents: write* for `checks.helpers` and `publish_results`.
    each held slot.
 4. Matches, without a slot, each head whose tree already has a green
    verdict here that ran every step it would (`MATCHED`, `COVERED`).
-5. Starts nothing while a quiet hold is live (`QUIET:`). With
+5. Starts nothing while a quiet hold is live (`QUIET:`). A run that
+   then waits for the host's lock (`lock`) reads the holds again once it
+   has it, and under one lets it go and records no verdict (`QUIET` in
+   the log), to be tried on a later tick. With
    `quiet.untimed.enabled` and no hold live, it first thaws untimed
    work a hold froze, as `forge-quiet thaw` does
    ([designs/0020](../designs/0020-freeze-untimed-work-during-a-quiet-hold.md)).
