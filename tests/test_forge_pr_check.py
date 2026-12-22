@@ -2280,6 +2280,113 @@ class HostLock(StateCase):
         pc.release_host_lock(self.folder)
         self.assertTrue(os.path.isdir(self.folder))
 
+    def queued(self, line, at):
+        """Another run's ticket, begun `at` ns after the epoch."""
+        ticket = pc.LockTicket(self.folder, line, clock_ns=lambda: at)
+        self.addCleanup(ticket.close)
+        return ticket
+
+    def tickets(self):
+        return os.listdir(self.folder + ".waiting")
+
+    def test_a_run_that_waited_longer_goes_first(self):
+        """Issue 871: a busy instance took the free lock again before
+        another's waiting run looked, run after run."""
+        first = self.queued("forge-pr-check b #9 waiting", 1)
+        looks = []
+
+        def sleep(seconds):
+            looks.append(os.path.exists(self.folder))
+            first.close()
+        said = []
+        folder, _ = pc.take_host_lock(self.state_dir, "#7", "a" * 40,
+                                      said.append, sleep=sleep)
+        self.assertEqual(folder, self.folder)
+        self.assertEqual(looks, [False], "free, and left for the first")
+        self.assertIn("behind: forge-pr-check b #9 waiting", said[0])
+        logged = pathlib.Path(self.state_dir, "verdicts.log").read_text()
+        self.assertIn("LOCK-WAITED", logged)
+        self.assertEqual(self.tickets(), [])
+        pc.release_host_lock(folder)
+
+    def test_a_run_that_began_later_is_not_waited_for(self):
+        later = self.queued("later", 10 ** 19)
+        folder, _ = pc.take_host_lock(self.state_dir, "#7", "a" * 40,
+                                      lambda line: None, sleep=self.fail)
+        self.assertEqual(folder, self.folder)
+        self.assertEqual(self.tickets(), [os.path.basename(later.path)])
+        pc.release_host_lock(folder)
+
+    def test_a_dead_waiters_ticket_is_removed_not_waited_for(self):
+        os.mkdir(self.folder + ".waiting")
+        pathlib.Path(self.folder + ".waiting", "%020d-1" % 1).write_text(
+            "gone\n")
+        folder, _ = pc.take_host_lock(self.state_dir, "#7", "a" * 40,
+                                      lambda line: None, sleep=self.fail)
+        self.assertEqual(folder, self.folder)
+        self.assertEqual(self.tickets(), [])
+        pc.release_host_lock(folder)
+
+    def test_a_ticket_is_locked_before_others_can_read_it(self):
+        renamed = []
+        real = os.rename
+
+        def rename(old, new):
+            renamed.append((os.path.basename(old)[0],
+                            pc.locks.holder(old)))
+            real(old, new)
+        with mock.patch.object(pc.os, "rename", rename):
+            self.queued("first", 1)
+        self.assertEqual(renamed, [(".", "first")])
+
+    def test_a_ticket_not_yet_locked_is_neither_read_nor_removed(self):
+        mine = self.queued("mine", 2)
+        draft = pathlib.Path(self.folder + ".waiting", ".%020d-1" % 1)
+        draft.write_text("")
+        self.assertIsNone(mine.ahead())
+        self.assertTrue(draft.exists())
+
+    def test_giving_up_behind_another_run_names_it_and_leaves(self):
+        first = self.queued("forge-pr-check b #9 waiting", 1)
+        ticks = iter([0, 30, 61])
+        folder, why = pc.take_host_lock(
+            self.state_dir, "#7", "a" * 40, lambda line: None,
+            sleep=lambda s: None, clock=lambda: next(ticks))
+        self.assertIsNone(folder)
+        self.assertIn("is next for another run (forge-pr-check b #9 "
+                      "waiting); gave up after 1 minutes", why)
+        self.assertFalse(os.path.exists(self.folder))
+        self.assertEqual(self.tickets(), [os.path.basename(first.path)])
+
+    def test_no_queue_directory_still_takes_the_lock(self):
+        pathlib.Path(self.folder + ".waiting").write_text("in the way")
+        folder, _ = pc.take_host_lock(self.state_dir, "#7", "a" * 40,
+                                      lambda line: None, sleep=self.fail)
+        self.assertEqual(folder, self.folder)
+        pc.release_host_lock(folder)
+
+    def test_a_ticket_is_live_to_other_processes_until_its_holder_dies(self):
+        code = ("import sys, time; sys.path[:0] = [%r]; "
+                "from agent_forge import locks; import os; "
+                "os.makedirs(%r, exist_ok=True); "
+                "h = locks.try_lock(%r, 'child'); print('up', flush=True); "
+                "time.sleep(60)")
+        queue = self.folder + ".waiting"
+        root = os.path.dirname(os.path.dirname(pc.locks.__file__))
+        child = subprocess.Popen(
+            [sys.executable, "-c", code % (
+                root, queue, os.path.join(queue, "%020d-1" % 1))],
+            stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.stdout.close)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.assertEqual(child.stdout.readline(), "up\n")
+        mine = self.queued("mine", 2)
+        self.assertEqual(mine.ahead(), "child")
+        child.kill()
+        child.wait()
+        self.assertIsNone(mine.ahead())
+
     BOOTED = pc.parse("2026-12-20T15:31:00Z")
 
     def held_by(self, owner):
@@ -2394,6 +2501,21 @@ class HostLock(StateCase):
             self.assertFalse(pc.reclaim_host_lock(self.folder, self.STALE))
         self.assertEqual(pc.lock_owner(self.folder), self.STALE)
         self.assertTrue(pc.reclaim_host_lock(self.folder, self.STALE))
+
+    def test_a_run_behind_another_still_reclaims_a_dead_lock(self):
+        """Only this instance can tell its own dead holder: another
+        instance's run ahead of it would wait its whole wait_minutes."""
+        first = self.queued("forge-pr-check b #9 waiting", 1)
+        self.held_by("forge-pr-check #5 bbbbbbbbbb pid 4242 since "
+                     "2026-12-20T16:00:00Z")
+        folder, why, slept, _ = self.take(alive=lambda pid: False)
+        self.assertIsNone(folder, "left for the first in the queue")
+        self.assertIn("is next for another run", why)
+        self.assertFalse(os.path.exists(self.folder), "reclaimed")
+        self.assertIsNotNone(first.path)
+        logged = pathlib.Path(self.state_dir, "verdicts.log").read_text()
+        self.assertEqual(logged.count("LOCK-RECLAIMED for #7 aaaaaaaaaa "
+                                      "from forge-pr-check #5"), 1)
 
     def test_a_since_that_is_no_date_is_waited_for(self):
         self.held_by("UIDev turn X since 2020-13-45T09:00:00Z")

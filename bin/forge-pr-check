@@ -9118,6 +9118,66 @@ def reclaim_host_lock(folder, owner):
     return True
 
 
+class LockTicket:
+    """A run's place in the queue for the lock directory `folder`: a file
+    in `<folder>.waiting`, named by when the wait began and its pid, that
+    the run holds an flock on (agent-forge #871). The kernel drops the
+    flock however the run dies, so a dead waiter keeps nobody waiting.
+    Without a ticket (the directory can't be written, say) a run queues
+    for nobody and just tries the lock."""
+
+    def __init__(self, folder, line, clock_ns=time.time_ns):
+        self.queue = folder + ".waiting"
+        self.path = self.handle = None
+        name = "%020d-%d" % (clock_ns(), os.getpid())
+        # Under a name nobody reads until it is locked, so that no other
+        # waiter takes it for a dead one's.
+        draft = os.path.join(self.queue, "." + name)
+        try:
+            os.makedirs(self.queue, exist_ok=True)
+            self.handle = locks.try_lock(draft, line)
+            if self.handle is not None:
+                os.rename(draft, os.path.join(self.queue, name))
+                self.path = os.path.join(self.queue, name)
+        except OSError:
+            self.close()
+
+    def ahead(self):
+        """What the longest waiter that began before this one says of
+        itself, else None. Dead waiters' tickets are removed."""
+        if self.path is None:
+            return None
+        try:
+            names = sorted(os.listdir(self.queue))
+        except OSError:
+            return None
+        for name in names:
+            if name.startswith("."):
+                continue
+            if name >= os.path.basename(self.path):
+                return None
+            path = os.path.join(self.queue, name)
+            try:
+                line = locks.holder(path)
+                if line is not None:
+                    return line or name
+                os.unlink(path)
+            except OSError:
+                continue
+        return None
+
+    def close(self):
+        """Leave the queue."""
+        if self.path is not None:
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+        if self.handle is not None:
+            self.handle.close()
+        self.path = self.handle = None
+
+
 def take_host_lock(state_dir, name, sha, out=print,
                    sleep=time.sleep, clock=time.monotonic, now=now_utc,
                    booted=host_booted, alive=pid_alive):
@@ -9126,41 +9186,58 @@ def take_host_lock(state_dir, name, sha, out=print,
     the format agents read, so one waiting sees the check as the
     holder. "since" is when the lock was taken, not when the run
     started: after a wait, the run's start falls inside the previous
-    holder's time (issue 450). While another holder has it, wait,
+    holder's time (issue 450). Runs take it in the order they began to
+    wait, whichever instance they are of (`LockTicket`, agent-forge
+    #871); someone who takes it by hand with `mkdir` doesn't queue. While
+    another holder has it, or another run is ahead, wait,
     looking every HOST_LOCK_POLL_S, up to its `wait_minutes`, and log
     LOCK-WAITED once it is taken. A holder that can't be alive, by
     `stale_lock` (from before the host's boot, or a run of this
     instance that has gone), isn't waited for: its lock is reclaimed and
-    LOCK-RECLAIMED logged (agent-forge #870). A quiet hold placed since
-    the tick looked (QUIET_DIR), often in the same second a holder let
-    go, is read again once the lock is taken: under one, the lock is let
-    go and nothing starts (issue 880). The directory once taken, else
-    None, with why: (folder, why); why starts "QUIET:" for a hold."""
+    LOCK-RECLAIMED logged (agent-forge #870), even by a run with another
+    ahead of it, which then leaves the lock for that one. A quiet hold
+    placed since the tick looked (QUIET_DIR), often in the same second a
+    holder let go, is read again once the lock is taken: under one, the
+    lock is let go and nothing starts (issue 880). The directory once
+    taken, else None, with why: (folder, why); why starts "QUIET:"
+    for a hold."""
     folder = os.path.expanduser(HOST_LOCK["dir"])
     wait = 60 * HOST_LOCK.get("wait_minutes", HOST_LOCK_WAIT_MINUTES)
     began = clock()
     deadline = began + wait
     told = None
-    while True:
-        try:
-            os.mkdir(folder)
-            break
-        except FileExistsError:
+    who = "forge-pr-check%s %s %s pid %d" % (
+        " " + INSTANCE if INSTANCE else "", name, sha[:10], os.getpid())
+    ticket = LockTicket(folder, "%s waiting since %s" % (who, iso(now())))
+    try:
+        while True:
+            ahead = ticket.ahead()
+            if ahead is None:
+                try:
+                    os.mkdir(folder)
+                    break
+                except FileExistsError:
+                    pass
+            # Judged behind another run too: that one may be of another
+            # instance, which can't tell that this one's holder has gone.
             held = lock_owner(folder)
             stale = stale_lock(held, booted(), alive)
             if stale and reclaim_host_lock(folder, held):
                 log(state_dir, "LOCK-RECLAIMED for %s %s from %s: %s" % (
                     name, sha[:10], held, stale), now(), out)
                 continue
+            state = "held (%s)" % held if ahead is None \
+                else "next for another run (%s)" % ahead
             if clock() >= deadline:
-                return None, "the host's lock %s is held (%s); gave up " \
-                    "after %d minutes" % (folder, lock_owner(folder),
-                                          wait // 60)
+                return None, "the host's lock %s is %s; gave up after %d " \
+                    "minutes" % (folder, state, wait // 60)
             if told is None:
-                told = lock_owner(folder)
-                out("  waiting for the host's lock %s, held: %s"
-                    % (folder, told))
+                told = ahead or held
+                out("  waiting for the host's lock %s, %s: %s" % (
+                    folder, "behind" if ahead else "held", told))
             sleep(HOST_LOCK_POLL_S)
+    finally:
+        ticket.close()
     taken = now()
     holds = quiet.live(QUIET_DIR, taken) if QUIET_DIR else []
     if holds:
@@ -9170,9 +9247,7 @@ def take_host_lock(state_dir, name, sha, out=print,
     if told is not None:
         log(state_dir, "LOCK-WAITED %d s for %s %s: %s" % (
             clock() - began, name, sha[:10], told), taken, out)
-    owner = "forge-pr-check%s %s %s pid %d since %s" % (
-        " " + INSTANCE if INSTANCE else "", name, sha[:10], os.getpid(),
-        iso(taken))
+    owner = "%s since %s" % (who, iso(taken))
     with open(os.path.join(folder, "owner"), "w") as handle:
         handle.write(owner + "\n")
     return folder, None
