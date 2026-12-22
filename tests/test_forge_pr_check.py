@@ -2280,6 +2280,145 @@ class HostLock(StateCase):
         pc.release_host_lock(self.folder)
         self.assertTrue(os.path.isdir(self.folder))
 
+    BOOTED = pc.parse("2026-12-20T15:31:00Z")
+
+    def held_by(self, owner):
+        os.mkdir(self.folder)
+        pathlib.Path(self.folder, "owner").write_text(owner + "\n")
+
+    def take(self, alive=lambda pid: True, ticks=(0, 30, 61)):
+        """take_host_lock with the host booted at BOOTED; (folder, why,
+        what it slept, what it said)."""
+        ticks = iter(ticks)
+        slept, said = [], []
+        folder, why = pc.take_host_lock(
+            self.state_dir, "#7", "a" * 40, said.append, sleep=slept.append,
+            clock=lambda: next(ticks), now=lambda: self.BOOTED,
+            booted=lambda: self.BOOTED, alive=alive)
+        return folder, why, slept, said
+
+    def test_a_lock_from_before_the_boot_is_reclaimed_at_once(self):
+        """agent-forge #870: a restart mid-run left the folder, and
+        every run waited its whole wait_minutes on it."""
+        self.held_by("UIDev turn X pid 4242 since 2026-12-20T09:00:00Z")
+        folder, why, slept, _ = self.take()
+        self.assertEqual((folder, why, slept), (self.folder, None, []))
+        self.assertIn("#7 aaaaaaaaaa pid %d since " % os.getpid(),
+                      pc.lock_owner(folder))
+        logged = pathlib.Path(self.state_dir, "verdicts.log").read_text()
+        self.assertIn("LOCK-RECLAIMED for #7 aaaaaaaaaa from UIDev turn X "
+                      "pid 4242 since 2026-12-20T09:00:00Z: taken at "
+                      "2026-12-20T09:00:00Z, before the host's boot at "
+                      "2026-12-20T15:31:00Z", logged)
+        self.assertEqual(os.listdir(self.state_dir).count(
+            "machine.lock.reclaimed-%d" % os.getpid()), 0, "nothing left")
+        pc.release_host_lock(folder)
+
+    def test_a_lock_taken_just_before_the_boot_is_still_waited_for(self):
+        """Within the margin: a clock stepped at boot isn't proof."""
+        self.held_by("UIDev turn X since 2026-12-20T15:30:30Z")
+        folder, _, slept, _ = self.take()
+        self.assertIsNone(folder)
+        self.assertEqual(slept, [pc.HOST_LOCK_POLL_S])
+
+    def test_a_lock_from_after_the_boot_is_waited_for(self):
+        self.held_by("UIDev turn X pid 4242 since 2026-12-20T16:00:00Z")
+        folder, why, _, _ = self.take(alive=lambda pid: False)
+        self.assertIsNone(folder, "another tool's pid isn't looked up")
+        self.assertIn("is held (UIDev turn X", why)
+        self.assertTrue(os.path.isdir(self.folder))
+
+    def test_an_unreadable_boot_time_reclaims_nothing(self):
+        self.held_by("UIDev turn X since 2020-01-01T00:00:00Z")
+        ticks = iter([0, 61])
+        folder, _ = pc.take_host_lock(
+            self.state_dir, "#7", "a" * 40, lambda line: None,
+            sleep=lambda s: None, clock=lambda: next(ticks),
+            booted=lambda: None)
+        self.assertIsNone(folder)
+
+    def test_a_run_of_this_instance_whose_pid_is_gone_is_reclaimed(self):
+        self.held_by("forge-pr-check #6 bbbbbbbbbb pid 4242 since "
+                     "2026-12-20T16:00:00Z")
+        asked = []
+
+        def alive(pid):
+            asked.append(pid)
+            return False
+        folder, why, slept, _ = self.take(alive=alive)
+        self.assertEqual((folder, why, slept), (self.folder, None, []))
+        self.assertEqual(asked, [4242])
+        logged = pathlib.Path(self.state_dir, "verdicts.log").read_text()
+        self.assertIn(": its pid 4242 is not running", logged)
+        pc.release_host_lock(folder)
+
+    def test_a_run_of_this_instance_still_running_is_waited_for(self):
+        self.held_by("forge-pr-check #6 bbbbbbbbbb pid 4242 since "
+                     "2026-12-20T16:00:00Z")
+        folder, _, slept, _ = self.take(alive=lambda pid: True)
+        self.assertIsNone(folder)
+        self.assertEqual(slept, [pc.HOST_LOCK_POLL_S])
+
+    def test_another_instances_pid_is_not_looked_up(self):
+        """Another instance may run where its pids aren't ours to see."""
+        with mock.patch.object(pc, "INSTANCE", "mac"):
+            self.held_by("forge-pr-check ios #6 bbbbbbbbbb pid 4242 since "
+                         "2026-12-20T16:00:00Z")
+            folder, _, _, _ = self.take(alive=lambda pid: False)
+        self.assertIsNone(folder)
+
+    STALE = "UIDev turn X since 2026-12-20T09:00:00Z"
+
+    def test_a_lock_another_waiter_retook_is_never_moved(self):
+        """Two waiters judged the same stale holder: the second finds
+        the first's new lock and leaves it where it is."""
+        self.held_by(self.STALE)
+        self.assertTrue(pc.reclaim_host_lock(self.folder, self.STALE))
+        self.held_by("forge-pr-check #9 cccccccccc pid 1 since "
+                     "2026-12-20T16:00:00Z")
+        with mock.patch.object(pc.os, "rename") as rename:
+            self.assertFalse(pc.reclaim_host_lock(self.folder, self.STALE))
+        rename.assert_not_called()
+        self.assertIn("#9 cccccccccc", pc.lock_owner(self.folder))
+
+    def test_a_lock_retaken_but_not_yet_signed_is_never_moved(self):
+        self.held_by(self.STALE)
+        self.assertTrue(pc.reclaim_host_lock(self.folder, self.STALE))
+        os.mkdir(self.folder)
+        self.assertFalse(pc.reclaim_host_lock(self.folder, self.STALE))
+        self.assertTrue(os.path.isdir(self.folder))
+
+    def test_only_one_waiter_reclaims_at_a_time(self):
+        self.held_by(self.STALE)
+        with pc.locks.try_lock(self.folder + ".reclaim"):
+            self.assertFalse(pc.reclaim_host_lock(self.folder, self.STALE))
+        self.assertEqual(pc.lock_owner(self.folder), self.STALE)
+        self.assertTrue(pc.reclaim_host_lock(self.folder, self.STALE))
+
+    def test_a_since_that_is_no_date_is_waited_for(self):
+        self.held_by("UIDev turn X since 2020-13-45T09:00:00Z")
+        folder, _, slept, _ = self.take()
+        self.assertIsNone(folder)
+        self.assertEqual(slept, [pc.HOST_LOCK_POLL_S])
+
+    def test_the_boot_time_is_read_on_linux_and_macos(self):
+        proc = os.path.join(self.state_dir, "proc")
+        os.mkdir(proc)
+        pathlib.Path(proc, "stat").write_text(
+            "cpu 1 2 3\nbtime 1766244660\nprocesses 9\n")
+        self.assertEqual(pc.iso(pc.host_booted(proc)),
+                         "2025-12-20T15:31:00Z")
+        mac = subprocess.CompletedProcess(
+            [], 0, "{ sec = 1766244660, usec = 5 } Sat Dec 20 15:31:00 "
+            "2025\n", "")
+        self.assertEqual(pc.iso(pc.host_booted(
+            os.path.join(self.state_dir, "none"), run=lambda *a, **k: mac)),
+            "2025-12-20T15:31:00Z")
+        failed = subprocess.CompletedProcess([], 1, "", "no")
+        self.assertIsNone(pc.host_booted(
+            os.path.join(self.state_dir, "none"),
+            run=lambda *a, **k: failed))
+
 
 class WorkerHostLock(Worker):
     """The worker holds the host lock across its steps, and a lock it

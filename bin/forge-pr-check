@@ -9028,8 +9028,99 @@ def lock_owner(folder):
         return "no owner file"
 
 
+# Seconds before the host's boot that a lock's "since" must fall to
+# count as from before it: room for a clock that was stepped at boot.
+HOST_LOCK_BOOT_MARGIN_S = 60
+
+
+def host_booted(proc="/proc", run=subprocess.run):
+    """When this machine last booted: `btime` in /proc/stat on Linux,
+    `sysctl -n kern.boottime` on macOS. None when neither can be read
+    (agent-forge #870)."""
+    try:
+        with open(os.path.join(proc, "stat")) as handle:
+            btime = next(int(line.split()[1]) for line in handle
+                         if line.startswith("btime "))
+        return datetime.datetime.fromtimestamp(btime, datetime.timezone.utc)
+    except (OSError, ValueError, StopIteration, IndexError):
+        pass
+    try:
+        got = run(["sysctl", "-n", "kern.boottime"], capture_output=True,
+                  text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"\bsec\s*=\s*(\d+)", got.stdout or "")
+    if got.returncode != 0 or not found:
+        return None
+    return datetime.datetime.fromtimestamp(int(found.group(1)),
+                                           datetime.timezone.utc)
+
+
+def pid_alive(pid):
+    """Whether a process `pid` exists here: one this user can't signal
+    still exists."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def stale_lock(owner, booted, alive=pid_alive):
+    """Why the holder that wrote `owner` can't be holding the host's
+    lock any more, else None (agent-forge #870). Its "since" before the
+    host's last boot, `booted`, by more than HOST_LOCK_BOOT_MARGIN_S,
+    whoever wrote it; or, for a run of this same instance, which runs on
+    this machine and sees its processes, a pid that has gone. Anything
+    else, such as an owner with neither, is a live holder."""
+    since = re.search(r"\bsince (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)",
+                      owner)
+    try:
+        taken = parse(since.group(1)) if since else None
+    except ValueError:      # other tools and people write it too
+        taken = None
+    if taken and booted is not None:
+        if taken < booted - datetime.timedelta(
+                seconds=HOST_LOCK_BOOT_MARGIN_S):
+            return "taken at %s, before the host's boot at %s" % (
+                since.group(1), iso(booted))
+    ours = "forge-pr-check%s " % (" " + INSTANCE if INSTANCE else "")
+    pid = re.search(r" pid (\d+) since ", owner)
+    if owner.startswith(ours) and pid and int(pid.group(1)) != os.getpid() \
+            and not alive(int(pid.group(1))):
+        return "its pid %s is not running" % pid.group(1)
+    return None
+
+
+def reclaim_host_lock(folder, owner):
+    """Take a stale lock `folder` away from the holder that wrote
+    `owner`; whether it was. One waiter at a time, under an flock on
+    `<folder>.reclaim`, and only while `owner` is still what the folder
+    says: a dead holder can't change it and only a reclaimer removes it,
+    so a lock another waiter has since taken is never touched. Renamed
+    aside before it is removed, so nobody sees it half gone."""
+    aside = "%s.reclaimed-%d" % (folder, os.getpid())
+    try:
+        held = locks.try_lock(folder + ".reclaim")
+        if held is None:
+            return False
+        with held:
+            if lock_owner(folder) != owner:
+                return False
+            os.rename(folder, aside)
+    except OSError:
+        return False
+    shutil.rmtree(aside, ignore_errors=True)
+    return True
+
+
 def take_host_lock(state_dir, name, sha, out=print,
-                   sleep=time.sleep, clock=time.monotonic, now=now_utc):
+                   sleep=time.sleep, clock=time.monotonic, now=now_utc,
+                   booted=host_booted, alive=pid_alive):
     """Take HOST_LOCK for the run of `name` at `sha` before its first
     step: `mkdir` its directory and write `owner` (who, what, since),
     the format agents read, so one waiting sees the check as the
@@ -9037,10 +9128,13 @@ def take_host_lock(state_dir, name, sha, out=print,
     started: after a wait, the run's start falls inside the previous
     holder's time (issue 450). While another holder has it, wait,
     looking every HOST_LOCK_POLL_S, up to its `wait_minutes`, and log
-    LOCK-WAITED once it is taken. A quiet hold placed since the tick
-    looked (QUIET_DIR), often in the same second a holder let go, is
-    read again once the lock is taken: under one, the lock is let go
-    and nothing starts (issue 880). The directory once taken, else
+    LOCK-WAITED once it is taken. A holder that can't be alive, by
+    `stale_lock` (from before the host's boot, or a run of this
+    instance that has gone), isn't waited for: its lock is reclaimed and
+    LOCK-RECLAIMED logged (agent-forge #870). A quiet hold placed since
+    the tick looked (QUIET_DIR), often in the same second a holder let
+    go, is read again once the lock is taken: under one, the lock is let
+    go and nothing starts (issue 880). The directory once taken, else
     None, with why: (folder, why); why starts "QUIET:" for a hold."""
     folder = os.path.expanduser(HOST_LOCK["dir"])
     wait = 60 * HOST_LOCK.get("wait_minutes", HOST_LOCK_WAIT_MINUTES)
@@ -9052,6 +9146,12 @@ def take_host_lock(state_dir, name, sha, out=print,
             os.mkdir(folder)
             break
         except FileExistsError:
+            held = lock_owner(folder)
+            stale = stale_lock(held, booted(), alive)
+            if stale and reclaim_host_lock(folder, held):
+                log(state_dir, "LOCK-RECLAIMED for %s %s from %s: %s" % (
+                    name, sha[:10], held, stale), now(), out)
+                continue
             if clock() >= deadline:
                 return None, "the host's lock %s is held (%s); gave up " \
                     "after %d minutes" % (folder, lock_owner(folder),
