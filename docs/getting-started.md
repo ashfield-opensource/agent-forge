@@ -144,7 +144,17 @@ while the branch requires any approval, and then each member merges on
 its own, so trains save nothing. With 0, GitHub lets anyone with
 Contents: write merge a green pull request that nobody has reviewed, and
 the agents' Apps have it. So restrict who can push to the default branch
-(which covers merging) to the Merger's App.
+(which covers merging) to the Merger's App:
+
+* with branch protection, "Restrict who can push to matching branches";
+* with rulesets, "Restrict updates" in a ruleset of its own, with the
+  Merger's App on its bypass list. A bypass covers every rule of its
+  ruleset, so beside the required status check it would exempt the
+  Merger from that check too.
+
+GitHub offers this only in an organization's repositories, and on the
+Free plan only in public ones. Elsewhere, `train_merge` means accepting
+that gap.
 
 ## 3. Write the configuration
 

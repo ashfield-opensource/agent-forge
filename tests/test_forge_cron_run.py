@@ -222,7 +222,8 @@ class CronRun(unittest.TestCase):
         self.assertIn("PIN-WAITED 30s", log)
         self.assertIn("cwd=", log)
 
-    def second_run(self, args=("report",), app=None, during="wait"):
+    def second_run(self, args=("report",), app=None, during="wait",
+                   checkout=None):
         """A run started while the first waits for forge-install, or
         (`during="run"`) while the first's tool runs. (its exit, its part
         of the log, the first's exit)."""
@@ -240,6 +241,8 @@ class CronRun(unittest.TestCase):
             env = dict(self.env, FORGE_CRON_PIN_WAIT_S="600")
             if app:
                 env["FORGE_CRON_APP"] = app
+            if checkout:
+                env["FORGE_CRON_CHECKOUT"] = checkout
             second.append(tool.main(
                 list(args), env, lambda repo, app: "x",
                 clock=lambda: later[0],
@@ -273,6 +276,47 @@ class CronRun(unittest.TestCase):
         self.assertNotIn("LOCK-TIMEOUT", log)
         self.assertEqual(self.log().count("cwd="), 1)
         self.assertEqual(self.err, [])
+
+    def test_covered_stands_though_the_run_ahead_starts_meanwhile(self):
+        # Asked a second time, it said no, and the run gave up at once
+        # as if it had waited out its time.
+        real = tool.lock
+
+        def lock(handle, *args, **kw):
+            got = real(handle, *args, **kw)
+            if not got:
+                open(handle.name, "w").close()
+            return got
+        with mock.patch.object(tool, "lock", lock):
+            got, log, _ = self.second_run()
+        self.assertEqual(got, 0)
+        self.assertIn("COVERED:", log)
+
+    def test_the_same_job_of_another_checkout_isnt_covered(self):
+        other = os.path.join(self.r.dir, "other")
+        self.r.git(self.r.dir, "clone", "-q", "-b", "trunk", self.origin,
+                   other)
+        got, log, _ = self.second_run(checkout=other)
+        self.assertEqual(got, 2)
+        self.assertIn("LOCK-TIMEOUT: another report run", log)
+
+    def test_a_marker_left_by_a_killed_run_covers_nothing(self):
+        # The first holds the lock, but hasn't got as far as waiting.
+        os.makedirs(self.logs, exist_ok=True)
+        marker = os.path.join(self.logs, ".report.lock")
+        with open(marker, "w") as handle:
+            handle.write("left behind")
+        seen = []
+        real = tool.fetch
+
+        def fetch(*args, **kw):
+            with open(marker) as handle:
+                seen.append(handle.read())
+            return real(*args, **kw)
+        with mock.patch.object(tool, "fetch", fetch):
+            tool.main(["report"], self.env, lambda repo, app: "x",
+                      err=self.err.append)
+        self.assertEqual(seen, [""])
 
     def test_a_different_job_isnt_covered(self):
         for kw in ({"args": ("report", "--daily")}, {"app": "A"}):

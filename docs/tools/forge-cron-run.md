@@ -176,7 +176,8 @@ successor is launched, rather than piling up behind a hung job.
 One such wait is no failure. When the run holding the tool's lock is
 the same job (tool, arguments, checkout and App) and is itself still
 waiting for `forge-install` (step 8), it hasn't started, so it will do
-whatever this run would. This one logs `COVERED: <why>` and `exit=0` at
+this run's work, on the checkout as it was when that run began; the
+next run catches up. This one logs `COVERED: <why>` and `exit=0` at
 once. Without that, each pin bump could fail the runs that came next,
 as `FORGE_CRON_PIN_WAIT_S` is longer than `FORGE_CRON_LOCK_WAIT_S`. If
 the run ahead never starts, it logs its own `exit=2`.

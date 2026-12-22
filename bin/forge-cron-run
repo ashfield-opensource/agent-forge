@@ -84,7 +84,8 @@ its question, `exit=2`, since cron has nowhere else to put it.
 One wait is no failure: the run that holds the tool's lock is itself
 still waiting for forge-install (`PIN-WAIT`, up to twice as long by
 default), and is the same job: tool, arguments, checkout and App. It
-hasn't started, so it will do whatever this run would. This one logs
+hasn't started, so it will do this run's work (on the checkout as it
+was when that run began; the next run catches up). This one logs
 `COVERED: <why>` and exits 0. If that run never starts, it says so
 itself, with its own exit 2.
 
@@ -541,13 +542,19 @@ def main(argv=None, environ=None, mint=default_mint, clock=time.monotonic,
         tool_lock.write(text)
         tool_lock.flush()
 
+    # The first yes stands: the run ahead hadn't started when it was
+    # asked, though it may have by the next look.
+    yes = []
+
     def covered():
         with open(tool_lock.name) as handle:
-            return handle.read() == job
+            if handle.read() == job:
+                yes.append(True)
+        return bool(yes)
 
     try:
         if not lock(tool_lock, True, deadline, clock, nap, covered):
-            if covered():
+            if yes:
                 write(header)
                 write("COVERED: the %s run before this one is still waiting "
                       "for forge-install, and will do this one's work" % name)
