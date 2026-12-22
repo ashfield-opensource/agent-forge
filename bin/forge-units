@@ -19,9 +19,10 @@ each one reads (designs/0065), names it in its configuration under
   say;
 * `everything GLOB`: a path whose change selects every unit.
 
-**`select`** takes the paths changed between the merge base of `--base`
-and the head, by `git diff --name-only --no-renames` (so a renamed path
-counts by its old name and its new one), and prints the units they
+**`select`** takes the paths in which the head differs from any of its
+merge bases with `--base`, as the Merger lists them
+(agent_forge/paths.py, so a renamed path counts by its old name and its
+new one), and prints the units they
 reach, one a line and nothing else. It fails closed: one line
 `ALL <why>` when a changed path matches an `everything` glob, lies
 outside every `placed` directory, or no merge base can be found, or the
@@ -59,7 +60,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from agent_forge import config, proc  # noqa: E402
+from agent_forge import config, paths as git_paths, proc  # noqa: E402
 
 GLOB_CHARS = "*?["
 
@@ -196,10 +197,12 @@ def select(args, run, load, out, err):
         err("forge-units: %s" % error)
         return everything("no table to read", 2)
     head = args.head
-    base = git(run, root, "merge-base", args.base, head)
-    if base.returncode != 0 or not base.stdout.strip():
+
+    def ask(*what):
+        return git(run, root, *what)
+    bases = git_paths.bases(ask, args.base, head)
+    if bases is None:
         return everything("no merge base of %s and %s" % (args.base, head))
-    base = base.stdout.strip()
     shown = git(run, root, "show", "%s:%s" % (head, entry["table"]))
     if shown.returncode != 0:
         return everything("no table %s at %s" % (entry["table"], head))
@@ -208,14 +211,15 @@ def select(args, run, load, out, err):
     except TableError as error:
         return everything("the table doesn't parse: %s" % error)
     listed = git(run, root, "ls-tree", "-r", "--name-only", head)
-    diff = git(run, root, "diff", "--name-only", "--no-renames", base, head)
-    if listed.returncode != 0 or diff.returncode != 0:
+    changed = git_paths.since(ask, bases, head)
+    if listed.returncode != 0 or changed is None:
         return everything("git can't read %s" % head)
-    units = found(listed.stdout.splitlines(), entry["glob"])
-    changed = [p for p in diff.stdout.splitlines() if p]
+    units = found(git_paths.listed(listed.stdout), entry["glob"])
     chosen, why, all_why = choose(table, units, changed)
     if all_why:
         return everything(all_why)
+    if any("\n" in unit for unit in chosen):
+        return everything("a unit's name holds a line break")
     for unit in chosen:
         out(unit)
     if args.why:
@@ -250,7 +254,7 @@ def check(args, run, load, out, err):
         err("forge-units: git ls-files failed: %s" % listed.stderr.strip())
         return 2
     # The index may still hold a unit deleted from the tree.
-    units = [u for u in found(listed.stdout.splitlines(), entry["glob"])
+    units = [u for u in found(git_paths.listed(listed.stdout), entry["glob"])
              if os.path.exists(os.path.join(root, u))]
     faults = ["%s has no entry" % u for u in units if u not in table.units]
     faults += ["%s's entry names no unit %s finds" % (u, entry["glob"])
@@ -541,7 +545,7 @@ def trace(args, run, load, out, err):
         return 2
     listed = git(run, root, "ls-files", "--cached", "--others",
                  "--exclude-standard")
-    units = [u for u in found(listed.stdout.splitlines(), entry["glob"])
+    units = [u for u in found(git_paths.listed(listed.stdout), entry["glob"])
              if os.path.exists(os.path.join(root, u))]
     ignore = entry.get("trace_ignore", TRACE_IGNORE) + table.everything
     total, failed = 0, 0

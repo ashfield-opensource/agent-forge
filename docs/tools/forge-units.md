@@ -40,16 +40,17 @@ unit tools/test_version.py -
 
 ## `select`
 
-Takes the paths changed between the merge base of `--base` and the
-head (`--head`, default `HEAD`), as `git diff --name-only --no-renames`
-gives them, so a renamed or deleted path counts by its old name as well
-as its new one. It reads the table and the units from the head's tree,
-and prints on stdout, one a line and nothing else:
+Takes the paths in which the head (`--head`, default `HEAD`) differs
+from any of its merge bases with `--base`, as the Merger lists them
+(agent_forge/paths.py), so a renamed or deleted path counts by its old
+name as well as its new one. It reads the table and the units from the
+head's tree, and prints on stdout, one a line and nothing else:
 
 * one line `ALL <why>` when a changed path matches an `everything`
   glob, or lies in no `placed` directory (a unit's own file excepted);
   also when no merge base can be found (a shallow clone, an unrelated
-  base) or the table can't be read or parsed. It fails closed;
+  base), the table can't be read or parsed, or a selected unit's name
+  holds a line break. It fails closed;
 * otherwise each unit with an input holding a changed path, each unit
   whose own file changed, and each unit the glob finds with no entry;
 * nothing when no unit is reached. The runner then passes and says so.

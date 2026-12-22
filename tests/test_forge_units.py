@@ -145,6 +145,32 @@ class Select(Fixture):
         self.assertEqual(len(out), 1)
         self.assertTrue(out[0].startswith("ALL the table doesn't parse"))
 
+    def test_a_unit_named_outside_ascii_is_found(self):
+        self.change({"tools/test_\u00e9.py": ""})
+        self.assertEqual(self.select()[1], ["tools/test_\u00e9.py"])
+
+    def test_a_unit_with_a_line_break_in_its_name_selects_all(self):
+        self.change({"tools/test_x\ny.py": ""})
+        self.assertEqual(self.select()[1],
+                         ["ALL a unit's name holds a line break"])
+
+    def test_undoing_the_bases_change_after_a_criss_cross(self):
+        def head():
+            return self.git("rev-parse", "HEAD").stdout.strip()
+        self.change({"docs/other.md": "x"})
+        first = head()
+        self.git("checkout", "-q", "base")
+        self.change({"tools/a.py": "theirs"})
+        theirs = head()
+        self.git("merge", "-q", "--no-ff", "-m", "one", first)
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "two", theirs)
+        self.git("checkout", "-q", first, "--", "tools/a.py")
+        self.commit("undo it")
+        self.assertEqual(len(self.git("merge-base", "--all", "base", "HEAD")
+                             .stdout.split()), 2)
+        self.assertIn("tools/test_a.py", self.select()[1])
+
     def test_no_merge_base_selects_all(self):
         self.git("checkout", "-q", "--orphan", "other")
         self.commit("unrelated")
