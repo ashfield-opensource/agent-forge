@@ -440,6 +440,8 @@ class PullRequestsFromGit(PullRequests):
     """agent-forge #598: with the cron checkout, a head's paths are
     git's, as the Merger reads them, not GitHub's files list."""
 
+    main_tip, bases = "d" * 40, ("e" * 40,)
+
     def tick(self, heads, post=None, files_rc=0, diff=None, diff_rc=0,
              have=True):
         rows = "".join("%d\t%s\t%s\t%s\t\t%s\n" % (pr, sha, base.REPO,
@@ -455,12 +457,16 @@ class PullRequestsFromGit(PullRequests):
             return base.done(args, files_rc, self.files.get(pr, ""))
 
         def git_diff(args):
-            sha = args[-1].split("...")[1]
-            return base.done(args, diff_rc, diff.get(by_sha.get(sha), ""))
+            return base.done(args, diff_rc,
+                             diff.get(by_sha.get(args[-1]), ""))
         self.run = base.FakeRun(
             (base.is_pulls, base.done([], 0, rows)), (is_files, files),
             (lambda a: a[:1] == ["git"] and "cat-file" in a,
              base.done([], 0 if have else 1)),
+            (lambda a: a[:1] == ["git"] and "rev-parse" in a,
+             base.done([], 0, self.main_tip + "\n")),
+            (lambda a: a[:1] == ["git"] and "merge-base" in a,
+             base.done([], 0, "\n".join(self.bases) + "\n")),
             (lambda a: a[:1] == ["git"] and "diff" in a, git_diff))
         self.spawned = []
         return pc.tick(self.state_dir, "tok", self.run,
@@ -499,8 +505,35 @@ class PullRequestsFromGit(PullRequests):
         self.assertEqual(sorted(self.state()["waiting"]), [base.SHA_A])
         self.assertEqual(self.file_calls(), [])
         diff = self.git_calls("diff")[0]["args"]
-        self.assertIn("refs/remotes/origin/main...%s" % base.SHA_A, diff)
+        self.assertEqual(diff[-2:], ["e" * 40, base.SHA_A])
         self.assertIn("--no-renames", diff)
+
+    def test_a_head_left_out_is_judged_again_when_its_bases_change(self):
+        # The Merger asks every tick; were this answer kept for good, it
+        # would wait for a run that never came.
+        head = [(8, base.SHA_B, "false", [])]
+        self.tick(head)
+        self.main_tip = "f" * 40
+        self.tick(head)
+        self.assertEqual(len(self.git_calls("merge-base")), 1)
+        self.assertEqual(self.git_calls("diff"), [])
+        self.tick(head)
+        self.assertEqual(self.git_calls("merge-base"), [])
+        self.main_tip, self.bases = "a" * 40, ("e" * 40, "c" * 40)
+        self.tick(head, diff={8: "desktop/mac/App.swift\n"})
+        self.assertEqual(sorted(self.state()["waiting"]), [base.SHA_B])
+
+    def test_an_answer_from_an_older_version_is_judged_again(self):
+        self.tick([(8, base.SHA_B, "false", [])])
+        path = os.path.join(self.state_dir, pc.SCOPE_FILE)
+        with open(path) as handle:
+            known = json.load(handle)
+        del known[base.SHA_B]["bases"], known[base.SHA_B]["tip"]
+        with open(path, "w") as handle:
+            json.dump(known, handle)
+        self.tick([(8, base.SHA_B, "false", [])],
+                  diff={8: '"desktop/mac/\\303\\251.swift"\n'})
+        self.assertEqual(sorted(self.state()["waiting"]), [base.SHA_B])
 
     def test_an_empty_diff_is_final_and_out(self):
         self.tick([(7, base.SHA_A, "false", [])], diff={7: ""})

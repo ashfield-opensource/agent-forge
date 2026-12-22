@@ -30,6 +30,7 @@ import re
 import shutil
 import tempfile
 
+from agent_forge import paths as git_paths
 from agent_forge.proc import sh
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -354,6 +355,7 @@ def changes(diff_text):
         status, _, path = line.partition("\t")
         if not path:
             continue
+        path = git_paths.unquoted(path)
         changed.add(path)
         if status[:1] in ("A", "D"):
             touched.add(path)

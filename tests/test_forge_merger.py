@@ -8990,7 +8990,7 @@ class CodeOwners(RepoCase):
             self.assertIn(name, m.merge_changes(
                 self.repo.path, self.repo.main_tip(), head))
             self.assertIn("@TheOwner", self.owner_wait(head))
-        self.assertEqual(m.listed_paths('a b.txt\n"t\\tab"\n"\\377"\n'),
+        self.assertEqual(m.git_paths.listed('a b.txt\n"t\\tab"\n"\\377"\n'),
                          ["a b.txt", "t\tab", "\ufffd"])
 
     def test_a_line_break_in_a_name_is_matched_and_shown_on_one_line(self):

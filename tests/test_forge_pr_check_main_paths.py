@@ -106,7 +106,8 @@ class Carry(unittest.TestCase):
         state = self.state()
         self.assertEqual(self.carry(state), (SHA_A, state["results"][SHA_A]))
         self.assertEqual(self.run.calls[0]["args"], [
-            "git", "-C", "/repo", "diff", "--name-only", SHA_A, SHA_C, "--"])
+            "git", "-C", "/repo", "diff", "--name-only", "--no-renames",
+            SHA_A, SHA_C])
 
     def test_one_that_changes_one_is_run(self):
         self.assertIsNone(self.carry(self.state(),

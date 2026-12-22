@@ -1,0 +1,52 @@
+"""Which paths a commit changes, as git lists them. forge-merger and
+forge-pr-check both ask here whether a pull request is in an instance's
+scope: were they to differ, the Merger would wait for a check that
+never runs."""
+
+
+def unquoted(name):
+    """A path as git prints it, without its quoting: git quotes a name
+    with a quote, a control character or, by default, a byte outside
+    ASCII (`"a/\\303\\251"`)."""
+    if len(name) < 2 or not (name[0] == name[-1] == '"'):
+        return name
+    return name[1:-1].encode("utf-8").decode("unicode_escape").encode(
+        "latin-1", "replace").decode("utf-8", "replace")
+
+
+def listed(output):
+    """The paths in git's `--name-only` output, one a line."""
+    return [unquoted(line) for line in output.split("\n") if line]
+
+
+def between(git, old, new):
+    """The paths that differ between two commits or trees, a rename
+    under both its names; None when git can't say. `git` runs git with
+    its arguments and returns the completed process."""
+    got = git("diff", "--name-only", "--no-renames", old, new)
+    return listed(got.stdout or "") if got.returncode == 0 else None
+
+
+def bases(git, ref, head):
+    """The merge bases of `ref` and `head`, sorted, or None when git
+    can't say or there is none. There can be several, after a branch
+    merged `ref` when one of its own commits had already reached it."""
+    got = git("merge-base", "--all", ref, head)
+    found = sorted((got.stdout or "").split()) if got.returncode == 0 else []
+    return found or None
+
+
+def since(git, commits, head):
+    """The paths in which `head` differs from any of `commits` (its
+    `bases`), sorted; None when git can't say. That takes in every path
+    a merge of `head` would change, and depends on nothing but the
+    commits, so two tools asking at different times agree while the
+    bases are the same. With several bases it can also take in what the
+    other side changed, so it may be too many, never too few."""
+    paths = set()
+    for commit in commits or ():
+        found = between(git, commit, head)
+        if found is None:
+            return None
+        paths.update(found)
+    return sorted(paths) if commits else None

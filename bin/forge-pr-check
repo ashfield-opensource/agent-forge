@@ -1080,8 +1080,8 @@ import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 from agent_forge import (check_refs, claims as claiming,  # noqa: E402
-                         config, github, locks, markers, nightly, quiet,
-                         trace, untimed)
+                         config, github, locks, markers, nightly,
+                         paths as git_paths, quiet, trace, untimed)
 from agent_forge.checkout import store as git_store  # noqa: E402
 
 BIN = os.path.dirname(os.path.realpath(__file__))
@@ -2871,29 +2871,45 @@ def changed_paths(pr, token, run=sh):
     return None if not paths or len(paths) >= FILES_LIMIT else paths
 
 
-def git_changed_paths(pr, sha, checkout, run=sh):
-    """agent-forge #598: the paths head sha of pull request pr changes
-    since it left the default branch, as the Merger reads them
-    (`git diff --name-only --no-renames origin/<main>...sha`, so a
-    rename counts by both names), in the cron `checkout`, fetching the
-    head first if it doesn't have it. None when git can't say. Unlike
-    GitHub's files list, read just after a push, git's answer for a
-    commit is final, and an empty one means the head changes nothing."""
-    if not checkout:
-        return None
+def git_in(checkout, run=sh):
+    """git in `checkout`, as agent_forge.paths asks for it."""
+    return lambda *args: run(["git", "-C", checkout] + list(args))
 
+
+def git_bases(sha, checkout, run=sh):
+    """head sha's merge bases with the default branch, sorted, or None
+    without a checkout or when git can't say."""
+    return git_paths.bases(git_in(checkout, run),
+                           "refs/remotes/origin/" + MAIN, sha) \
+        if checkout else None
+
+
+def ensure_head(pr, sha, checkout, run=sh):
+    """Whether `checkout` has head sha of pull request pr, fetching it
+    first if it doesn't."""
     def have():
         return run(["git", "-C", checkout, "cat-file", "-e",
                     sha + "^{commit}"]).returncode == 0
-    if not have():
-        fetch_head(checkout, pr, sha, run, ["--no-write-fetch-head"])
-        if not have():
-            return None
-    got = run(["git", "-C", checkout, "diff", "--name-only", "--no-renames",
-               "refs/remotes/origin/%s...%s" % (MAIN, sha)])
-    if got.returncode != 0:
-        return None
-    return [line for line in (got.stdout or "").splitlines() if line]
+    if have():
+        return True
+    fetch_head(checkout, pr, sha, run, ["--no-write-fetch-head"])
+    return have()
+
+
+def git_changed_paths(pr, sha, checkout, run=sh):
+    """agent-forge #598: (paths, bases): the paths head sha of pull
+    request pr changes since it left the default branch, as the
+    Merger's `changed_files` reads them (agent_forge.paths.since, so a
+    rename counts by both names), and the merge bases they were read
+    from, in the cron `checkout`, fetching the head first if it doesn't
+    have it. (None, None) when git can't say. Unlike GitHub's files
+    list, read just after a push, git's answer for a commit and its
+    bases is final, and an empty one means the head changes nothing."""
+    if not checkout or not ensure_head(pr, sha, checkout, run):
+        return None, None
+    bases = git_bases(sha, checkout, run)
+    paths = git_paths.since(git_in(checkout, run), bases, sha)
+    return (None, None) if paths is None else (paths, bases)
 
 
 def fetch_head(checkout, pr, sha, run=sh, args=(), force=False,
@@ -2942,7 +2958,7 @@ def scope_of(wt, sha, run=sh, labels=(), since=None, names=None):
     """designs/0048 §1: {step: why} of the scoped steps (SCOPED) a run of
     commit sha takes in, in a checkout wt that has it: each whose label
     is in `labels`, or one of whose globs (`touches`) matches a path
-    changed since `since`, by default sha's merge base with the default
+    changed since `since`, by default sha's merge bases with the default
     branch's remote ref. A rename counts as both its names. When what
     changed can't be listed, every scoped step is in, so a step is never
     left out for want of an answer. With `names`, only those steps (the
@@ -2951,17 +2967,7 @@ def scope_of(wt, sha, run=sh, labels=(), since=None, names=None):
         return {}
     scoped = {name: scope for name, scope in SCOPED.items()
               if names is None or name in names}
-    paths = None
-    if since is None:
-        got = run(["git", "-C", wt, "merge-base", sha,
-                   "refs/remotes/origin/" + MAIN])
-        base = (got.stdout or "").strip()
-        since = base if got.returncode == 0 and len(base) == 40 else None
-    if since:
-        got = run(["git", "-C", wt, "diff", "--name-only", "--no-renames",
-                   since, sha])
-        if got.returncode == 0:
-            paths = [line for line in got.stdout.splitlines() if line]
+    paths = tree_changes(wt, sha, run, since)
     chosen = {}
     for name, (globs, label) in scoped.items():
         hit = next((path for path in paths or () if touches([path], globs)),
@@ -3040,6 +3046,26 @@ def globs_key(globs):
     return hashlib.sha1(json.dumps(list(globs)).encode()).hexdigest()[:12]
 
 
+def same_bases(pr, sha, was, main_tip, checkout, run=sh):
+    """Whether `was`, SCOPE_FILE's entry for a head left out, still
+    holds: its merge bases are those it was judged by. They can change
+    only when the default branch moves, so git is asked only then, and
+    `was` is given the tip it was asked at. An entry without bases is
+    from GitHub's list or an older version: judged again if git can. A
+    head the checkout lacks is fetched; while git can't say, the entry
+    holds and is asked about again next tick."""
+    if main_tip is None or was.get("tip") == main_tip:
+        return True
+    bases = git_bases(sha, checkout, run) \
+        if ensure_head(pr, sha, checkout, run) else None
+    if bases is None:
+        return True
+    if bases != was.get("bases"):
+        return False
+    was["tip"] = main_tip
+    return True
+
+
 def in_scope(heads, state_dir, token, run=sh, out=print, when=None,
              checkout=None, outside=None):
     """`heads`, less the pull requests' heads this instance doesn't run
@@ -3053,7 +3079,10 @@ def in_scope(heads, state_dir, token, run=sh, out=print, when=None,
     Merger reads them, so the two never judge a head differently
     (#598); GitHub's list is the fallback. A judgment made
     under other paths than today's is made again, so a head widened
-    paths now match is queued (#576). A head left out is said once, in
+    paths now match is queued (#576), and so is one left out whose merge
+    bases with the default branch have changed since, or were never
+    kept: the Merger asks again every tick, and would wait for a run
+    that never came. A head left out is said once, in
     verdicts.log. Returns (heads kept, [(pr, sha)] newly
     left out); `outside`, a list, gets every head left out because it
     changes none of the paths, newly or not (#615)."""
@@ -3075,11 +3104,17 @@ def in_scope(heads, state_dir, token, run=sh, out=print, when=None,
     if not isinstance(known, dict):
         known = {}
     results = load(state_dir)["results"]
+    main_tip = None
+    if checkout and globs:
+        got = run(["git", "-C", checkout, "rev-parse",
+                   "refs/remotes/origin/" + MAIN])
+        if got.returncode == 0:
+            main_tip = (got.stdout or "").strip() or None
     kept, scope, dropped = [], {}, []
     for head in heads:
         pr, sha, draft = head[0], head[1], head[3]
         labels = head[5] if len(head) > 5 else []
-        was = known.get(sha) if isinstance(known.get(sha), dict) else {}
+        was = dict(known[sha]) if isinstance(known.get(sha), dict) else {}
         if draft or sha in results:
             kept.append(head)
             if was:
@@ -3094,15 +3129,22 @@ def in_scope(heads, state_dir, token, run=sh, out=print, when=None,
         # A judgment is kept while the globs it was made under are the
         # ones configured now; widened or narrowed, the head is judged
         # again (#576).
-        if "in" in was and was.get("globs") == key:
+        if "in" in was and was.get("globs") == key and (
+                was["in"] or labelled or not globs
+                or same_bases(pr, sha, was, main_tip, checkout, run)):
             entry["in"] = was["in"]
             entry["globs"] = key
+            entry.update((k, was[k]) for k in ("bases", "tip") if k in was)
         elif labelled:
             pass
         elif globs:
-            paths = git_changed_paths(pr, sha, checkout, run)
+            paths, bases = git_changed_paths(pr, sha, checkout, run)
             if paths is None:
                 paths = changed_paths(pr, token, run)
+            elif not touches(paths, globs):
+                entry["bases"] = bases
+                if main_tip:
+                    entry["tip"] = main_tip
             if paths is not None:
                 entry["in"] = touches(paths, globs)
             elif files_count(pr, token, run) >= FILES_LIMIT:
@@ -4044,10 +4086,8 @@ def main_carry(state, head, checkout, run=sh):
     record = state["results"].get(base) if base else None
     if not isinstance(record, dict) or not isinstance(record.get("ok"), bool):
         return None
-    got = run(["git", "-C", checkout, "diff", "--name-only", base, sha, "--"])
-    if got.returncode != 0:
-        return None
-    if touches((got.stdout or "").splitlines(), PULL_REQUESTS[0]):
+    paths = git_paths.between(git_in(checkout, run), base, sha)
+    if paths is None or touches(paths, PULL_REQUESTS[0]):
         return None
     return base, record
 
@@ -7640,20 +7680,10 @@ def untouched_crash(results, wt, sha, run=sh, since=None):
 
 def tree_changes(wt, sha, run=sh, since=None):
     """The paths the tree at sha changes since `since`, by default its
-    merge base with the default branch's remote ref, in checkout wt; a
+    merge bases with the default branch's remote ref, in checkout wt; a
     rename counts by both names. None when git can't say."""
-    if since is None:
-        got = run(["git", "-C", wt, "merge-base", sha,
-                   "refs/remotes/origin/" + MAIN])
-        base = (got.stdout or "").strip()
-        if got.returncode != 0 or len(base) != 40:
-            return None
-        since = base
-    got = run(["git", "-C", wt, "diff", "--name-only", "--no-renames",
-               since, sha])
-    if got.returncode != 0:
-        return None
-    return [line for line in (got.stdout or "").splitlines() if line]
+    return git_paths.since(git_in(wt, run), [since] if since
+                           else git_bases(sha, wt, run), sha)
 
 
 def quarantine_sessions(state_dir, slot, crates, label, when, paths=(),

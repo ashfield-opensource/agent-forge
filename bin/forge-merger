@@ -964,7 +964,7 @@ import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 from agent_forge import config, github as forge_github, locks, \
-    nightly, stamps, union  # noqa: E402
+    nightly, paths as git_paths, stamps, union  # noqa: E402
 from agent_forge.checkout import store as git_store  # noqa: E402
 
 BIN = os.path.dirname(os.path.realpath(__file__))
@@ -6217,21 +6217,6 @@ def instance_wait(repo, pr, main_tip, github, cache, run=sh):
     return None
 
 
-def listed_paths(output):
-    """The paths in git's `--name-only` output, one a line. git quotes a
-    name with a byte outside ASCII, a quote or a control character
-    (`"a/\\303\\251"`); that is undone, so a pattern sees the name itself."""
-    paths = []
-    for line in output.splitlines():
-        if line.startswith('"') and line.endswith('"'):
-            line = line[1:-1].encode("ascii", "replace").decode(
-                "unicode_escape").encode("latin-1", "replace").decode(
-                "utf-8", "replace")
-        if line:
-            paths.append(line)
-    return paths
-
-
 def shown(path):
     """`path` as a held reason gives it: on one line, whatever a file's
     name holds, since reasons go into logs, comments and issues."""
@@ -6249,7 +6234,8 @@ def merge_changes(repo, base_ref, head, run=sh):
     def diff(old, new):
         got = git(repo, "-c", "core.quotePath=true", "diff", "--name-only",
                   "--no-renames", old, new, run=run)
-        return set(listed_paths(got.stdout)) if got.returncode == 0 else None
+        return set(git_paths.listed(got.stdout)) \
+            if got.returncode == 0 else None
     merged = git(repo, "merge-tree", "--write-tree", "--no-messages",
                  base_ref, head, run=run)
     if merged.returncode == 0:
@@ -7041,15 +7027,17 @@ def write_ahead_refs(repo, entries, run=sh, prefix=AHEAD_REF):
 
 def changed_files(repo, base, pr, cache, run=sh):
     """designs/0047: the files `pr`'s head changes since it left `base`
-    (`git diff --name-only base...head`), as a frozenset, or None when
-    git can't say. Kept in `cache` by head."""
+    (agent_forge.paths.since, of every merge base), as a frozenset, or
+    None when git can't say. forge-pr-check's `git_changed_paths` lists
+    them the same way. Kept in `cache` by head."""
     head = pr["headRefOid"]
     if head not in cache:
         have_head(repo, pr, run)
-        got = git(repo, "diff", "--name-only", "--no-renames",
-                  "%s...%s" % (base, head), run=run)
-        cache[head] = (frozenset(got.stdout.split())
-                       if got.returncode == 0 else None)
+
+        def ask(*args):
+            return git(repo, *args, run=run)
+        got = git_paths.since(ask, git_paths.bases(ask, base, head), head)
+        cache[head] = None if got is None else frozenset(got)
     return cache[head]
 
 
