@@ -11598,6 +11598,29 @@ class Resolve(unittest.TestCase):
         self.assertEqual(m.load_json(os.path.join(
             self.state, m.RESOLVE_CHECKED), {}), {"%s 0" % new: True})
 
+    def boards(self, new, **kw):
+        item = pr(5, head=new, reviews=[review(REVIEWER, oid=self.head)])
+        return m.boarding_wait(self.repo.path, item, m.approval_of(item),
+                               self.repo.main_tip(),
+                               regenerated=self.checker(), **kw)
+
+    def test_a_regenerated_merge_boards(self):
+        # agent-forge #868: its approval covered it, but it was left off
+        # every train, as pushed after its approval.
+        self.resolve()
+        self.repo.push("main")
+        new = run_git(self.repo.path, "rev-parse", "origin/b5")
+        self.assertIsNone(self.boards(new))
+
+    def test_a_merge_whose_check_cant_say_waits_and_says_so(self):
+        self.resolve()
+        self.repo.push("main")
+        new = run_git(self.repo.path, "rev-parse", "origin/b5")
+        self.configure(check=["tools/gen", "--broken"])
+        why = self.boards(new)
+        self.assertIn("can't be told yet", why)
+        self.assertNotIn("once an approval", why)
+
     def test_a_hand_made_merge_with_stale_files_does_not_cover(self):
         got = subprocess.run(["git", "-C", self.repo.path, "merge", "-q",
                               "origin/main"], env=git_env(),
@@ -11612,6 +11635,7 @@ class Resolve(unittest.TestCase):
                             regenerated=self.checker())
         self.assertFalse(got[0])
         self.assertIn("not the clean merge", got[1])
+        self.assertIn("pushed after its approval", self.boards(new))
 
     def test_a_check_that_cannot_say_is_asked_again(self):
         self.resolve()

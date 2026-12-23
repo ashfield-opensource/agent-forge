@@ -404,4 +404,5 @@ class BoardingWait(RepoCase):
             m.boarding_wait(self.repo.path,
                             {"number": 7, "headRefOid": self.approved},
                             {}, self.repo.main_tip()),
-            "its approval names no commit")
+            "its approval names no commit; it boards once an "
+            "approval covers its head")

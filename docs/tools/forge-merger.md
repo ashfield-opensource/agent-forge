@@ -329,9 +329,10 @@ tools are checked once per head (`CHECKED-AHEAD`, `checked.json`), so
 one that fails is handed back before its batch. That check reads the
 first `depth` of the queue, and a train can take more, so nothing
 boards a train unless its approval names its head, or a commit its
-head only brings up to date (`TRAIN-WAIT #n: <head> was pushed after
-its approval of <commit>; it boards once an approval covers its
-head`): the check hands it back when it reaches it.
+head only brings up to date, `merge.resolve`'s files included
+(`TRAIN-WAIT #n: <head> was pushed after its approval of <commit>; it
+boards once an approval covers its head`): the check hands it back when
+it reaches it.
 
 * **Batches** (`batch` above 1,
   [designs/0032](../designs/0032-merge-in-batches.md)): only the
