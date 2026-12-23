@@ -281,16 +281,19 @@ WRITE_REFUSED_ALERT = {"tell": list, "after_minutes": int,
 # belong to the context the Merger requires (CHECKS_ONLY).
 def cache_fault_keep_problems(entries, where):
     """What is wrong with a `cache_fault_keep` list (agent-forge #814):
-    each entry {"text": [string], "paths": [glob]}, `text` non-empty
+    each entry {"text": [string], "paths": [glob]}, and optionally
+    `files` (#822), globs relative to a slot's cache, `text` non-empty
     strings, all in a cache fault's tail for the entry to apply, and
     `paths` non-empty globs relative to a slot's cache, each naming an
     `incremental` directory (its last part `incremental`), never
     absolute nor climbing out with `..`."""
     problems = []
     for entry in entries:
-        if not isinstance(entry, dict) or set(entry) - {"text", "paths"}:
+        if not isinstance(entry, dict) or set(entry) - {"text", "paths",
+                                                          "files"}:
             problems.append("%s: %r is not {\"text\": [...], \"paths\": "
-                            "[...]}" % (where, entry))
+                            "[...]}, with or without \"files\": [...]"
+                            % (where, entry))
             continue
         text, paths = entry.get("text"), entry.get("paths")
         if not (isinstance(text, list) and text and all(
@@ -305,6 +308,13 @@ def cache_fault_keep_problems(entries, where):
             problems.append("%s: %r's paths are not globs relative to a "
                             "slot's cache, each ending in `incremental`"
                             % (where, entry))
+        files = entry.get("files", [])
+        if not (isinstance(files, list) and all(
+                isinstance(f, str) and f.strip()
+                and not f.startswith("/") and ".." not in f.split("/")
+                and "**" not in f for f in files)):
+            problems.append("%s: %r's files are not globs relative to a "
+                            "slot's cache, without `**`" % (where, entry))
     return problems
 
 

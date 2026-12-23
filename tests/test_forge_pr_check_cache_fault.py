@@ -7,6 +7,7 @@ import os
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 from agent_forge import config
 from tests.helpers import example
@@ -340,20 +341,21 @@ class KeepPaths(base.StateCase):
     def test_off_unless_configured(self):
         pc.configure(config.Project(example(), None))
         self.assertEqual(pc.CACHE_FAULT_KEEP_PATHS, ())
-        self.assertEqual(pc.keep_paths(FAULT), ())
+        self.assertEqual(pc.keep_paths(FAULT), ((), ()))
 
     def test_only_an_entry_whose_text_is_all_there(self):
         keeping(({"text": OOB, "paths": [WASM]},
                  {"text": ["other"], "paths": ["*/incremental"]},
                  {"text": OOB + ["test web"],
                   "paths": [WASM, "debug/incremental"]}))
-        self.assertEqual(pc.keep_paths(FAULT), (WASM, "debug/incremental"))
-        self.assertEqual(pc.keep_paths("rust-lld: error:"), ())
+        self.assertEqual(pc.keep_paths(FAULT),
+                         ((WASM, "debug/incremental"), ()))
+        self.assertEqual(pc.keep_paths("rust-lld: error:"), ((), ()))
 
     def test_an_instance_inherits_it(self):
         keeping(instance="mac")
         self.assertEqual(pc.CACHE_FAULT_KEEP_PATHS,
-                         ((tuple(OOB), (WASM,)),))
+                         ((tuple(OOB), (WASM,), ()),))
 
     def test_the_paths_sessions_and_their_fingerprints_move(self):
         wasm = os.path.join(self.target, "wasm32-unknown-unknown", "debug")
@@ -379,6 +381,34 @@ class KeepPaths(base.StateCase):
                 dest, os.path.relpath(path, self.state_dir))), path)
         for path in (native, native_print, unrelated):
             self.assertTrue(os.path.exists(path), path)
+
+    def test_the_files_named_are_copied(self):
+        # agent-forge #822: the .wasm that failed, beside the state that
+        # built it.
+        built = self.make(self.target, "wasm32-unknown-unknown", "release",
+                          "w.wasm")
+        self.make(self.target, "wasm32-unknown-unknown", "release", "w.d")
+        os.symlink("/etc/hostname", os.path.join(
+            os.path.dirname(built), "link.wasm"))
+        os.makedirs(os.path.join(os.path.dirname(built), "dir.wasm"))
+        dest, moved = pc.quarantine_sessions(
+            self.state_dir, 1, set(), "abc-1", self.when(), paths=(WASM,),
+            files=("wasm32-unknown-unknown/*/*.wasm",))
+        self.assertEqual(moved, 0)      # no session, and still kept
+        self.assertTrue(os.path.exists(built))
+        got = os.path.join(dest, os.path.relpath(built, self.state_dir))
+        self.assertEqual(os.listdir(os.path.dirname(got)), ["w.wasm"])
+
+    def test_a_copy_that_fails_leaves_nothing_and_stops_nothing(self):
+        self.make(self.target, "wasm32-unknown-unknown", "release", "w.wasm")
+
+        def full(path, target):
+            pathlib.Path(target).write_text("half")
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(pc.shutil, "copy2", full):
+            self.assertEqual(pc.quarantine_sessions(
+                self.state_dir, 1, set(), "abc-1", self.when(),
+                files=("wasm32-unknown-unknown/*/*.wasm",)), (None, 0))
 
     def test_a_link_out_of_the_cache_doesnt_move(self):
         outside = tempfile.mkdtemp()
@@ -441,6 +471,18 @@ class KeepPathsWorker(CacheFaultWorker):
                       "kept widget_web's sessions in %s, and run again now"
                       % dest, self.logged())
 
+    def test_the_failing_file_is_kept_as_it_failed(self):
+        keeping(({"text": OOB, "paths": [WASM],
+                  "files": ["wasm32-unknown-unknown/*/*.wasm"]},))
+        built = pathlib.Path(self.state_dir, "cargo-target",
+                             "wasm32-unknown-unknown", "debug", "w.wasm")
+        built.write_text("bad")
+        self.queue()
+        self.assertEqual(self.work(self.stale(1)), 0)
+        [kept] = pathlib.Path(self.state_dir, "cache-fault").iterdir()
+        self.assertEqual((kept / built.relative_to(self.state_dir))
+                         .read_text(), "bad")
+
     def test_the_kept_sessions_outlive_the_run_again(self):
         pass
 
@@ -464,6 +506,8 @@ class KeepConfig(unittest.TestCase):
 
     def test_a_good_entry(self):
         self.assertEqual(self.problems([{"text": OOB, "paths": [WASM]}]), [])
+        self.assertEqual(self.problems([{
+            "text": OOB, "paths": [WASM], "files": ["*/*/*.wasm"]}]), [])
 
     def test_bad_entries(self):
         for keep in ([{"paths": [WASM]}], [{"text": [], "paths": [WASM]}],
@@ -472,6 +516,10 @@ class KeepConfig(unittest.TestCase):
                      [{"text": OOB, "paths": ["../x/incremental"]}],
                      [{"text": OOB, "paths": ["wasm32-unknown-unknown"]}],
                      [{"text": OOB, "paths": [WASM], "extra": 1}],
+                     [{"text": OOB, "paths": [WASM], "files": ["/a"]}],
+                     [{"text": OOB, "paths": [WASM], "files": ["../a"]}],
+                     [{"text": OOB, "paths": [WASM], "files": ["**/a"]}],
+                     [{"text": OOB, "paths": [WASM], "files": "a"}],
                      ["text"], "nope"):
             with self.subTest(keep=keep):
                 self.assertTrue(self.problems(keep), keep)

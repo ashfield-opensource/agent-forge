@@ -145,7 +145,9 @@ are kept. With `checks.cache_fault_keep` (agent-forge #814), an entry
 whose `text` is all in the tail moves every session in the
 `incremental` directories its `paths` name there too, with those
 crates' fingerprints beside them: a fault that names no crate, such as
-a miscompile the tests find, can then be reproduced. The head then
+a miscompile the tests find, can then be reproduced. The files its
+`files` name, such as the failing `.wasm`, are copied there (#822). The
+head then
 runs again at once in the same slot. That isn't `labels.rerun`'s
 rerun, nor a host fault. If it matches again, the red stands.
 
@@ -1059,6 +1061,7 @@ and 2 when the question could not be asked.
 import argparse
 import datetime
 import fnmatch
+import glob as globs
 import gzip
 import hashlib
 import json
@@ -1851,7 +1854,8 @@ def configure(project, instance=None):
     CACHE_FAULT_TEXT = tuple(tuple(entry) for entry
                              in checks.get("cache_fault_text", ()))
     CACHE_FAULT_KEEP_PATHS = tuple(
-        (tuple(entry.get("text") or ()), tuple(entry.get("paths") or ()))
+        (tuple(entry.get("text") or ()), tuple(entry.get("paths") or ()),
+         tuple(entry.get("files") or ()))
         for entry in checks.get("cache_fault_keep", ())
         if isinstance(entry, dict))
     crash = checks.get("cache_fault_crash")
@@ -7686,8 +7690,37 @@ def tree_changes(wt, sha, run=sh, since=None):
                            else git_bases(sha, wt, run), sha)
 
 
+def copied_files(root, globs_, dest):
+    """Copy the files that `globs_` (checks.cache_fault_keep's `files`,
+    agent-forge #822) name in the cache `root` into `dest`, as
+    quarantine_sessions places sessions, and return how many. A copy,
+    not a move: a tool that wrote one may take it as still there. A
+    link, or what resolves outside `root`, isn't copied, and a copy that
+    fails, as on a full disk, leaves nothing behind."""
+    names = {n for pattern in globs_
+             for n in globs.glob(pattern, root_dir=root)}
+    done = 0
+    for name in sorted(names):
+        path = os.path.join(root, name)
+        if os.path.islink(path) or not os.path.isfile(path) \
+                or not os.path.realpath(path).startswith(root + os.sep):
+            continue
+        target = os.path.join(dest, os.path.basename(root), name)
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copy2(path, target)
+        except OSError:
+            try:
+                os.unlink(target)
+            except OSError:
+                pass
+            continue
+        done += 1
+    return done
+
+
 def quarantine_sessions(state_dir, slot, crates, label, when, paths=(),
-                        kept=None):
+                        kept=None, files=()):
     """Move the slot's incremental sessions of `crates` to
     <state_dir>/cache-fault/<when>-<label>/, so that a faulty cache can
     be compared with a good one later, and return that directory and
@@ -7703,13 +7736,17 @@ def quarantine_sessions(state_dir, slot, crates, label, when, paths=(),
     so a fault that names no crate, such as a miscompile found only
     when the tests run, can be reproduced. A glob is matched as
     fnmatch does, so its `*` also matches across `/`. The crates whose
-    sessions moved are added to `kept`, when given."""
-    if not crates and not paths:
+    sessions moved are added to `kept`, when given.
+
+    `files` are globs of files to copy there too (`copied_files`); the
+    directory is returned when only they were kept."""
+    if not crates and not paths and not files:
         return None, 0
     roots = slot_cache_roots(state_dir, slot)
     base = os.path.join(state_dir, "cache-fault")
     dest = os.path.join(base, "%s-%s" % (when.strftime("%Y%m%dT%H%M%SZ"),
                                          label))
+    copied = sum(copied_files(root, files, dest) for root in roots)
     moved = 0
     for path in incremental_sessions(roots):
         real = os.path.realpath(path)
@@ -7744,7 +7781,7 @@ def quarantine_sessions(state_dir, slot, crates, label, when, paths=(),
         faults = []
     for old in faults[:-CACHE_FAULT_KEEP]:
         shutil.rmtree(os.path.join(base, old), ignore_errors=True)
-    if not moved:
+    if not moved and not copied:
         shutil.rmtree(dest, ignore_errors=True)
         return None, 0
     return dest, moved
@@ -7777,20 +7814,22 @@ def moved_fingerprints(root, incremental, crate, dest):
             continue
 
 
-# checks.cache_fault_keep (agent-forge #814): ((texts, paths)): when the
-# cache fault's failed step's tail holds every string of `texts`, the
-# sessions in the `incremental` directories `paths` names are kept.
+# checks.cache_fault_keep (agent-forge #814): ((texts, paths, files)):
+# when the cache fault's failed step's tail holds every string of
+# `texts`, the sessions in the `incremental` directories `paths` names
+# are kept, and copies of the files `files` names (#822).
 CACHE_FAULT_KEEP_PATHS = ()
 
 
 def keep_paths(tail):
-    """The globs of checks.cache_fault_keep whose texts are all in
-    `tail`, in order, without repeats."""
-    found = []
-    for texts, paths in CACHE_FAULT_KEEP_PATHS:
+    """(paths, files): the globs of the checks.cache_fault_keep entries
+    whose texts are all in `tail`, in order, without repeats."""
+    paths, files = {}, {}
+    for texts, paths_, files_ in CACHE_FAULT_KEEP_PATHS:
         if all(text in tail for text in texts):
-            found += [p for p in paths if p not in found]
-    return tuple(found)
+            paths.update(dict.fromkeys(paths_))
+            files.update(dict.fromkeys(files_))
+    return tuple(paths), tuple(files)
 
 
 def clear_fingerprints(state_dir, slot, crates):
@@ -11924,16 +11963,17 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
             # Not `kept`, the run's results directory, which the run
             # again writes to. checks.cache_fault_keep's paths (#814)
             # move whole, with their fingerprints.
-            keeping = keep_paths(fault_tail)
+            keeping, keep_files = keep_paths(fault_tail)
             moved_crates = set()
             moved_to, moved = quarantine_sessions(
                 state_dir, slot, failing, "%s-%s" % (sha[:10], slot),
-                now_utc(), paths=keeping, kept=moved_crates)
+                now_utc(), paths=keeping, kept=moved_crates,
+                files=keep_files)
             # A crash's crates go whether or not they had sessions: the
             # corrupt build may be an object, not incremental state. A
             # kept crate's fingerprints in other profiles go too, as if
             # its session had been cleared.
-            crates = set(failing) | moved_crates if moved_to or crashed \
+            crates = set(failing) | moved_crates if moved or crashed \
                 else set()
             cleared = moved + clear_incremental(state_dir, slot, crates)
             prints = clear_fingerprints(state_dir, slot, crates)
@@ -11950,8 +11990,9 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                    slot_label(slot), stale[0],
                    json.dumps(list(stale[1]), ensure_ascii=False),
                    cleared, prints,
-                   "; kept %s's sessions in %s" % (
-                       ", ".join(sorted(moved_crates)), moved_to)
+                   "; kept %s in %s" % (
+                       "%s's sessions" % ", ".join(sorted(moved_crates))
+                       if moved else "files", moved_to)
                    if moved_to else ""),
                 now_utc(), out)
         if stale is not None:
