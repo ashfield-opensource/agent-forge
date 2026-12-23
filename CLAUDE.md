@@ -42,6 +42,7 @@ setup and [docs/tools/](docs/tools/) each tool's reference.
   (docs/merger-sim.md). A reviewer refuses one without it. A fix of a
   fault (a rule that didn't do what it says) is not a new order and
   needs none.
+* **In the text of any GitHub issue or pull request, comments included, a reference to an issue or pull request in another repository MUST be its full HTTPS link,** for example `https://github.com/OWNER/REPO/issues/123`. A bare `#123` is only for the same repository, because GitHub links it to that repository's own number 123.
 
 ## Running the checks
 
