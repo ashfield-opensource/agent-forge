@@ -102,7 +102,9 @@ class TickEvery(StateCase):
         return pc.tick(self.state_dir, "tok", run,
                        lambda *a, **k: self.spawned.append((a, k)),
                        self.lines.append, when=T0, slots=1,
-                       checkout="/repo")
+                       checkout="/repo", post=self.post)
+
+    post = None
 
     def test_the_head_is_queued_and_started_untraced(self):
         self.assertEqual(self.tick(), 0)
@@ -116,6 +118,85 @@ class TickEvery(StateCase):
         with mock.patch.object(pc, "MAIN_EVERY", False):
             self.tick()
         self.assertEqual(self.spawned, [])
+
+    def waiting(self, **entry):
+        """Queue a default-branch head, as when it was still checked."""
+        with pc.state_lock(self.state_dir):
+            state = pc.load(self.state_dir)
+            state["waiting"][SHA_A] = dict(
+                {"pr": 0, "since": pc.iso(T0), "main": True}, **entry)
+            pc.save(self.state_dir, state)
+
+    def left(self):
+        return list(pc.load(self.state_dir)["waiting"])
+
+    def test_one_queued_before_the_check_was_turned_off_is_dropped(self):
+        # agent-forge #901: it ran all the same.
+        self.waiting()
+        with mock.patch.object(pc, "MAIN_EVERY", False):
+            self.tick()
+        self.assertEqual((self.spawned, self.left()), ([], []))
+        self.assertTrue(any(line.endswith(
+            "DROPPED main aaaaaaaaaa: main's heads are no longer checked "
+            "here") for line in self.lines), self.lines)
+
+    def test_one_a_person_asked_for_still_runs(self):
+        self.waiting(rerun=True)
+        with mock.patch.object(pc, "MAIN_EVERY", False):
+            self.tick()
+        self.assertEqual([a[1] for a, _ in self.spawned], [SHA_A])
+
+    def test_one_running_is_left_alone(self):
+        self.waiting(started=pc.iso(T0))
+        held = pc.try_lock(pc.lock_path(self.state_dir, 1),
+                           "#0 %s %s pid=4242" % (SHA_A, pc.iso(T0)))
+        self.addCleanup(held.close)
+        with mock.patch.object(pc, "MAIN_EVERY", False):
+            self.tick()
+        self.assertEqual((self.spawned, self.left()), ([], [SHA_A]))
+
+    def off(self):
+        """A tick that posts, with the check off: what it posted."""
+        posts = []
+        self.post = lambda *a: posts.append(a) or True
+        with mock.patch.object(pc, "MAIN_EVERY", False):
+            self.tick()
+        return posts
+
+    def test_one_a_restart_cut_short_gets_a_last_status(self):
+        # Not "queued again": nothing would ever replace that.
+        self.waiting(started=pc.iso(T0), running={
+            "pid": 999999, "slot": 1, "at": pc.iso(T0)})
+        self.assertEqual(self.off(), [
+            (SHA_A, "error", "not run: main's heads are no longer checked "
+             "here")])
+        self.assertEqual((self.spawned, self.left()), ([], []))
+
+    def test_one_that_never_began_gets_none(self):
+        self.waiting()
+        self.assertEqual(self.off(), [])
+
+    def test_one_given_up_on_keeps_its_own(self):
+        self.waiting(faults=pc.MAX_ERRORS)
+        self.assertEqual((self.off(), self.left()), ([], []))
+
+    def test_a_rerun_of_one_given_up_on_stays(self):
+        self.waiting(faults=pc.MAX_ERRORS)
+        state = pc.load(self.state_dir)
+        [todo] = pc.take_reruns(state, [(0, SHA_A, False, pc.REPO_SLUG)],
+                                {SHA_A: ("alice", "at")}, T0, self.state_dir,
+                                self.lines.append)
+        self.assertEqual(todo[2], "stuck")
+        self.assertEqual(pc.drop_mains(state, self.state_dir, T0), [])
+        self.assertEqual(list(state["waiting"]), [SHA_A])
+
+    def test_with_depends_it_stays(self):
+        self.waiting()
+        with mock.patch.object(pc, "MAIN_EVERY", False), \
+                mock.patch.object(pc, "DEPENDS", True), \
+                mock.patch.object(pc, "drop_mains") as drop:
+            self.tick()
+        drop.assert_not_called()
 
 
 class MatchedMain(unittest.TestCase):

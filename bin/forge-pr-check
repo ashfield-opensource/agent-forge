@@ -3780,6 +3780,9 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
             entry.pop("errors", None)
             entry.pop("faults", None)
             entry.pop("restarts", None)
+            if entry.get("main"):
+                # Asked for, so queue_main and drop_mains keep it.
+                entry["rerun"] = True
             log(state_dir, "RERUN #%d %s: given up after %s; queued again "
                 "by %s" % (pr, sha[:10], why, login), when, out)
             todo.append((pr, sha, "stuck", login))
@@ -4071,6 +4074,27 @@ def queue_main(state, head, when, state_dir, busy=(), needs=False):
             del state["waiting"][other]
     state["waiting"][sha] = {"pr": 0, "since": since, "main": True}
     return True
+
+
+def drop_mains(state, state_dir, when, busy=(), out=print):
+    """Under the lock: forget the default-branch heads still waiting, for
+    a configuration that no longer checks any (agent-forge #901): nothing
+    else drops them, so turning the check off left one queued to run. One
+    `labels.rerun` queued was asked for by a person, and stays.
+    [(sha, state, description)] to post after the lock: the last status
+    of each whose run had begun, such as one a restart cut short, which
+    would otherwise read pending for good. One given up on has its."""
+    todo = []
+    for sha, entry in list(state["waiting"].items()):
+        if entry.get("main") and sha not in busy and not entry.get("rerun"):
+            del state["waiting"][sha]
+            log(state_dir, "DROPPED %s %s: %s's heads are no longer checked "
+                "here" % (MAIN, sha[:10], MAIN), when, out)
+            if not given_up(entry) and any(entry.get(k) for k in (
+                    "started", "restarts", "faults", "errors")):
+                todo.append((sha, "error", "not run: %s's heads are no "
+                             "longer checked here" % MAIN))
+    return todo
 
 
 def main_carry(state, head, checkout, run=sh):
@@ -8127,6 +8151,11 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         note_heads(state, heads, when, state_dir, out, post, depths)
         mark_suspects(state, suspects, state_dir, when, busy, out)
         restarted = take_restarts(state, boot, when, state_dir, out)
+        if not (DEPENDS or MAIN_EVERY):
+            ended = drop_mains(state, state_dir, when, busy, out)
+            gone = {item[0] for item in ended}
+            restarted = [item for item in restarted
+                         if item[0] not in gone] + ended
         carried = carry is not None and carry_main(
             state, head_of_main[0], carry[0], carry[1], when, state_dir,
             busy, out)

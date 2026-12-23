@@ -471,7 +471,8 @@ class Tick(StateCase):
 
     def test_the_default_branch_never_takes_a_quick_slot(self):
         main = "c" * 40
-        self.tick({main: self.waits(0, 60, main=True)})
+        with mock.patch.object(pc, "MAIN_EVERY", True):
+            self.tick({main: self.waits(0, 60, main=True)})
         self.assertEqual(self.spawned, [
             ((main, 0, False, 1), {"main": True})])
 

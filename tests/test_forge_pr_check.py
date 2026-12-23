@@ -3978,10 +3978,11 @@ class TickAhead(Tick):
             SHA_C: {"pr": 0, "main": True, "since": pc.iso(
                 T0 - pc.DEPENDS_WAIT - datetime.timedelta(minutes=1))}}})
         spawned = []
-        pc.tick(self.state_dir, "tok", FakeRun((is_pulls, done(
-            [], 0, heads_tsv((8, SHA_B, REPO, "false"))))),
-            lambda *a, **k: spawned.append((a, k)), self.lines.append,
-            when=T0, slots=1, merger_dir=self.merger())
+        with mock.patch.object(pc, "MAIN_EVERY", True):
+            pc.tick(self.state_dir, "tok", FakeRun((is_pulls, done(
+                [], 0, heads_tsv((8, SHA_B, REPO, "false"))))),
+                lambda *a, **k: spawned.append((a, k)), self.lines.append,
+                when=T0, slots=1, merger_dir=self.merger())
         self.assertEqual(spawned, [((self.state_dir, SHA_C, 0, False, 1,
                                      None), {"main": True})])
 
@@ -3989,8 +3990,10 @@ class TickAhead(Tick):
         self.slots = 1  # which goes first, not how many start
         self.write_state({"waiting": {SHA_C: {"pr": 0, "main": True,
                                               "since": pc.iso(T0)}}})
-        self.tick([], merger_dir=self.merger())
+        with mock.patch.object(pc, "MAIN_EVERY", True):
+            self.tick([], merger_dir=self.merger())
         self.assertEqual(self.spawned[0][1], SHA_P)
+        self.assertIn(SHA_C, self.state()["waiting"])
 
     def test_a_head_that_has_waited_max_wait_goes_before_predictions(self):
         self.slots = 1  # which goes first, not how many start
