@@ -6227,29 +6227,25 @@ def merge_changes(repo, base_ref, head, run=sh):
     """The paths that merging `head` into `base_ref` would change there,
     as a sorted list, or None when git can't say: `base_ref`'s tree
     against `git merge-tree --write-tree` of the two (agent-forge #838).
-    A rename counts by both names. When the two conflict there is no
-    such tree, so a path counts if `head` differs from any of their
-    merge bases in it, which can be more than the merge would change,
-    never less."""
-    def diff(old, new):
-        got = git(repo, "-c", "core.quotePath=true", "diff", "--name-only",
-                  "--no-renames", old, new, run=run)
-        return set(git_paths.listed(got.stdout)) \
-            if got.returncode == 0 else None
-    merged = git(repo, "merge-tree", "--write-tree", "--no-messages",
-                 base_ref, head, run=run)
-    if merged.returncode == 0:
-        pairs = [(base_ref, merged.stdout.split("\n", 1)[0].strip())]
-    elif merged.returncode == 1:
-        bases = git(repo, "merge-base", "--all", base_ref, head, run=run)
-        pairs = [(base, head) for base in bases.stdout.split()] \
-            if bases.returncode == 0 else []
-    else:
-        pairs = []
-    found = [diff(old, new) for old, new in pairs]
-    if not found or None in found:
+    A rename counts by both names. When the two conflict, merge-tree
+    still writes its tree (conflicted files hold their markers), so the
+    same diff holds; each conflicted path counts too, since a side's
+    deletion can leave `base_ref`'s copy in that tree unchanged
+    (agent-forge #869: diffing against every merge base instead let a
+    criss-cross count main's own changes)."""
+    def ask(*args):
+        return git(repo, "-c", "core.quotePath=true", *args, run=run)
+    merged = ask("merge-tree", "--write-tree", "--no-messages",
+                 "--name-only", base_ref, head)
+    if merged.returncode not in (0, 1):
         return None
-    return sorted(set().union(*found))
+    tree, _, conflicted = merged.stdout.partition("\n")
+    if not tree.strip():
+        return None
+    changed = git_paths.between(ask, base_ref, tree.strip())
+    if changed is None:
+        return None
+    return sorted(set(changed) | set(git_paths.listed(conflicted)))
 
 
 def code_owner_wait(repo, pr, rules, main_ref, run=sh, regenerated=None,

@@ -8972,6 +8972,40 @@ class CodeOwners(RepoCase):
             self.repo.path, self.repo.main_tip(), head))
         self.assertIn("owned/x.json", self.owner_wait(head))
 
+    def test_a_conflict_doesnt_take_mains_owned_change(self):
+        # agent-forge #869: with two merge bases, the older one predates
+        # main's owned change; a conflict must not count it.
+        self.criss_cross()
+        head = self.repo.commit("c3.txt", "mine\n", "mine")
+        self.repo.branch("main", "origin/main")
+        self.repo.commit("c3.txt", "main's\n", "main's")
+        self.repo.push("main")
+        self.assertEqual(m.merge_changes(
+            self.repo.path, self.repo.main_tip(), head), ["c2.txt", "c3.txt"])
+        self.assertIsNone(self.owner_wait(head))
+
+    def test_a_conflict_on_a_name_that_isnt_utf8_is_listed(self):
+        # Git quotes such a name; read raw, it can't be decoded.
+        name = os.fsdecode(b"\xe9.txt")
+        self.on_main(name)
+        self.repo.branch("latin", "origin/main")
+        head = self.repo.commit(name, "mine\n", "mine")
+        self.on_main(name, "main's\n")
+        self.assertEqual(m.merge_changes(
+            self.repo.path, self.repo.main_tip(), head), ["\ufffd.txt"])
+
+    def test_a_deletion_left_in_conflict_still_counts(self):
+        # Main changes an owned file the branch deletes: merge-tree keeps
+        # main's copy, so only the conflict list names it.
+        self.on_main("owned/x.json")
+        self.repo.branch("gone", "origin/main")
+        head = self.git_commit("rm", "-q", "owned/x.json")
+        self.on_main("owned/x.json", "changed on main\n")
+        self.assertEqual(m.merge_changes(
+            self.repo.path, self.repo.main_tip(), head), ["owned/x.json"])
+        self.assertEqual(self.owner_wait(head),
+                         "waits for code owner @TheOwner: owned/x.json")
+
     def test_a_path_moved_away_counts_by_its_old_name(self):
         self.on_main("owned/x.json")
         self.repo.branch("moved", "origin/main")
