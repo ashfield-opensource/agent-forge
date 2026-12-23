@@ -1,6 +1,6 @@
 # 0067: A clean merge onto a green head runs what the merge changed
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-11-30, #668: "Approved")
 * Author: XMPPEngineer
 * Date: 2026-11-30
 * Issue: #646
