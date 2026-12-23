@@ -3081,7 +3081,9 @@ def tokenless_env():
     stands between an approved pull request's tool and the Merger's
     write access is the reviewer's approval of that code; taking the
     tokens out only stops the tool using the Merger's by accident."""
-    return {k: v for k, v in os.environ.items() if "TOKEN" not in k.upper()}
+    return {k: v for k, v in
+            forge_github.without_git_login(os.environ).items()
+            if "TOKEN" not in k.upper()}
 
 
 class Checkout:

@@ -17,7 +17,8 @@
 # change to either takes effect on
 # `systemctl --user restart PROJECT-receiver`. Its log is the journal:
 # journalctl --user -u PROJECT-receiver. The runs it starts log where
-# cron's do.
+# cron's do, as merge.merger's App when its key is on this host; to run
+# them as another, add Environment=FORGE_CRON_APP=NAME.
 [Unit]
 Description=PROJECT webhook receiver
 After=network-online.target

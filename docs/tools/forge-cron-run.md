@@ -163,7 +163,11 @@ Each run, in order:
    40-character SHA is `BAD-PIN`.
 9. Finds the tool (`NO-SUCH-TOOL` if it isn't there and executable).
 10. With `FORGE_CRON_APP`, mints the token (`APP-TOKEN-FAILED` on
-    failure) and logs `as <App>`.
+    failure) and logs `as <App>`. The tool gets it as `GH_TOKEN`, with
+    the same credential helper as step 4, so its own git commands reach
+    a private repository over HTTPS too. The build check's steps and
+    the Merger's `merge.resolve` tools, which are a pull request's own
+    code, get neither.
 11. Logs `waited=<s>`, runs the tool in its generation with its standard
     input closed and its output in the log, then logs
     `ended <time> ran=<s>` and `exit=<status>`.

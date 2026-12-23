@@ -345,3 +345,58 @@ def paged(token_, path, call=api_call, per_page=100):
         if len(body) < per_page:
             return 200, items
         page += 1
+
+
+# A credential helper that answers git's `get` with $GH_TOKEN, so git
+# acts as an App without the token touching the disk or a command line
+# (agent-forge #612). With no GH_TOKEN it answers nothing.
+GIT_HELPER = ('!f() { test "$1" = get -a -n "$GH_TOKEN" || exit 0; '
+              'echo username=x-access-token; '
+              'echo "password=$GH_TOKEN"; }; f')
+_GIT_LOGIN = [("credential.https://github.com.helper", ""),
+              ("credential.https://github.com.helper", GIT_HELPER)]
+
+
+def _git_config(env):
+    """The (key, value) pairs of `env`'s GIT_CONFIG_COUNT, and `env`
+    without them."""
+    rest = {k: v for k, v in env.items()
+            if not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+            and k != "GIT_CONFIG_COUNT"}
+    count = env.get("GIT_CONFIG_COUNT", "")
+    pairs = [(env.get("GIT_CONFIG_KEY_%d" % n, ""),
+              env.get("GIT_CONFIG_VALUE_%d" % n, ""))
+             for n in range(int(count) if count.isdigit() else 0)]
+    return pairs, rest
+
+
+def _with_git_config(env, pairs):
+    if not pairs:
+        return env
+    out = dict(env, GIT_CONFIG_COUNT=str(len(pairs)))
+    for n, (key, value) in enumerate(pairs):
+        out["GIT_CONFIG_KEY_%d" % n] = key
+        out["GIT_CONFIG_VALUE_%d" % n] = value
+    return out
+
+
+def without_git_login(env):
+    """`env` with `git_login`'s settings taken out, and GH_TOKEN with
+    them, for code that must not act as the App: a host's own credential
+    helper answers it again. Other git settings stay."""
+    pairs, rest = _git_config(env)
+    at = next((n for n in range(len(pairs) - 1)
+               if pairs[n:n + 2] == _GIT_LOGIN), None)
+    if at is not None:
+        del pairs[at:at + 2]
+    rest.pop("GH_TOKEN", None)
+    return _with_git_config(rest, pairs)
+
+
+def git_login(env, token):
+    """`env` with `token` as GH_TOKEN and as the only credential git may
+    use for github.com: an empty helper first clears any a broader scope
+    set, then GIT_HELPER. A remote over SSH never asks, so its deploy
+    key goes on working."""
+    pairs, rest = _git_config(without_git_login(env))
+    return dict(_with_git_config(rest, pairs + _GIT_LOGIN), GH_TOKEN=token)

@@ -171,6 +171,28 @@ class Check(Case):
         self.assertIn("not made yet", line)
 
 
+class GitLogin(unittest.TestCase):
+    OWN = {"PATH": "/b", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b",
+           "GIT_CONFIG_VALUE_0": "c"}
+
+    def test_it_is_added_once_and_taken_out_whole(self):
+        once = github.git_login(self.OWN, "one")
+        self.assertEqual((once["GIT_CONFIG_COUNT"], once["GH_TOKEN"]),
+                         ("3", "one"))
+        again = github.git_login(once, "two")
+        self.assertEqual(again, dict(once, GH_TOKEN="two"))
+        self.assertEqual(github.without_git_login(again), self.OWN)
+        self.assertEqual(github.without_git_login(
+            github.git_login({"PATH": "/b"}, "x")), {"PATH": "/b"})
+
+    def test_settings_added_after_it_stay(self):
+        env = dict(github.git_login({}, "x"), GIT_CONFIG_COUNT="3",
+                   GIT_CONFIG_KEY_2="a.b", GIT_CONFIG_VALUE_2="c")
+        self.assertEqual(github.without_git_login(env), {
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b",
+            "GIT_CONFIG_VALUE_0": "c"})
+
+
 class Calls(unittest.TestCase):
 
     def test_rest_and_graphql_as_an_installation(self):

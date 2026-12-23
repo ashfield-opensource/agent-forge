@@ -756,6 +756,24 @@ def make_server(port, secret, out=print, debouncer=None, seen=None,
     return server
 
 
+def run_env(project, environ, checkout):
+    """The environment of the runs this starts: the checkout, and the App
+    to run as, `merge.merger`, unless FORGE_CRON_APP says another, so
+    that a private repository can be fetched over HTTPS (agent-forge
+    #867). Without that App's key on this host, no App: forge-cron-run
+    runs nothing when it can't mint."""
+    env = dict(environ, FORGE_CRON_CHECKOUT=checkout)
+    if not env.get("FORGE_CRON_APP"):
+        env.pop("FORGE_CRON_APP", None)
+        try:
+            key = project.key_path(ACT_AS)
+        except KeyError:
+            key = None
+        if key and os.path.exists(key):
+            env["FORGE_CRON_APP"] = ACT_AS
+    return env
+
+
 def main(argv=None, out=None, environ=None, run=proc.sh):
     environ = os.environ if environ is None else environ
     parser = argparse.ArgumentParser(
@@ -806,7 +824,7 @@ def main(argv=None, out=None, environ=None, run=proc.sh):
         except forge_github.MintError:
             return None
 
-    env = dict(environ, FORGE_CRON_CHECKOUT=checkout)
+    env = run_env(project, environ, checkout)
     stop = threading.Event()
     work = threading.Thread(target=worker, args=(
         debouncer, github_for, out, stop, run, env), daemon=True)

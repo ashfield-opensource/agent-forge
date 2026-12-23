@@ -11630,6 +11630,13 @@ class Resolve(unittest.TestCase):
         run_git(self.repo.path, "push", "-q", "-f", "origin", "HEAD:b5")
         self.assertTrue(self.resolve().startswith("refused: "))
 
+    def test_a_rules_tool_has_no_git_login(self):
+        with mock.patch.dict(os.environ, m.forge_github.git_login(
+                {}, "ghs_x")):
+            env = m.tokenless_env()
+        self.assertEqual([k for k in env if k.startswith("GIT_CONFIG_")
+                          or "TOKEN" in k], [])
+
     def test_a_failing_command_fails(self):
         self.configure(command=["tools/gen", "--broken"])
         self.assertEqual(self.resolve(),

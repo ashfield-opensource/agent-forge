@@ -591,8 +591,8 @@ if flock -n -x "$LOCK" true; then echo lock=free; else echo lock=held; fi
         def mint(repo, app):
             minted.append(app)
             return "ghs_" + app
-        with mock.patch.object(tool, "fetch_env",
-                               wraps=tool.fetch_env) as given:
+        with mock.patch.object(tool.github, "git_login",
+                               wraps=github.git_login) as given:
             self.assertEqual(self.run_tool("report",
                                            env={"FORGE_CRON_APP": "Merger"},
                                            mint=mint), 0)
@@ -624,13 +624,30 @@ if flock -n -x "$LOCK" true; then echo lock=free; else echo lock=held; fi
             ["git", "-C", self.cron, "credential", "fill"],
             input="protocol=https\nhost=github.com\n\n",
             capture_output=True, text=True,
-            env=tool.fetch_env(env, "ghs_secret"))
+            env=github.git_login(env, "ghs_secret"))
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertIn("username=x-access-token\n", got.stdout)
         self.assertIn("password=ghs_secret\n", got.stdout)
         self.assertNotIn("wrong", got.stdout)
         # The token rides in the environment, never in git's arguments.
-        self.assertNotIn("ghs_secret", tool.FETCH_HELPER)
+        self.assertNotIn("ghs_secret", github.GIT_HELPER)
+
+    def test_the_tools_own_git_goes_as_the_app(self):
+        # agent-forge #782: the tool's fetches of a private repository
+        # over HTTPS found no login, though the sync's had one.
+        self.add_tool("asks", """#!/bin/sh
+printf 'protocol=https\\nhost=github.com\\n\\n' | git credential fill
+env | grep '^GIT_CONFIG' | grep -c ghs_
+""")
+        self.push("asks")
+        self.assertEqual(self.run_tool(
+            "asks", env={"FORGE_CRON_APP": "Merger",
+                         "GIT_TERMINAL_PROMPT": "0"},
+            mint=lambda repo, app: "ghs_" + app), 1)
+        log = self.log("asks")
+        self.assertIn("username=x-access-token\n", log)
+        self.assertIn("password=ghs_Merger\n", log)
+        self.assertIn("\n0\n", log)      # in no GIT_CONFIG value
 
     def hold(self, path, exclusive=True):
         os.makedirs(self.logs, exist_ok=True)

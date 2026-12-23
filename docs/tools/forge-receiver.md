@@ -53,6 +53,7 @@ events the `ticks` table names.
 | Variable | Meaning |
 | --- | --- |
 | `FORGE_CRON_CHECKOUT` | The default for `--checkout`, and set for every run it starts. |
+| `FORGE_CRON_APP` | The App the runs it starts act as ([forge-cron-run](forge-cron-run.md)). Unset, `merge.merger` when that App's key is on this host, so a private repository can be fetched over HTTPS; else none. |
 | `FORGE_RECEIVER_PORT` | The port, overriding `receiver.port`. `--port` overrides both. |
 | `FORGE_RECEIVER_SECRET_FILE` | The secret file, overriding `receiver.secret_file`. |
 | `FORGE_STATE_DIR`, `XDG_STATE_HOME` | Move the root of the state directory ([config.md, Where state lives](../config.md#where-state-lives)). |
@@ -160,13 +161,13 @@ for all the items, `{items}` filled in as `N[,N]`. Each runs as
 
     forge-cron-run TOOL [ARGS...]
 
-from the current installation, with an argument list, never a shell,
-and `FORGE_CRON_CHECKOUT` set. So it runs from the reviewed checkout,
-under the cron jobs' locks and pin check, logging where cron's runs
-log. A run longer than `run_timeout` seconds (default 600) is stopped
-and the worker carries on. An extra tick changes nothing but timing:
-the Merger still does one update or merge per tick, and the router's
-lock and state stop it waking a turn twice.
+from the current installation, with an argument list, never a shell, and
+`FORGE_CRON_CHECKOUT` and `FORGE_CRON_APP` set. So it runs from the
+reviewed checkout, under the cron jobs' locks and pin check, logging
+where cron's runs log. A run longer than `run_timeout` seconds (default
+600) is stopped and the worker carries on. An extra tick changes nothing
+but timing: the Merger still does one update or merge per tick, and the
+router's lock and state stop it waking a turn twice.
 
 **Restarting itself.** Every 5 seconds it looks at the configuration
 file, at its own file and at each module of its installation it has

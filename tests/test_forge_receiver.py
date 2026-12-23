@@ -1036,6 +1036,25 @@ class MainTest(unittest.TestCase):
         self.assertTrue(self.lines[-1].startswith(
             "NO-PORT: 127.0.0.1:%d: " % port))
 
+    def test_its_runs_go_as_the_merger_where_its_key_is(self):
+        # agent-forge #867: with no App, a private repository's fetch
+        # had no login, and every run failed at it.
+        keys = os.path.join(self.home, "keys")
+        os.makedirs(keys)
+        data = example()
+        data["key_dir"] = keys
+        project = config.Project(data, None)
+        rc.configure(project)
+        env = {"HOME": self.home}
+        self.assertEqual(rc.run_env(project, env, "/c"),
+                         dict(env, FORGE_CRON_CHECKOUT="/c"))
+        open(project.key_path("Merger"), "w").close()
+        self.assertEqual(rc.run_env(project, env, "/c")["FORGE_CRON_APP"],
+                         "Merger")
+        env["FORGE_CRON_APP"] = "LeadDev"
+        self.assertEqual(rc.run_env(project, env, "/c")["FORGE_CRON_APP"],
+                         "LeadDev")
+
     def test_a_changed_configuration_exits_0_and_ids_persist(self):
         secret = os.path.join(self.home, "secret")
         with open(secret, "wb") as handle:

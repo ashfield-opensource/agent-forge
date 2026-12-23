@@ -1452,6 +1452,18 @@ class StepEnv(unittest.TestCase):
                                "CHECK_CPUS": str(pc.check_cpus(busy=1)),
                                "TMPDIR": "/s/tmp"})
 
+    def test_drops_the_apps_git_login_and_keeps_the_hosts(self):
+        # forge-cron-run gives the tool's git the App's login (#782): a
+        # head's own steps must have neither it nor the empty helper that
+        # hides the host's.
+        env = pc.step_env("/s", pc.github.git_login(
+            {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b",
+             "GIT_CONFIG_VALUE_0": "c"}, "ghs_x"))
+        self.assertEqual({k: v for k, v in env.items()
+                          if k.startswith("G")},
+                         {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b",
+                          "GIT_CONFIG_VALUE_0": "c"})
+
     def test_drops_what_the_project_names(self):
         # agent-forge #18: checks.drop_env, names and prefixes.
         data = example()

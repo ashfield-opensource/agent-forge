@@ -185,29 +185,6 @@ def branch_of(repo):
         return "main"
 
 
-# A credential helper that answers git's `get` with the token in
-# FORGE_CRON_FETCH_TOKEN, so the fetch goes as $FORGE_CRON_APP without
-# the token touching the disk or the command line (agent-forge #612).
-FETCH_HELPER = ('!f() { test "$1" = get || exit 0; '
-                'echo username=x-access-token; '
-                'echo "password=$FORGE_CRON_FETCH_TOKEN"; }; f')
-
-
-def fetch_env(env, token):
-    """`env` with `token` as the only credential git may use: an empty
-    helper first clears any a broader scope set, then FETCH_HELPER. A
-    remote over SSH never asks, so its deploy key goes on working."""
-    out = dict(env)
-    n = int(out.get("GIT_CONFIG_COUNT", "0") or 0)
-    for value in ("", FETCH_HELPER):
-        out["GIT_CONFIG_KEY_%d" % n] = "credential.https://github.com.helper"
-        out["GIT_CONFIG_VALUE_%d" % n] = value
-        n += 1
-    out["GIT_CONFIG_COUNT"] = str(n)
-    out["FORGE_CRON_FETCH_TOKEN"] = token
-    return out
-
-
 # A ref under one of these is a tool's own cache of something it fetches
 # again (forge-merger's refs/agent-forge-merger/pr/N, for one), so one
 # that points at an object the checkout doesn't have can be dropped. Git
@@ -233,7 +210,7 @@ def fetch(repo, branch, write, retry_s, nap=time.sleep, token=None):
             return git(repo, "fetch", "-q", "origin", branch)
         return subprocess.run(["git", "-C", repo, "fetch", "-q", "origin",
                                branch], capture_output=True, text=True,
-                              env=fetch_env(GIT_ENV[0], token))
+                              env=github.git_login(GIT_ENV[0], token))
     got = run()
     text = (got.stdout + got.stderr).strip()
     if got.returncode != 0 and "cannot lock ref" in text:
@@ -282,10 +259,12 @@ def tool_path(repo, tool):
 
 def mint_into(env, app, repo, mint):
     try:
-        env["GH_TOKEN"] = mint(repo, app)
+        token = mint(repo, app)
     except (config.ConfigError, github.MintError) as e:
         raise Stop("APP-TOKEN-FAILED: no token for %s (%s)" % (app, e)) \
             from None
+    # For `gh` and, over HTTPS, for the tool's own git (#782).
+    env.update(github.git_login(env, token))
 
 
 def default_mint(repo, app):
