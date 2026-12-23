@@ -437,7 +437,7 @@ import hashlib
 import os
 import re
 
-from agent_forge import locks, nightly, state
+from agent_forge import locks, nightly, references, state
 from agent_forge.router import (ONCE, Action, AddLabel, Decision, Lookup,
                                  Reminder)
 
@@ -553,7 +553,8 @@ ENVIRON = None
 graphql = {
     "PullRequest": """isDraft headRefOid author { login } body
         baseRefName headRefName createdAt lastEditedAt
-        closingIssuesReferences(first:20) { nodes { number } }
+        closingIssuesReferences(first:20) {
+          nodes { number repository { nameWithOwner } } }
         labels(first:30) { nodes { name } }
         files(first:100) { nodes { path additions deletions } }
         reviews(last:100) {
@@ -1242,10 +1243,9 @@ def stuck_pr(pr, roster, when):
 
 
 def closing_of(pr):
-    """The issue numbers GitHub says the pull request closes."""
-    refs = pr.get("closingIssuesReferences") or {}
-    nodes = refs.get("nodes") if isinstance(refs, dict) else refs
-    return {n.get("number") for n in nodes or [] if isinstance(n, dict)}
+    """The numbers of this repository's issues that GitHub says the pull
+    request closes."""
+    return references.closing(pr, PROJECT.repo)
 
 
 # --- what goes first (designs/0054) -------------------------------------------
@@ -1804,9 +1804,6 @@ def idle_sweep(ctx):
             for agent, (_, stamp, shell) in idle.items()}
 
 
-# A pull request body's reference to an issue: `#N`, or its URL.
-REFERENCE_RE = re.compile(
-    r"(?<![\w/&])#(\d+)\b|/issues/(\d+)\b")
 # "issue 12", "issues 12 and 13", "issues 12, 13 and 14": how commit
 # messages, and so many pull request bodies, name an issue.
 WORDED_RE = re.compile(
@@ -1815,14 +1812,11 @@ WORDED_RE = re.compile(
 
 
 def referenced_by(pr):
-    """The issue numbers a pull request references: GitHub's closing
-    references, and every `#N`, issue URL or "issue N" in its body."""
-    refs = pr.get("closingIssuesReferences") or {}
-    nodes = refs.get("nodes") if isinstance(refs, dict) else refs
-    numbers = {n.get("number") for n in nodes or [] if isinstance(n, dict)}
+    """The numbers of this repository's issues a pull request references:
+    GitHub's closing references, and every `#N`, address of one of its
+    issues or "issue N" in its body."""
     body = pr.get("body") or ""
-    for m in REFERENCE_RE.finditer(body):
-        numbers.add(int(m.group(1) or m.group(2)))
+    numbers = closing_of(pr) | references.named(body, PROJECT.repo)
     for m in WORDED_RE.finditer(body):
         numbers |= {int(n) for n in re.findall(r"\d+", m.group(1))}
     return numbers
@@ -2474,7 +2468,8 @@ FIXES_FIELD = (
     "        nodes { ... on CrossReferencedEvent { source {\n"
     "          ... on PullRequest { number merged baseRefName body\n"
     "            repository { nameWithOwner } mergeCommit { oid }\n"
-    "            closingIssuesReferences(first:20) { nodes { number } }\n"
+    "            closingIssuesReferences(first:20) {\n"
+    "              nodes { number repository { nameWithOwner } } }\n"
     "          } } } }\n"
     "      }\n"
     "    }")

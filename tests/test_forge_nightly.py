@@ -155,7 +155,8 @@ class FakeGitHub:
                 "issue": {"state": issue["state"].upper(),
                           "comments": {"nodes": self.comments},
                           "timelineItems": {"nodes": [
-                              {"source": {"number": n}}
+                              {"source": n if isinstance(n, dict)
+                               else {"number": n}}
                               for n in self.referenced_by]}},
                 "merged": {"nodes": self.merged_prs}}}}
         assert path.startswith(repo), path
@@ -560,6 +561,27 @@ class Main(unittest.TestCase):
         comment = self.writes("POST", "/comments")[-1][2]["body"]
         self.assertIn("#6, which closes #77, linked with #101, merged at "
                       "2026-10-23T11:30Z", comment)
+
+    def test_another_repositorys_issue_of_that_number_is_no_link(self):
+        # agent-forge #893.
+        self.data["nightly"]["fixes_named"] = True
+        self.save_config()
+        self.red_night()
+        self.main()
+        other = {"nameWithOwner": "example/other"}
+        url = "https://github.com/example/%s/issues/%d"
+        self.gh.comments = [{"author": {"login": "uidevwidgetagent"},
+                             "body": "Like " + url % ("other", 77)}]
+        self.gh.referenced_by = [{"number": 88, "repository": other}]
+        closes = pr(8, body="")
+        closes["closingIssuesReferences"] = {"nodes": [
+            {"number": 101, "repository": other}]}
+        self.gh.open_prs = [
+            pr(5, body="See " + url % ("other", 101)),
+            pr(6, body="Fixes #77"), pr(7, body="Fixes #88"), closes,
+            pr(9, body="See " + url % ("Widget", 101))]
+        self.main(now=NOW + datetime.timedelta(minutes=5))
+        self.assertEqual(self.saved()["fixes"], [9])
 
     def test_without_fixes_named_only_closing_it_counts(self):
         self.red_night()

@@ -116,7 +116,8 @@ import sys
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from agent_forge import config, github as forge_github, proc  # noqa: E402
+from agent_forge import config, github as forge_github  # noqa: E402
+from agent_forge import proc, references  # noqa: E402
 
 PROG = "forge-closing-keywords"
 
@@ -426,12 +427,14 @@ def subject_closers(messages):
 
 QUERY = ("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r)"
          "{pullRequest(number:$n){title body commits{totalCount}"
-         " closingIssuesReferences(first:50){nodes{number}}}}}")
+         " closingIssuesReferences(first:50){nodes{number"
+         " repository{nameWithOwner}}}}}}")
 
 
 def pr_facts(pr, github, repo=None):
     """What the pull request says about itself, or None if unreadable:
-    {"declared": closingIssuesReferences' numbers, "title", "body",
+    {"declared": closingIssuesReferences' numbers (another repository's
+    left out), "title", "body",
     "commits": the count, or None}."""
     owner, _, name = (repo or REPO_NAME).partition("/")
     status, doc = github.graphql(QUERY, {"o": owner, "r": name, "n": pr})
@@ -439,8 +442,8 @@ def pr_facts(pr, github, repo=None):
         return None
     try:
         node = doc["data"]["repository"]["pullRequest"]
-        nodes = node["closingIssuesReferences"]["nodes"]
-        declared_ = {n["number"] for n in nodes if "number" in n}
+        node["closingIssuesReferences"]["nodes"]  # KeyError: unreadable
+        declared_ = references.closing(node, repo or REPO_NAME)
     except (KeyError, TypeError):
         return None
     commits = (node.get("commits") or {}).get("totalCount")

@@ -133,7 +133,9 @@ pull requests that close it (`FIXES #N: #12, #14`) in its state. A fix
 is one with a closing keyword for the issue in its title, body or a
 commit message, or the issue in its closing references. With
 `nightly.fixes_named`, a pull request that merely names the issue, or
-closes an issue linked with it, counts too. `forge-pr-check`,
+closes an issue linked with it, counts too. Another repository's issue
+of the same number, given by its address, is never taken for this
+one's. `forge-pr-check`,
 `forge-merger` and `forge-router` read the list and treat those pull
 requests as if they carried `labels.urgent`. Only the 100 oldest open
 pull requests are read.

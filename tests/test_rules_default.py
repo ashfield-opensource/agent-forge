@@ -918,6 +918,25 @@ class FixesInTheBuild(RedFirstCase):
         self.assertNotIn("missingFixes", item)
         self.assertEqual(len(self.wakes(item)), 1)
 
+    def test_another_repositorys_issue_is_not_this_one(self):
+        # agent-forge #893: its address was read as this repository's
+        # issue of that number, so the issue looked fixed, or in hand.
+        other = "https://github.com/example/other/issues/60"
+        ours = "https://github.com/Example/Widget/issues/60"
+        closes = {"nodes": [{"number": 60, "repository": {
+            "nameWithOwner": "example/other"}}]}
+        for body, more, want in (
+                (other, {}, False), (ours, {}, True),
+                (other + " and #60", {}, True),
+                ("", {"closingIssuesReferences": closes}, False)):
+            with self.subTest(body=body):
+                fix = self.pr(9, body, **more)
+                self.assertEqual(rules.merged_fixes(
+                    {"timelineItems": {"nodes": [{"source": fix}]}}, 60,
+                    self.REPO), {9: "%040d" % 9} if want else {})
+                self.assertEqual(rules.in_hand(60, self.ctx(prs=[fix])),
+                                 want)
+
     def test_a_fix_merged_after_the_build_waits_for_the_next(self):
         for status in ("behind", "diverged"):
             with self.subTest(status=status):

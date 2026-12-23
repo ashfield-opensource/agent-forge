@@ -151,7 +151,8 @@ import urllib.request
 
 BIN = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.dirname(BIN))
-from agent_forge import config, github, locks, nightly, state  # noqa: E402
+from agent_forge import config, github, locks, nightly  # noqa: E402
+from agent_forge import references, state  # noqa: E402
 
 PROG = "forge-nightly"
 DEFAULTS = {"owners": {}, "labels": [], "retry_hours": 3,
@@ -195,7 +196,8 @@ query($o: String!, $r: String!, $n: Int!) {
       comments(last: 100) { nodes { author { login } body } }
       timelineItems(last: 100, itemTypes: [CROSS_REFERENCED_EVENT]) {
         nodes { ... on CrossReferencedEvent {
-          source { ... on Issue { number } } } }
+          source { ... on Issue {
+            number repository { nameWithOwner } } } } }
       }
     }
     merged: pullRequests(states: MERGED, first: 30,
@@ -206,7 +208,8 @@ query($o: String!, $r: String!, $n: Int!) {
 }
 fragment closes on PullRequest {
   number title body
-  closingIssuesReferences(first: 50) { nodes { number } }
+  closingIssuesReferences(first: 50) {
+    nodes { number repository { nameWithOwner } } }
   commits(last: 100) { nodes { commit {
     message parents { totalCount }
     associatedPullRequests(first: 5) { nodes { number } } } } }
@@ -990,8 +993,7 @@ class Tick:
         """The issue numbers pull request `pr` (GraphQL) closes: its
         `closingIssuesReferences`, and the closing keywords in its title,
         body (outside code) and commit messages."""
-        found = {(n or {}).get("number") for n in (
-            (pr.get("closingIssuesReferences") or {}).get("nodes") or ())}
+        found = references.closing(pr, self.repo)
         refs = self.closing.refs
         found |= set(refs(self.closing.blank_code(pr.get("body") or "")))
         found |= set(refs(pr.get("title") or ""))
@@ -1006,32 +1008,33 @@ class Tick:
 
     def names(self, pr, number):
         """Whether pull request `pr` names issue `number` by `#N` or its
-        URL, with or without a keyword, in its title, body (outside
-        code) or commit messages."""
-        pattern = re.compile(r"(?:#|/issues/)%d(?![0-9])" % number)
+        address, with or without a keyword, in its title, body (outside
+        code) or commit messages. Another repository's issue of that
+        number isn't it (agent-forge #893)."""
         texts = [pr.get("title") or "",
                  self.closing.blank_code(pr.get("body") or "")]
         texts += own_messages(pr)
-        return any(pattern.search(t) for t in texts)
+        return any(number in references.named(t, self.repo) for t in texts)
 
     def linked(self, issue, number):
         """With `fixes_named`, the issues linked with the nightly's issue
-        `number` (GraphQL `issue`): those named by `#N` in comments not
-        written by this tool's App (its own list the commits since green,
-        whose messages name unrelated numbers), and those whose text
-        names it (cross-references from issues)."""
+        `number` (GraphQL `issue`): those named by `#N` or their
+        address in comments not written by this tool's App (its own list
+        the commits since green, whose messages name unrelated numbers),
+        and this repository's whose text names it (cross-references from
+        issues)."""
         bot = self.project.bot_login(self.name)
         mine = {bot, bot[:-len("[bot]")] if bot.endswith("[bot]") else bot}
         found = set()
         for c in ((issue.get("comments") or {}).get("nodes") or ()):
             if ((c or {}).get("author") or {}).get("login") in mine:
                 continue
-            found |= {int(m) for m in re.findall(
-                r"#([0-9]+)\b", self.closing.blank_code(
-                    (c or {}).get("body") or ""))}
+            found |= references.named(self.closing.blank_code(
+                (c or {}).get("body") or ""), self.repo)
         for item in ((issue.get("timelineItems") or {}).get("nodes") or ()):
             source = (item or {}).get("source") or {}
-            if isinstance(source.get("number"), int):
+            if isinstance(source.get("number"), int) \
+                    and references.own(source, self.repo):
                 found.add(source["number"])
         found.discard(number)
         return found
