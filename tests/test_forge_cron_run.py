@@ -2,6 +2,7 @@
 checkout of it, and tools that report what they saw."""
 import fcntl
 import os
+import socket
 import sys
 import subprocess
 import tempfile
@@ -648,6 +649,38 @@ env | grep '^GIT_CONFIG' | grep -c ghs_
         self.assertIn("username=x-access-token\n", log)
         self.assertIn("password=ghs_Merger\n", log)
         self.assertIn("\n0\n", log)      # in no GIT_CONFIG value
+
+    def silent_server(self):
+        """The URL of a server that takes connections and never answers."""
+        server = socket.socket()
+        self.addCleanup(server.close)
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        return "http://127.0.0.1:%d/x.git" % server.getsockname()[1]
+
+    def test_a_fetch_that_never_returns_is_given_up(self):
+        # agent-forge #865: one held the tool's lock for eight minutes.
+        self.r.git(self.cron, "remote", "set-url", "origin",
+                   self.silent_server())
+        with mock.patch.object(tool, "FETCH_STALL_S", 1):
+            self.assertEqual(self.run_tool("report"), 2)
+        self.assertIn("SYNC-FAILED: fetch", self.log())
+        self.r.git(self.cron, "remote", "set-url", "origin", self.origin)
+        self.assertEqual(self.run_tool("report"), 0)    # the lock is free
+
+    def test_so_is_the_tools_own(self):
+        self.add_tool("fetches", "#!/bin/sh\ngit ls-remote %s\n"
+                      % self.silent_server())
+        self.push("fetches")
+        with mock.patch.object(tool, "FETCH_STALL_S", 1):
+            self.assertEqual(self.run_tool("fetches"), 128)
+        self.assertIn("too slow", self.log("fetches"))
+
+    def test_the_crontab_may_set_its_own_limit(self):
+        env = tool.cron_env({"HOME": "/h", "GIT_HTTP_LOW_SPEED_TIME": "300"})
+        self.assertEqual(env["GIT_HTTP_LOW_SPEED_TIME"], "300")
+        self.assertEqual(tool.cron_env({"HOME": "/h"})[
+            "GIT_HTTP_LOW_SPEED_TIME"], "60")
 
     def hold(self, path, exclusive=True):
         os.makedirs(self.logs, exist_ok=True)

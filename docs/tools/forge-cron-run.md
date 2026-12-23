@@ -120,6 +120,11 @@ Each run, in order:
    is written to disk, and a remote over SSH goes on using its key. If
    that mint fails, the run logs `FETCH-UNAUTHENTICATED: …` and fetches
    without the token; the mint in step 10 still stops the job.
+   A transfer over HTTPS that brings nothing for 60 seconds is given up
+   (`GIT_HTTP_LOW_SPEED_LIMIT` and `GIT_HTTP_LOW_SPEED_TIME`, 1 and 60
+   unless the crontab sets them). The tool gets both too, so a hung
+   fetch of its own can't hold its lock either. git has no such limit
+   for a remote over SSH: set `ServerAliveInterval` in `~/.ssh/config`.
 5. Runs in the **generation** of `origin/<branch>`: a worktree of the
    checkout at that commit, `<checkout>.gen/<sha>`, made by the first
    job that wants it (`git worktree add --detach`, about a second) and

@@ -156,6 +156,11 @@ def git(repo, *args):
                           text=True, env=GIT_ENV[0])
 
 
+# How long an HTTPS transfer may bring less than a byte a second. GitHub
+# sends a keep-alive every few seconds while it prepares a pack.
+FETCH_STALL_S = 60
+
+
 def cron_env(environ):
     """The environment every job runs with."""
     env = dict(environ)
@@ -172,6 +177,12 @@ def cron_env(environ):
               "/usr/bin", "/bin"]
     env["HOME"] = home
     env["PATH"] = ":".join(parts)
+    # git gives up on an HTTPS transfer, the sync's or the tool's, that
+    # brings nothing for this long. One hung for eight minutes with its
+    # tool's lock held, and every tick after it gave up (#865). It limits
+    # silence, not length: a first clone may take as long as it needs.
+    env.setdefault("GIT_HTTP_LOW_SPEED_LIMIT", "1")
+    env.setdefault("GIT_HTTP_LOW_SPEED_TIME", str(FETCH_STALL_S))
     return env
 
 
