@@ -928,6 +928,9 @@ class FixesInTheBuild(RedFirstCase):
         for body, more, want in (
                 (other, {}, False), (ours, {}, True),
                 (other + " and #60", {}, True),
+                ("[issue 60](%s)" % other, {}, False),
+                ("[issue 60](%s)" % ours, {}, True),
+                ("[issue 61](%s), issue 60" % other, {}, True),
                 ("", {"closingIssuesReferences": closes}, False)):
             with self.subTest(body=body):
                 fix = self.pr(9, body, **more)

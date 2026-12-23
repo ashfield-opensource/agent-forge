@@ -1072,9 +1072,15 @@ class MainTest(unittest.TestCase):
         timer = threading.Timer(0.2, touch)
         self.addCleanup(timer.cancel)
         timer.start()
-        with unittest.mock.patch.object(rc, "WATCH_S", 0.05):
+        given = []
+        with unittest.mock.patch.object(rc, "WATCH_S", 0.05), \
+                unittest.mock.patch.object(
+                    rc, "run_env", lambda *a: {"from": "run_env"}), \
+                unittest.mock.patch.object(
+                    rc, "worker", lambda *a: given.append(a[-1])):
             got = self.main(["--port", "0"], FORGE_STATE_DIR=state)
         self.assertEqual(got, 0)
+        self.assertEqual(given, [{"from": "run_env"}])  # its runs' (#867)
         self.assertTrue(any(line.startswith("RESTART: %s changed" % conf)
                             for line in self.lines), self.lines)
         self.assertTrue(os.path.isdir(os.path.join(state, "widget",

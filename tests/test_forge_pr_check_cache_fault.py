@@ -405,10 +405,17 @@ class KeepPaths(base.StateCase):
         def full(path, target):
             pathlib.Path(target).write_text("half")
             raise OSError(28, "No space left on device")
+        # Nor does it push out what earlier faults kept.
+        old = [self.make(self.state_dir, "cache-fault",
+                         "2026010%dT000000Z-a-1" % n, "q")
+               for n in range(1, pc.CACHE_FAULT_KEEP + 1)]
         with mock.patch.object(pc.shutil, "copy2", full):
             self.assertEqual(pc.quarantine_sessions(
                 self.state_dir, 1, set(), "abc-1", self.when(),
                 files=("wasm32-unknown-unknown/*/*.wasm",)), (None, 0))
+        self.assertEqual([p for p in old if not os.path.exists(p)], [])
+        self.assertEqual(len(os.listdir(os.path.join(
+            self.state_dir, "cache-fault"))), len(old))
 
     def test_a_link_out_of_the_cache_doesnt_move(self):
         outside = tempfile.mkdtemp()

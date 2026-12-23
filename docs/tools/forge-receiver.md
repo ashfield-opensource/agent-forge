@@ -53,7 +53,7 @@ events the `ticks` table names.
 | Variable | Meaning |
 | --- | --- |
 | `FORGE_CRON_CHECKOUT` | The default for `--checkout`, and set for every run it starts. |
-| `FORGE_CRON_APP` | The App the runs it starts act as ([forge-cron-run](forge-cron-run.md)). Unset, `merge.merger` when that App's key is on this host, so a private repository can be fetched over HTTPS; else none. |
+| `FORGE_CRON_APP` | The App the runs it starts act as ([forge-cron-run](forge-cron-run.md)). Unset, `merge.merger` when that App's key is on this host, so a private repository can be fetched over HTTPS; else none. The key is looked for once, at the start: restart the receiver after placing it. |
 | `FORGE_RECEIVER_PORT` | The port, overriding `receiver.port`. `--port` overrides both. |
 | `FORGE_RECEIVER_SECRET_FILE` | The secret file, overriding `receiver.secret_file`. |
 | `FORGE_STATE_DIR`, `XDG_STATE_HOME` | Move the root of the state directory ([config.md, Where state lives](../config.md#where-state-lives)). |

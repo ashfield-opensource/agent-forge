@@ -329,6 +329,16 @@ class Declared(unittest.TestCase):
         self.assertEqual(tool.declared(1182, answering(200, payload)),
                          {1105})
 
+    def test_another_repositorys_issue_is_not_declared(self):
+        # agent-forge #893.
+        payload = {"data": {"repository": {"pullRequest": {
+            "closingIssuesReferences": {"nodes": [
+                {"number": 7, "repository": {"nameWithOwner": home}}
+                for home in ("example/other",)] + [
+                {"number": 8, "repository": {
+                    "nameWithOwner": tool.REPO_NAME}}]}}}}}
+        self.assertEqual(tool.declared(1182, answering(200, payload)), {8})
+
     def test_a_failed_call_is_none_not_empty(self):
         self.assertIsNone(tool.declared(1, answering(502, {})))
 

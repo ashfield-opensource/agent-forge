@@ -239,6 +239,57 @@ class TickTrains(RepoCase):
                             and "pushed after its approval" in line
                             for line in lines), lines)
 
+    write = base.Resolve.write
+    commit = base.Resolve.commit
+
+    def regenerated_pr(self, number, listed):
+        """An approved pull request whose author merged main in after
+        the approval, and committed gen.txt as `listed`."""
+        self.repo.branch("main", "main")
+        self.write("tools/gen", base.GEN, mode=0o755)
+        self.write("src/base", "")
+        self.write("gen.txt", "base\n")
+        self.commit("generator")
+        self.repo.push("main")
+        self.repo.branch("gen%d" % number, "origin/main")
+        self.write("src/f", "")
+        self.write("gen.txt", "base\nf\n")
+        approved = self.commit("adds f")
+        self.repo.branch("main", "main")
+        self.write("src/m", "")
+        self.write("gen.txt", "base\nm\n")
+        self.commit("adds m")
+        self.repo.push("main")
+        self.repo.branch("gen%d" % number, "gen%d" % number)
+        got = tools_run()(["git", "-C", self.repo.path, "merge", "-q",
+                           "origin/main"], None, base.git_env())
+        self.assertNotEqual(got.returncode, 0)
+        self.write("gen.txt", listed)
+        head = self.commit("merge main")
+        self.repo.publish_pr(number, head)
+        self.repo.branch("feature", "feature")
+        return pr(number, T1, head=head,
+                  reviews=[review(REVIEWER, oid=approved)])
+
+    def test_a_regenerated_merge_boards_and_a_stale_one_waits(self):
+        # agent-forge #868, through the tick: it must hand boarding_wait
+        # what checks a regenerated file.
+        for listed, boards in (("base\nf\nm\n", True), ("base\nf\n", False)):
+            with self.subTest(boards=boards):
+                self.doCleanups()
+                self.setUp()
+                data = train_project().data
+                data["merge"]["resolve"] = [base.RULE]
+                m.configure(config.Project(data, None))
+                made = self.regenerated_pr(8, listed)
+                with mock.patch.object(m, "AHEAD_DEPTH", 1):
+                    _, lines = self.quick_tick(
+                        [self.item(), self.other_pr(7), made])
+                self.assertEqual(8 in {e["pr"] for e in self.entries()},
+                                 boards, lines)
+                self.assertEqual(any(line.startswith("TRAIN-WAIT #8: ")
+                                     for line in lines), not boards, lines)
+
     def test_without_the_guard_it_would_have_boarded(self):
         # The same tick with boarding_wait answering None boards #8:
         # what the test above guards against.

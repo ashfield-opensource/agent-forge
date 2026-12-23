@@ -11834,6 +11834,18 @@ class Union(unittest.TestCase):
         return m.covers_head(self.repo.path, self.head, head,
                              "refs/remotes/origin/main")
 
+    def test_only_an_exact_union_boards_a_train(self):
+        # agent-forge #868.
+        both = UNION_LIST.replace("* base\n", "* base\n* feature\n* main\n")
+        for text, boards in ((both, True), (both + "* more\n", False)):
+            with self.subTest(boards=boards):
+                run_git(self.repo.path, "reset", "-q", "--hard", self.head)
+                item = self.item(self.hand_merge(text))
+                why = m.boarding_wait(self.repo.path, item,
+                                      m.approval_of(item),
+                                      self.repo.main_tip())
+                self.assertEqual(why is None, boards, why)
+
     def test_the_configuration(self):
         self.assertEqual(m.UNION, ("*.md",))
         self.assertEqual(m.RESOLVE, ())

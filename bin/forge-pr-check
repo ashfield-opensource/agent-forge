@@ -7773,6 +7773,10 @@ def quarantine_sessions(state_dir, slot, crates, label, when, paths=(),
             kept.add(crate)
         if whole:
             moved_fingerprints(root, os.path.dirname(real), crate, dest)
+    # Before the oldest goes: an empty one, as when the disk was full,
+    # must not take the place of real evidence.
+    if not moved and not copied:
+        shutil.rmtree(dest, ignore_errors=True)
     try:
         faults = sorted(d for d in os.listdir(base)
                         if os.path.isdir(os.path.join(base, d))
@@ -7781,10 +7785,7 @@ def quarantine_sessions(state_dir, slot, crates, label, when, paths=(),
         faults = []
     for old in faults[:-CACHE_FAULT_KEEP]:
         shutil.rmtree(os.path.join(base, old), ignore_errors=True)
-    if not moved and not copied:
-        shutil.rmtree(dest, ignore_errors=True)
-        return None, 0
-    return dest, moved
+    return (dest if moved or copied else None), moved
 
 
 def moved_fingerprints(root, incremental, crate, dest):

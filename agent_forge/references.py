@@ -16,13 +16,19 @@ LINK_RE = re.compile(
     r"([\w.-]+/[\w.-]+)/(?:issues|pull)/\d+[^)]*\)", re.IGNORECASE)
 
 
+def without_others(text, repo):
+    """`text` without its markdown links to another repository's items,
+    whose text names nothing here: `[#7](...)`, `[issue 7](...)`."""
+    return LINK_RE.sub(
+        lambda m: m.group(0) if m.group(1).lower() == repo.lower() else " ",
+        text or "")
+
+
 def named(text, repo):
     """The numbers `text` names as `repo`'s own: every `#N`, and every
     issue address of `repo`, in any case. A link to another repository's
     item names nothing, its text included."""
-    text = LINK_RE.sub(
-        lambda m: m.group(0) if m.group(1).lower() == repo.lower() else " ",
-        text or "")
+    text = without_others(text, repo)
     address = re.compile(r"(?<![\w.-])%s/issues/(\d+)\b" % re.escape(repo),
                          re.IGNORECASE)
     return {int(n) for pattern in (BARE_RE, address)

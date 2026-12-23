@@ -122,9 +122,11 @@ Each run, in order:
    without the token; the mint in step 10 still stops the job.
    A transfer over HTTPS that brings nothing for 60 seconds is given up
    (`GIT_HTTP_LOW_SPEED_LIMIT` and `GIT_HTTP_LOW_SPEED_TIME`, 1 and 60
-   unless the crontab sets them). The tool gets both too, so a hung
-   fetch of its own can't hold its lock either. git has no such limit
-   for a remote over SSH: set `ServerAliveInterval` in `~/.ssh/config`.
+   unless the crontab sets them, whatever `http.lowSpeedTime` git's
+   configuration has). The tool gets both too, so a hung fetch of its
+   own can't hold its lock either, and so do the build check's steps.
+   git has no such limit for a remote over SSH: set
+   `ServerAliveInterval` in `~/.ssh/config`.
 5. Runs in the **generation** of `origin/<branch>`: a worktree of the
    checkout at that commit, `<checkout>.gen/<sha>`, made by the first
    job that wants it (`git worktree add --detach`, about a second) and
@@ -172,7 +174,9 @@ Each run, in order:
     the same credential helper as step 4, so its own git commands reach
     a private repository over HTTPS too. The build check's steps and
     the Merger's `merge.resolve` tools, which are a pull request's own
-    code, get neither.
+    code, get neither. The token lasts an hour, and the helper hides
+    the host's own login for github.com from the tool, so a tool still
+    running after an hour can't fetch from a private repository.
 11. Logs `waited=<s>`, runs the tool in its generation with its standard
     input closed and its output in the log, then logs
     `ended <time> ran=<s>` and `exit=<status>`.

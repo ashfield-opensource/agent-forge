@@ -6,6 +6,7 @@ import socket
 import sys
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -651,9 +652,21 @@ env | grep '^GIT_CONFIG' | grep -c ghs_
         self.assertIn("\n0\n", log)      # in no GIT_CONFIG value
 
     def silent_server(self):
-        """The URL of a server that takes connections and never answers."""
+        """The URL of a server that takes connections and never answers.
+        After 20 seconds it closes and the test fails: a git without its
+        limit would wait for ever."""
         server = socket.socket()
         self.addCleanup(server.close)
+        late = []
+
+        def give_up():
+            late.append(1)
+            server.close()
+        timer = threading.Timer(20, give_up)
+        timer.daemon = True
+        timer.start()
+        self.addCleanup(lambda: self.assertEqual(late, [], "git hung"))
+        self.addCleanup(timer.cancel)
         server.bind(("127.0.0.1", 0))
         server.listen()
         return "http://127.0.0.1:%d/x.git" % server.getsockname()[1]

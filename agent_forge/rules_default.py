@@ -1814,8 +1814,9 @@ WORDED_RE = re.compile(
 def referenced_by(pr):
     """The numbers of this repository's issues a pull request references:
     GitHub's closing references, and every `#N`, address of one of its
-    issues or "issue N" in its body."""
-    body = pr.get("body") or ""
+    issues or "issue N" in its body, links to another repository's
+    items left out."""
+    body = references.without_others(pr.get("body"), PROJECT.repo)
     numbers = closing_of(pr) | references.named(body, PROJECT.repo)
     for m in WORDED_RE.finditer(body):
         numbers |= {int(n) for n in re.findall(r"\d+", m.group(1))}
