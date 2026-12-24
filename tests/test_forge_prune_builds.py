@@ -55,6 +55,19 @@ class Fixture:
         return path
 
 
+def undeletable(test, path):
+    """`path` made a directory whose file this user can't delete."""
+    os.makedirs(path)
+    with open(os.path.join(path, "held"), "wb") as f:
+        f.write(b"x" * 4096)
+    os.chmod(path, 0o555)
+    test.addCleanup(lambda: os.path.isdir(path) and os.chmod(path, 0o755))
+    return path
+
+
+NOT_ROOT = unittest.skipIf(os.geteuid() == 0, "root can delete anything")
+
+
 def run(fx, *, finished=None, busy=(), branch="feature", dry_run=False, **kw):
     lines = []
     asked = []
@@ -237,6 +250,68 @@ class Mechanics(unittest.TestCase):
         run(self.fx, finished=False)
         self.assertFalse(os.path.exists(left))
         self.assertTrue(os.path.exists(os.path.join(self.wt, "main.rs")))
+
+    @NOT_ROOT
+    def test_a_leftover_that_cant_be_deleted_stops_nothing(self):
+        # Its name taken, the cache is moved aside under another; and
+        # what comes after it is cleared too.
+        cache = self.fx.cache(self.wt)
+        left = undeletable(self, cache + ".forge-pruning")
+        other = self.fx.cache(self.fx.worktree("b"))
+        (cleared, kept, _), lines, _ = run(self.fx)
+        self.assertEqual((cleared, kept), (2, 0))
+        self.assertFalse(os.path.exists(cache) or os.path.exists(other))
+        self.assertEqual(sorted(os.listdir(self.wt)),
+                         [".git", "main.rs", "target.forge-pruning"])
+        self.assertTrue([l for l in lines
+                         if l.startswith("can't delete %s (" % left)], lines)
+        self.assertFalse([l for l in lines if l.startswith("deleted")])
+
+    @NOT_ROOT
+    def test_a_cache_partly_deleted_says_what_is_left(self):
+        cache = self.fx.cache(self.wt)
+        whole = prune.size_kib(cache)
+        undeletable(self, os.path.join(cache, "held"))
+        self.addCleanup(lambda: os.chmod(
+            cache + ".forge-pruning/held", 0o755))
+        (cleared, _, kib), lines, _ = run(self.fx)
+        self.assertEqual((cleared, kib), (1, whole))
+        self.assertFalse(os.path.exists(cache))
+        self.assertTrue([l for l in lines if l.startswith(
+            "can't delete %s.forge-pruning (" % cache)], lines)
+
+    def test_the_second_name_is_a_leftover_too(self):
+        cache = self.fx.cache(self.wt)
+        os.rename(cache, cache + ".2.forge-pruning")
+        _, lines, _ = run(self.fx)
+        self.assertEqual(sorted(os.listdir(self.wt)), [".git", "main.rs"])
+        self.assertEqual(lines, ["deleted %s.2.forge-pruning: leftover of "
+                                 "an interrupted run" % cache])
+
+    def test_a_cache_that_cant_be_moved_is_kept_and_the_pass_goes_on(self):
+        cache = self.fx.cache(self.wt)
+        other = self.fx.cache(self.fx.worktree("b"))
+        real = os.rename
+
+        def rename(old, new):
+            if old == cache:
+                raise PermissionError(13, "Permission denied", old)
+            return real(old, new)
+
+        with unittest.mock.patch.object(prune.os, "rename", rename):
+            (cleared, kept, _), lines, _ = run(self.fx)
+        self.assertEqual((cleared, kept), (1, 1))
+        self.assertTrue(os.path.exists(cache))
+        self.assertFalse(os.path.exists(other))
+        self.assertTrue([l for l in lines if l.startswith(
+            "kept %s: can't be moved aside: " % cache)], lines)
+
+    def test_leftovers_on_every_name_keep_the_cache(self):
+        cache = self.fx.cache(self.wt)
+        with unittest.mock.patch.object(prune, "aside", lambda path: None):
+            (cleared, kept, _), lines, _ = run(self.fx)
+        self.assertEqual((cleared, kept), (0, 1))
+        self.assertTrue(os.path.exists(cache))
 
     def test_main_rejects_inverted_thresholds(self):
         errs = []
@@ -1027,6 +1102,77 @@ class Alert(unittest.TestCase):
     def test_under_the_mark_says_nothing(self):
         _, errors = self.main("--alert-to", "LeadDev", usage=lambda r: 96)
         self.assertEqual((errors, self.sent), ([], []))
+
+    @NOT_ROOT
+    def test_what_cant_be_deleted_is_told_under_pressure(self):
+        left = undeletable(self, os.path.join(
+            self.fx.worktree("a"), "target.forge-pruning"))
+        self.main("--alert-to", "LeadDev", usage=lambda r: 84)
+        self.assertEqual(self.sent, [])
+        rc, _ = self.main("--alert-to", "LeadDev", usage=lambda r: 90)
+        self.assertEqual((rc, len(self.sent)), (0, 1))
+        self.assertIn("Couldn't be deleted on ", self.sent[0][1])
+        self.assertIn("%s 90%% used" % self.fx.root, self.sent[0][1])
+        self.assertIn("- %s: " % left, self.sent[0][1])
+        self.assertNotIn("nearly full", self.sent[0][1])
+        # At most once an hour.
+        self.main("--alert-to", "LeadDev", now=NOW + 600,
+                  usage=lambda r: 90)
+        self.assertEqual(len(self.sent), 1)
+
+    @NOT_ROOT
+    def test_what_is_stuck_never_holds_back_nearly_full(self):
+        undeletable(self, os.path.join(
+            self.fx.worktree("a"), "target.forge-pruning"))
+        for minutes, used, sent in ((0, 90, 1), (10, 98, 2), (20, 98, 2),
+                                    (30, 90, 2), (71, 98, 3)):
+            self.main("--alert-to", "LeadDev", now=NOW + 60 * minutes,
+                      usage=lambda r: used)
+            self.assertEqual(len(self.sent), sent, minutes)
+        self.assertNotIn("nearly full", self.sent[0][1])
+        self.assertIn("nearly full", self.sent[1][1])
+
+    def test_nearly_full_never_holds_back_what_is_stuck(self):
+        self.main("--alert-to", "LeadDev")
+        with unittest.mock.patch.object(
+                prune, "find_caches", side_effect=OSError("no")), \
+                self.assertRaises(OSError):
+            self.fx.worktree("a")
+            self.main("--alert-to", "LeadDev", now=NOW + 600)
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("The run failed on ", self.sent[1][1])
+
+    def test_a_cache_that_cant_be_moved_is_told_under_pressure(self):
+        cache = self.fx.cache(self.fx.worktree("a"))
+        with unittest.mock.patch.object(prune, "aside", lambda path: None):
+            self.main("--alert-to", "LeadDev", usage=lambda r: 90)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("- %s: leftovers hold every name" % cache,
+                      self.sent[0][1])
+
+    def test_a_run_that_fails_is_told_under_pressure(self):
+        def fail(*args, **kwargs):
+            raise OSError(39, "Directory not empty")
+
+        with unittest.mock.patch.object(prune, "find_caches", fail):
+            self.fx.worktree("a")
+            for used, sent in ((84, 0), (90, 1)):
+                with self.assertRaises(OSError):
+                    self.main("--alert-to", "LeadDev", usage=lambda r: used)
+                self.assertEqual(len(self.sent), sent)
+        self.assertIn("The run failed on ", self.sent[0][1])
+        self.assertIn("Directory not empty", self.sent[0][1])
+
+    def test_an_alert_that_fails_doesnt_hide_the_first_failure(self):
+        def fail(*args, **kwargs):
+            raise OSError(39, "Directory not empty")
+
+        self.fx.worktree("a")
+        with unittest.mock.patch.object(prune, "find_caches", fail), \
+                unittest.mock.patch.object(prune, "alert",
+                                           side_effect=ValueError), \
+                self.assertRaises(OSError):
+            self.main("--alert-to", "LeadDev")
 
     def test_alert_percent_sets_the_mark(self):
         _, errors = self.main("--alert-percent", "90", usage=lambda r: 92)

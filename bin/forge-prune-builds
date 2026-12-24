@@ -63,7 +63,9 @@ Designs/0041 adds, each off unless given:
      still at least this full when the run ends is reported on stderr,
      and, with --alert-to NAME (an agent or an XMPP address; repeatable),
      told to each through the relay (the configuration's `relay`), at
-     most once an hour (designs/0041, second amendment).
+     most once an hour (designs/0041, second amendment). So is, on a
+     filesystem still at --high-water, a cache that couldn't be moved
+     aside or deleted, and a run that failed, on an hour of its own.
   --every-minutes N: a run that finds every root under --high-water,
      with the last full scan less than N minutes ago, exits at once,
      so cron can run this every few minutes cheaply.
@@ -144,7 +146,8 @@ Removing finished worktrees (designs/0075; off unless given):
 
 Exit status:
 
-    0   the scan finished (whatever it cleared or kept)
+    0   the scan finished (whatever it cleared, kept or couldn't delete)
+    1   the run failed
     2   bad arguments, or a --root could not be read
 """
 
@@ -181,6 +184,9 @@ CARGO_LOCKS = (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock")
 CARGO_PROFILES = ("debug", "release")
 LOCK_DEPTH = 2
 PRUNING = ".forge-pruning"
+# How many names a cache is moved aside under, when leftovers that can't
+# be deleted hold the first ones.
+ASIDE_NAMES = 9
 # --stray: what marks a CACHEDIR.TAG as Cargo's (its comment line), and
 # what besides a profile marks a tagged directory as a Cargo target.
 CARGO_TAG_MARK = b"created by cargo"
@@ -190,6 +196,8 @@ STRAY_DEPTH = 6
 STRAY_SKIP = (".git", "node_modules")
 # --alert-to: how often the same roots' alert is sent again.
 ALERT_EVERY_S = 3600
+# Added to its stamp's name for what couldn't be deleted and failed runs.
+TROUBLE = "-trouble"
 BIN = os.path.dirname(os.path.realpath(__file__))
 
 
@@ -500,7 +508,7 @@ def stray_holder(cache):
 
 def strays(stray, tops, *, dry_run, now, high_water, low_water,
            floor_hours, depth, busy, targets, usage, out, dev_of=None,
-           reported=None):
+           reported=None, stuck=None):
     """The stray pass: for each --stray directory on a filesystem (among
     `tops`') still at `high_water`, clear its idle Cargo output, least
     recently used first, until under `low_water`; (cleared, KiB, the
@@ -528,7 +536,7 @@ def strays(stray, tops, *, dry_run, now, high_water, low_water,
             continue
         caches, leftovers = find_strays(top, depth=depth, skip=tops,
                                         dev_of=dev_of)
-        drop_leftovers(leftovers, dry_run=dry_run, out=out)
+        drop_leftovers(leftovers, dry_run=dry_run, out=out, stuck=stuck)
         found = []
         for cache in caches:
             holder = stray_holder(cache)
@@ -554,7 +562,7 @@ def strays(stray, tops, *, dry_run, now, high_water, low_water,
                 floored.append((newest, cache, where))
                 continue
             kib = clear(cache, "stray, used %.0fh ago" % idle,
-                        dry_run=dry_run, out=out)
+                        dry_run=dry_run, out=out, stuck=stuck)
             if kib is None:
                 continue
             cleared += 1
@@ -628,7 +636,27 @@ def judge(cache, worktree, *, now, busy, merged_hours, idle_hours, finished,
 
 
 def delete(path):
+    """Delete the tree `path`, as much of it as can be; None once it is
+    gone, else why it isn't."""
     shutil.rmtree(path, ignore_errors=True)
+    if not os.path.lexists(path):
+        return None
+    try:
+        shutil.rmtree(path)
+    except OSError as err:
+        if os.path.lexists(path):
+            return str(err)
+    return None
+
+
+def aside(cache):
+    """A free name to move `cache` to before deleting it, one a later run
+    knows as a leftover; None when leftovers hold them all."""
+    for n in range(1, ASIDE_NAMES + 1):
+        name = cache + (".%d" % n if n > 1 else "") + PRUNING
+        if not os.path.lexists(name):
+            return name
+    return None
 
 
 def size_kib(path):
@@ -649,9 +677,11 @@ def worktrees(root):
             yield entry.path
 
 
-def clear(cache, reason, *, dry_run, out):
-    """Clear one cache under its Cargo locks; its size in KiB, or None
-    when a build holds a lock."""
+def clear(cache, reason, *, dry_run, out, stuck=None):
+    """Clear one cache under its Cargo locks; the KiB freed, or None when
+    a build holds a lock or it can't be moved aside. What can't be moved
+    or deleted is logged and added to `stuck` as (path, why)."""
+    stuck = [] if stuck is None else stuck
     locks = Locks(cache)
     if not locks.acquired:
         out("kept %s: locked (a build is running)" % cache)
@@ -661,22 +691,43 @@ def clear(cache, reason, *, dry_run, out):
         if dry_run:
             out("would clear %s (%.1f GB): %s" % (cache, kib / 1048576, reason))
         else:
-            doomed = cache + PRUNING
-            os.rename(cache, doomed)
+            doomed = aside(cache)
+            try:
+                if doomed is None:
+                    raise OSError("leftovers hold every name to move it to")
+                os.rename(cache, doomed)
+            except OSError as err:
+                out("kept %s: can't be moved aside: %s" % (cache, err))
+                stuck.append((cache, str(err)))
+                return None
             locks.release()
-            delete(doomed)
+            why = delete(doomed)
+            if why:
+                kib = max(0, kib - size_kib(doomed))
             out("cleared %s (%.1f GB): %s" % (cache, kib / 1048576, reason))
+            if why:
+                left_behind(doomed, why, out, stuck)
         return kib
     finally:
         locks.release()
 
 
-def drop_leftovers(leftovers, *, dry_run, out):
+def left_behind(path, why, out, stuck):
+    out("can't delete %s (%.1f GB left): %s" % (
+        path, size_kib(path) / 1048576, why))
+    stuck.append((path, why))
+
+
+def drop_leftovers(leftovers, *, dry_run, out, stuck=None):
+    """Delete what an interrupted run left; one that can't be deleted is
+    logged and added to `stuck` as (path, why)."""
     for left in leftovers:
-        out("%s %s: leftover of an interrupted run" % (
-            "would delete" if dry_run else "deleted", left))
-        if not dry_run:
-            delete(left)
+        why = None if dry_run else delete(left)
+        if why:
+            left_behind(left, why, out, [] if stuck is None else stuck)
+        else:
+            out("%s %s: leftover of an interrupted run" % (
+                "would delete" if dry_run else "deleted", left))
 
 
 def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
@@ -684,11 +735,12 @@ def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
           out=print, shared=(), high_water=None, low_water=None,
           floor_hours=1.0, targets=None, usage=used_percent,
           live_trim_hours=None, stray=(), stray_depth=STRAY_DEPTH,
-          dev_of=None, reported=None):
+          dev_of=None, reported=None, stuck=None):
     """Scan `roots` (and `shared`), clear what the rules allow, then,
     with `high_water`, clear more under pressure, and then, with
     `stray`, Cargo output outside them; (cleared, kept, KiB).
-    Cleared stray caches are added to `reported`."""
+    Cleared stray caches are added to `reported`, and what couldn't be
+    moved aside or deleted to `stuck`, as (path, why)."""
     now = time.time() if now is None else now
     busy = busy_paths() if busy is None else busy
     cleared = kept = freed = 0
@@ -700,7 +752,7 @@ def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
     for root in roots:
         for wt in worktrees(root):
             caches, leftovers = find_caches(wt)
-            drop_leftovers(leftovers, dry_run=dry_run, out=out)
+            drop_leftovers(leftovers, dry_run=dry_run, out=out, stuck=stuck)
             in_use = is_busy(wt, busy)
             branch = []
 
@@ -714,7 +766,8 @@ def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
                 ok, reason = judge(
                     cache, wt, now=now, busy=in_use, merged_hours=merged_hours,
                     idle_hours=idle_hours, finished=finished, newest=newest)
-                kib = clear(cache, reason, dry_run=dry_run, out=out) if ok else None
+                kib = clear(cache, reason, dry_run=dry_run, out=out,
+                            stuck=stuck) if ok else None
                 if kib is None:
                     if not ok:
                         out("kept %s: %s" % (cache, reason))
@@ -731,7 +784,7 @@ def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
     seen = set()
     for root in shared:
         caches, leftovers = shared_caches(root)
-        drop_leftovers(leftovers, dry_run=dry_run, out=out)
+        drop_leftovers(leftovers, dry_run=dry_run, out=out, stuck=stuck)
         for cache in caches:
             real = os.path.realpath(cache)
             # One --shared inside another reaches the same caches twice.
@@ -749,7 +802,8 @@ def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
             idle = hours(now - newest)
             ok = idle >= idle_hours
             reason = "shared, idle %.0fh" % idle
-            kib = clear(cache, reason, dry_run=dry_run, out=out) if ok else None
+            kib = clear(cache, reason, dry_run=dry_run, out=out,
+                            stuck=stuck) if ok else None
             if kib is None:
                 if not ok:
                     out("kept %s: shared, used %.0fh ago (< %gh)" % (
@@ -764,7 +818,7 @@ def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
         n, kib, floored = relieve(spare, tops, dry_run=dry_run, now=now,
                                   high_water=high_water, low_water=low_water,
                                   floor_hours=floor_hours, usage=usage,
-                                  out=out)
+                                  out=out, stuck=stuck)
         cleared += n
         kept -= n
         freed += kib
@@ -781,7 +835,7 @@ def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
                 stray, tops, dry_run=dry_run, now=now, high_water=high_water,
                 low_water=low_water, floor_hours=floor_hours,
                 depth=stray_depth, busy=busy, targets=targets, usage=usage,
-                out=out, dev_of=dev_of, reported=reported)
+                out=out, dev_of=dev_of, reported=reported, stuck=stuck)
             cleared += n
             freed += kib
             floored = floored + more
@@ -789,7 +843,7 @@ def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
             floored, tops + [s for s in stray if s not in tops],
             dry_run=dry_run, now=now, high_water=high_water,
             low_water=low_water, usage=usage, out=out, stray=stray,
-            reported=reported)
+            reported=reported, stuck=stuck)
         cleared += n
         kept -= n - n_stray
         freed += kib
@@ -797,7 +851,7 @@ def prune(roots, *, dry_run, merged_hours, idle_hours, repo, token,
 
 
 def relieve(spare, roots, *, dry_run, now, high_water, low_water,
-            floor_hours, usage, out):
+            floor_hours, usage, out, stuck=None):
     """The pressure pass: for each root whose filesystem is at least
     `high_water` percent used, clear its spare caches, least recently
     used first, until it is under `low_water`; (cleared, KiB, the spare
@@ -826,7 +880,7 @@ def relieve(spare, roots, *, dry_run, now, high_water, low_water,
                 floored.append((newest, cache, where))
                 continue
             kib = clear(cache, "pressure: used %.0fh ago" % idle,
-                        dry_run=dry_run, out=out)
+                        dry_run=dry_run, out=out, stuck=stuck)
             if kib is None:
                 continue
             cleared += 1
@@ -842,7 +896,7 @@ def relieve(spare, roots, *, dry_run, now, high_water, low_water,
 
 
 def break_floor(floored, roots, *, dry_run, now, high_water, low_water,
-                usage, out, stray=(), reported=None):
+                usage, out, stray=(), reported=None, stuck=None):
     """The last resort: for each root still at `high_water` after every
     other pass, clear the spare caches the floor kept (`floored`,
     [(newest, cache, root)]), least recently used first, until it is
@@ -867,7 +921,7 @@ def break_floor(floored, roots, *, dry_run, now, high_water, low_water,
                 continue
             kib = clear(cache, "pressure: still %.0f%% used, used %.1fh ago"
                         % (now_used, hours(now - newest)),
-                        dry_run=dry_run, out=out)
+                        dry_run=dry_run, out=out, stuck=stuck)
             if kib is None:
                 continue
             cleared += 1
@@ -1519,15 +1573,20 @@ def relay_sender(environ):
 
 
 def alert(roots, *, percent, usage, to, send, stamp, now, dry_run, err,
-          strays=()):
+          strays=(), high_water=None, stuck=(), failed=None):
     """--alert-percent: report each filesystem among `roots` still at
     least `percent` used on stderr, and, with `to`, tell each name
     through `send()` (a function returning the sender), at most once
     every ALERT_EVERY_S, as `stamp` records. The stray caches cleared
     (`strays`, [(path, KiB, idle hours, holder)]) go in the same
     message, which is sent for them even when no filesystem is still
-    full. Returns the roots so full."""
-    full, devices = [], set()
+    full. So do, on a filesystem still at `high_water`, what the run
+    couldn't move or delete (`stuck`, [(path, why)]) and, when the run
+    `failed`, why: nothing else tells anybody before the disk is
+    full; they are held to once an hour apart from "nearly full", under
+    `stamp` + TROUBLE. Returns the roots so full."""
+    after = "though pruning failed" if failed else "after pruning"
+    full, devices, pressed = [], set(), {}
     for root in roots:
         try:
             device = os.stat(root).st_dev
@@ -1537,32 +1596,58 @@ def alert(roots, *, percent, usage, to, send, stamp, now, dry_run, err,
             continue
         devices.add(device)
         used = usage(root)
+        if high_water is not None and used >= high_water:
+            pressed[device] = (root, used)
         if used >= percent:
             full.append((root, used))
-            err("%s: ALERT: %s is %.0f%% used after pruning (alert at %g%%)"
-                % (PROG, root, used, percent))
-    if not (full or strays) or not to or dry_run:
+            err("%s: ALERT: %s is %.0f%% used %s (alert at %g%%)"
+                % (PROG, root, used, after, percent))
+    held = {}
+    for path, why in stuck:
+        try:
+            if os.lstat(path).st_dev in pressed:
+                held[path] = why
+        except OSError:
+            continue
+    failed = failed if pressed else None
+    if not (full or strays or held or failed) or not to or dry_run:
         return full
-    last = last_scan(stamp)
+    # Each kind waits only for the last message that said it, so what is
+    # stuck from --high-water on never holds back "nearly full".
+    kinds = ([stamp] if full else []) + (
+        [stamp + TROUBLE] if held or failed else [])
+    ages = [now - last for last in map(last_scan, kinds) if last is not None]
     # Stray caches cleared are told whenever there are some: they are
-    # rare, and each names what was deleted. Only "nearly full" waits.
-    if not strays and last is not None and now - last < ALERT_EVERY_S:
+    # rare, and each names what was deleted.
+    if not strays and len(ages) == len(kinds) \
+            and max(ages) < ALERT_EVERY_S:
         err("%s: alert already sent %.0f min ago; not again yet"
-            % (PROG, (now - last) / 60))
+            % (PROG, max(ages) / 60))
         return full
-    text = "From: %s\n" % PROG
+    host = socket.gethostname()
+    said = lambda found: ", ".join("%s %.0f%% used" % f for f in found)
+    parts = []
     if full:
-        text += ("The disk is nearly full on %s, after pruning: %s. "
-                 "Builds there fail with no space left; clear build output "
-                 "by hand." % (socket.gethostname(), ", ".join(
-                     "%s %.0f%% used" % (root, used) for root, used in full)))
+        parts.append("The disk is nearly full on %s, %s: %s. "
+                     "Builds there fail with no space left; clear build "
+                     "output by hand." % (host, after, said(full)))
+    if failed:
+        parts.append("The run failed on %s under disk pressure (%s), so it "
+                     "may have cleared little or nothing: %s. Its log has "
+                     "the rest." % (host, said(pressed.values()), failed))
+    if held:
+        parts.append("Couldn't be deleted on %s, under disk pressure (%s); "
+                     "clear by hand:\n%s" % (
+                         host, said(pressed.values()), "\n".join(
+                             "- %s: %s" % item
+                             for item in sorted(held.items()))))
     if strays:
-        text += ("%sCleared Cargo build output outside the worktrees on %s, "
-                 "under disk pressure:\n%s" % (
-                     "\n" if full else "", socket.gethostname(), "\n".join(
+        parts.append("Cleared Cargo build output outside the worktrees on "
+                     "%s, under disk pressure:\n%s" % (host, "\n".join(
                          "- %s (%.1f GB, unused %.0fh), in %s"
                          % (path, kib / 1048576, idle, holder)
                          for path, kib, idle, holder in strays)))
+    text = "From: %s\n%s" % (PROG, "\n".join(parts))
     try:
         sender = send()
     except config.ConfigError as e:
@@ -1577,7 +1662,8 @@ def alert(roots, *, percent, usage, to, send, stamp, now, dry_run, err,
         else:
             err("%s: alert to %s not taken: %s" % (PROG, name, why))
     if told:
-        mark_scan(stamp, now)
+        for kind in kinds:
+            mark_scan(kind, now)
     return full
 
 
@@ -1750,45 +1836,61 @@ def main(argv=None, out=print, err=None, environ=None, **hooks):
     agents = hooks.pop("agents", None)
     reported = []
     hooks = dict(hooks, now=now)
-    cleared, kept, kib = prune(
-        roots, dry_run=args.dry_run, merged_hours=args.merged_hours,
-        idle_hours=args.idle_hours, repo=repo, token=token, out=out,
-        shared=shared, high_water=args.high_water, low_water=args.low_water,
-        floor_hours=args.pressure_floor_hours,
-        live_trim_hours=args.live_trim_hours, stray=stray,
-        stray_depth=args.stray_depth, reported=reported, **hooks)
-    for top in aged:
-        trim_aged(top, args.aged_days * 86400, now=now,
-                  dry_run=args.dry_run, out=out)
-    if args.remove_worktrees is not None:
-        if merged_of is None:
-            def merged_of(branch):
-                return merged_pull_requests(repo, token, branch)
-        if agents is None:
-            agents = supervisor_agents(supervisor_roots(roots, environ))
-        busy = hooks.get("busy")
-        tally = remove_worktrees(
-            roots, days=args.remove_worktrees, dry_run=args.dry_run, now=now,
-            busy=busy_paths() if busy is None else busy, run=git_run,
-            agents=agents, merged_of=merged_of, high_water=args.high_water,
-            low_water=args.low_water, usage=usage, out=out)
-        if args.report_dirty:
-            write_dirty_report(args.report_dirty, tally.dirty,
-                               days=args.remove_worktrees, now=now)
-        out("%s: worktrees: %s %d (%.1f GB), left dirty %d, left unpushed "
-            "%d, left live %d, refused %d" % (
-                PROG, "would remove" if args.dry_run else "removed",
-                tally.removed, tally.kib / 1048576, len(tally.dirty),
-                tally.unpushed, tally.live, tally.refused))
-    if args.every_minutes is not None and not args.dry_run:
-        mark_scan(stamp, now)
-    if args.high_water is not None:
+    stuck = []
+
+    def tell(failed=None):
+        if args.high_water is None:
+            return
         alert(roots + shared, percent=args.alert_percent, usage=usage,
               to=args.alert_to,
               send=(lambda: send) if send else (lambda: relay_sender(environ)),
               stamp=os.path.join(os.path.dirname(stamp), "alert-" +
                                  os.path.basename(stamp).split("-")[-1]),
-              now=now, dry_run=args.dry_run, err=err, strays=reported)
+              now=now, dry_run=args.dry_run, err=err, strays=reported,
+              high_water=args.high_water, stuck=stuck, failed=failed)
+
+    try:
+        cleared, kept, kib = prune(
+            roots, dry_run=args.dry_run, merged_hours=args.merged_hours,
+            idle_hours=args.idle_hours, repo=repo, token=token, out=out,
+            shared=shared, high_water=args.high_water, low_water=args.low_water,
+            floor_hours=args.pressure_floor_hours,
+            live_trim_hours=args.live_trim_hours, stray=stray,
+            stray_depth=args.stray_depth, reported=reported, stuck=stuck,
+            **hooks)
+        for top in aged:
+            trim_aged(top, args.aged_days * 86400, now=now,
+                      dry_run=args.dry_run, out=out)
+        if args.remove_worktrees is not None:
+            if merged_of is None:
+                def merged_of(branch):
+                    return merged_pull_requests(repo, token, branch)
+            if agents is None:
+                agents = supervisor_agents(supervisor_roots(roots, environ))
+            busy = hooks.get("busy")
+            tally = remove_worktrees(
+                roots, days=args.remove_worktrees, dry_run=args.dry_run, now=now,
+                busy=busy_paths() if busy is None else busy, run=git_run,
+                agents=agents, merged_of=merged_of, high_water=args.high_water,
+                low_water=args.low_water, usage=usage, out=out)
+            if args.report_dirty:
+                write_dirty_report(args.report_dirty, tally.dirty,
+                                   days=args.remove_worktrees, now=now)
+            out("%s: worktrees: %s %d (%.1f GB), left dirty %d, left unpushed "
+                "%d, left live %d, refused %d" % (
+                    PROG, "would remove" if args.dry_run else "removed",
+                    tally.removed, tally.kib / 1048576, len(tally.dirty),
+                    tally.unpushed, tally.live, tally.refused))
+    except Exception as e:
+        # The run ends here, before anything looks at the disk.
+        try:
+            tell("%s: %s" % (type(e).__name__, e))
+        except Exception as second:
+            err("%s: can't send the alert: %s" % (PROG, second))
+        raise
+    if args.every_minutes is not None and not args.dry_run:
+        mark_scan(stamp, now)
+    tell()
     out("%s: %s %d, kept %d, %.1f GB" % (
         PROG, "would clear" if args.dry_run else "cleared", cleared, kept, kib / 1048576))
     return 0

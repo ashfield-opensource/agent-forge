@@ -59,7 +59,7 @@ To see what it would clear, run it by hand with `--dry-run`.
 | `--pressure-floor-hours H` | `1` | Under pressure, keep a cache used this recently, unless the filesystem is still at `--high-water` after every other pass. At least 0. |
 | `--live-trim-hours H` | off | If the pressure pass isn't enough, trim the caches in use too, of worktrees and shared ones, and those the floor kept, taking outputs unused for `H` hours. Needs `--high-water`; above 0. |
 | `--alert-percent PCT` | `97` | With `--high-water`, report a filesystem still at least this full after the run on standard error. Above 0, at most 100. |
-| `--alert-to NAME` | none | An agent (of the configuration's `agents`) or an XMPP address told of such a filesystem through the relay, at most once an hour. Needs `--high-water`. Repeatable. |
+| `--alert-to NAME` | none | An agent (of the configuration's `agents`) or an XMPP address told of such a filesystem through the relay, at most once an hour, and of a run that failed or couldn't delete something under pressure. Needs `--high-water`. Repeatable. |
 | `--stray DIR` | none | Under pressure, after every other pass but the floor's last resort, also clear idle Cargo build output found under `DIR` (typically the agents' home), outside the roots and shared directories. See "Stray Cargo output" below. Needs `--high-water`. Repeatable. |
 | `--stray-depth N` | `6` | How many levels below `--stray` to search. At least 1. |
 | `--every-minutes N` | off | Skip the run when every root is under `--high-water` (or no `--high-water` is given) and the last full scan was less than `N` minutes ago. Above 0. |
@@ -138,6 +138,12 @@ locks are held, then deleting that. A tool that starts meanwhile finds
 no cache rather than half of one. A `.forge-pruning` left by an
 interrupted run is deleted on the next.
 
+What it can't delete, such as files a container wrote as root, stops
+nothing. It says `can't delete <path> (<size> left): <why>`, tries
+again on every run, and clears a cache of the same name by way of
+`<name>.2.forge-pruning`, and so on up to 9. A cache it can't rename is
+kept: `kept <cache>: can't be moved aside: <why>`.
+
 ### Shared caches (`--shared`)
 
 A shared cache is any directory under `--shared` that carries a valid
@@ -176,7 +182,11 @@ writes `forge-prune-builds: ALERT: <root> is 98% used after pruning
 (alert at 97%)` to standard error, and with `--alert-to` tells each
 name through the relay (`relay`, as `forge-merger`'s stall messages
 do), at most once an hour; one not taken is tried again on the next
-run. A dry run reports but tells nobody.
+run. On a filesystem still at `--high-water`, the same message goes out
+for what the run couldn't rename or delete, and for a run that failed,
+at most once an hour too, but counted apart: neither holds back the
+other.
+A dry run reports but tells nobody.
 
 ### Live caches (`--live-trim-hours`)
 
@@ -342,8 +352,9 @@ reach from the sizes.
 | Path | What it is |
 | --- | --- |
 | `~/.local/state/agent-forge/forge-prune-builds/alert-<hash>` | With `--alert-to`: when the alert was last taken by the relay. |
+| `~/.local/state/agent-forge/forge-prune-builds/alert-<hash>-trouble` | The same, for what couldn't be deleted and for failed runs. |
 | `~/.local/state/agent-forge/forge-prune-builds/last-scan-<hash>` | With `--every-minutes`: the time the last full scan of these roots started. `<hash>` is of the sorted `--root` and `--shared` paths. Not written by a dry run. Note it is not under a project's directory. |
-| `<cache>.forge-pruning` | A cache being deleted. |
+| `<cache>.forge-pruning`, `<cache>.2.forge-pruning` to `.9` | A cache being deleted, or what couldn't be. |
 
 Under `forge-cron-run`, the output goes to
 `~/cron-logs/forge-prune-builds.log`.
@@ -352,7 +363,8 @@ Under `forge-cron-run`, the output goes to
 
 | Status | Meaning |
 | --- | --- |
-| 0 | The scan finished, whatever it cleared or kept, or it was skipped by `--every-minutes`. |
+| 0 | The scan finished, whatever it cleared, kept or couldn't delete, or it was skipped by `--every-minutes`. |
+| 1 | The run failed; the error is on standard error. |
 | 2 | Bad arguments (thresholds out of order, flags missing their partner), a `--root`, `--shared` or `--stray` that isn't a directory, an `--aged-cache` that isn't a cache directory, `--stray` run as root, or, with `--remove-worktrees`, a `--root` overlapping the cron checkout or agent-forge's state directory. |
 
 ## See also
