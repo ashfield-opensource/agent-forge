@@ -20,7 +20,7 @@ each time the installation is to move.
 
 **Only ever forward.** The pin must have the installed commit in its
 history (`NOT-NEWER` otherwise). Going back takes `--allow-older`, given
-by hand on each host: nothing in the project's checkout can ask for it.
+by hand on each host: nothing in the pin file can ask for it.
 An installed commit that isn't on that default branch (a clone of
 another copy, with a history of its own) can't be compared with the pin,
 so it is refused the same way, saying so.
@@ -80,6 +80,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -168,12 +169,18 @@ def moved(origin, url):
                for old, new in MOVED.items())
 
 
-def check_clone(install, url, run=git, said=None):
+def check_clone(install, url, run=git, said=None, dry_run=False):
     """Refuse an installation that isn't a clean clone of `url`; one
-    cloned from an old address of it has its origin re-pointed."""
+    cloned from an old address of it has its origin re-pointed (with
+    `dry_run`, only says so)."""
     got = run(["-C", install, "remote", "get-url", "origin"])
-    if got.returncode == 0 and not same_url(got.stdout, url) \
-            and moved(got.stdout, url):
+    old_address = got.returncode == 0 and not same_url(got.stdout, url) \
+        and moved(got.stdout, url)
+    if old_address and dry_run:
+        (SAID if said is None else said).append(
+            "WOULD-RE-POINT: %s's origin %s -> %s"
+            % (install, got.stdout.strip(), url))
+    elif old_address:
         old = got.stdout.strip()
         got = run(["-C", install, "remote", "set-url", "origin", url])
         if got.returncode != 0:
@@ -182,7 +189,8 @@ def check_clone(install, url, run=git, said=None):
         (SAID if said is None else said).append(
             "MOVED: %s's origin %s -> %s" % (install, old, url))
         got = run(["-C", install, "remote", "get-url", "origin"])
-    if got.returncode != 0 or not same_url(got.stdout, url):
+    if got.returncode != 0 or not (same_url(got.stdout, url)
+                                   or old_address and dry_run):
         raise Refused("FOREIGN: %s's origin is %r, not %s; not touching it"
                       % (install, got.stdout.strip(), url))
     got = run(["-C", install, "status", "--porcelain"])
@@ -238,6 +246,30 @@ def check_move(install, url, pin, was, run=git, older=False):
     raise Refused("NOT-NEWER: the pin is %s, but %s; to install it all the "
                   "same, run this once by hand with --allow-older"
                   % (pin[:12], why))
+
+
+def try_move(install, url, pin, was, run=git, older=False):
+    """--dry-run: `check_move`'s answer (`fetch_pin`'s, when `was` is
+    None: nothing is installed) without touching `install`. The default
+    branch is fetched into a temporary repository that reads the
+    installation's objects beside its own."""
+    with tempfile.TemporaryDirectory(prefix="forge-install.") as temp:
+        for args in (["init", "-q", "--bare", temp],
+                     ["-C", temp, "remote", "add", "origin", url]):
+            got = run(args)
+            if got.returncode != 0:
+                raise Failed("git %s: %s" % (args[0], got.stderr.strip()))
+        if was is None:
+            return fetch_pin(temp, url, pin, run)
+        got = run(["-C", install, "rev-parse", "--path-format=absolute",
+                   "--git-path", "objects"])
+        if got.returncode != 0:
+            raise Failed("git rev-parse in %s: %s"
+                         % (install, got.stderr.strip()))
+        with open(os.path.join(temp, "objects", "info", "alternates"),
+                  "w") as handle:
+            handle.write(got.stdout.strip() + "\n")
+        check_move(temp, url, pin, was, run, older)
 
 
 def checkout(repo, pin, run=git):
@@ -297,13 +329,15 @@ def install_pin(install, url, pin, wait, run=git, dry_run=False,
                       "--versions" % install)
     fresh = not os.path.exists(install)
     if not fresh:
-        check_clone(install, url, run)
+        check_clone(install, url, run, dry_run=dry_run)
         was = head(install, run)
         if was == pin:
-            if os.path.exists(locks.install_wanted_path(install)):
+            if not dry_run and os.path.exists(
+                    locks.install_wanted_path(install)):
                 os.unlink(locks.install_wanted_path(install))
             return "AT-PIN: %s is at %s" % (install, pin[:12])
     if dry_run:
+        try_move(install, url, pin, None if fresh else was, run, older)
         return ("WOULD-CLONE: %s into %s at %s" % (url, install, pin[:12])
                 if fresh else "WOULD-INSTALL: %s from %s to %s"
                 % (install, was[:12] or "nothing", pin[:12]))
@@ -472,7 +506,10 @@ def install_versions(install, url, pin, wait, run=git, dry_run=False,
     moved = ""
     if os.path.isdir(install) and not os.path.islink(install):
         if dry_run:
+            check_clone(install, url, run, dry_run=True)
             was = head(install, run)
+            if was != pin:
+                try_move(install, url, pin, was, run, older)
             return ("WOULD-MOVE: %s into %s%s"
                     % (install, versions_dir(install), "" if was == pin
                        else ", then install %s beside it" % pin[:12]))
@@ -487,16 +524,17 @@ def install_versions(install, url, pin, wait, run=git, dry_run=False,
     if current and not os.path.isdir(current):
         raise Refused("BROKEN: %s points at %s, which isn't there"
                       % (install, current))
-    if os.path.exists(locks.install_wanted_path(install)):
+    if not dry_run and os.path.exists(locks.install_wanted_path(install)):
         os.unlink(locks.install_wanted_path(install))
     if current:
-        check_clone(current, url, run)
+        check_clone(current, url, run, dry_run=dry_run)
         was = head(current, run)
         if was == pin:
             line = "AT-PIN: %s is at %s%s" % (install, pin[:12], moved)
             gone = [] if dry_run else prune(install, now)
             return line + ("; deleted %s" % ", ".join(gone) if gone else "")
     if dry_run:
+        try_move(current, url, pin, was if current else None, run, older)
         return "WOULD-INSTALL: %s from %s to %s beside it" % (
             install, was[:12] if current else "nothing", pin[:12])
     if current:
@@ -574,7 +612,8 @@ def main(argv=None, run=git, out=print, err=None, environ=None,
         environ.get("HOME") or os.path.expanduser("~"), ".local", "bin"),
         help="where the host links the tools (default ~/.local/bin)")
     parser.add_argument("--dry-run", action="store_true",
-                        help="say what would be done, change nothing")
+                        help="say what would be done, or refused, and "
+                        "change nothing")
     args = parser.parse_args(argv)
     if not args.checkout:
         err("forge-install: no --checkout, and FORGE_CRON_CHECKOUT is not "

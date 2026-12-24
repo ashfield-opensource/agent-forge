@@ -275,6 +275,67 @@ class Install(unittest.TestCase):
         self.assertIn("WOULD-INSTALL", self.out[0])
         self.assertEqual(self.head(), self.v1)
 
+    def snapshot(self):
+        """Every path under the test's directory that an installation
+        could be made of, with each file's bytes."""
+        found = {}
+        for top, dirs, files in os.walk(self.r.dir):
+            for name in dirs + files:
+                path = os.path.join(top, name)
+                if not path.startswith(self.install) \
+                        or path.endswith(".installer.lock"):
+                    continue
+                if os.path.islink(path):
+                    found[path] = os.readlink(path)
+                elif os.path.isfile(path):
+                    with open(path, "rb") as handle:
+                        found[path] = handle.read()
+                else:
+                    found[path] = None
+        return found
+
+    def test_a_dry_run_refuses_what_a_real_run_would(self):
+        # agent-forge #912.
+        side = self.off_main()
+        self.pin("%s v3\n" % side)
+        self.assertEqual(self.main("--dry-run"), 2)
+        self.assertIn("BAD-PIN", self.err[0])
+        self.assertEqual(self.out, [])
+        self.pin("%s v2\n" % self.v2)
+        self.main()
+        v3 = self.commit("v3")          # not in the installation yet
+        # A marker a run left for the jobs: a dry run leaves it too.
+        with open(locks.install_wanted_path(self.install), "w"):
+            pass
+        before = self.snapshot()
+        for pin, argv, code, said in (
+                (side, (), 2, "BAD-PIN"),
+                (side, ("--allow-older",), 2, "BAD-PIN"),
+                (self.v1, (), 2, "NOT-NEWER"),
+                (self.v1, ("--allow-older",), 0, "WOULD-INSTALL"),
+                (self.v2, (), 0, "AT-PIN"),
+                (v3, (), 0, "WOULD-INSTALL")):
+            self.pin("%s x\n" % pin)
+            self.assertEqual(self.main("--dry-run", *argv), code, said)
+            self.assertIn(said, (self.out + self.err)[0])
+            self.assertEqual(self.snapshot(), before)
+        os.rename(self.upstream, self.upstream + ".away")
+        self.assertEqual(self.main("--dry-run"), 1)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_dry_run_leaves_an_old_address(self):
+        self.pin("%s v1\n" % self.v1)
+        self.main()
+        self.pin("%s v2\n" % self.v2)
+        old = "https://example.com/old/agent-forge.git"
+        self.r.git(self.install, "remote", "set-url", "origin", old)
+        with mock.patch.dict(tool.MOVED, {old: self.url}, clear=True):
+            self.assertEqual(self.main("--dry-run"), 0)
+        self.assertIn("WOULD-RE-POINT", self.out[0])
+        self.assertIn("WOULD-INSTALL", self.out[1])
+        self.assertEqual(self.r.git(self.install, "remote", "get-url",
+                                    "origin").stdout.strip(), old)
+
     def test_no_checkout_is_2(self):
         self.assertEqual(tool.main(["--install", self.install], self.git,
                                    self.out.append, self.err.append, {}), 2)
@@ -396,6 +457,12 @@ class Versions(Install):
         self.assertEqual(self.main(), 2)
         self.assertIn("NOT-NEWER", self.err[0])
         self.assertFalse(os.path.islink(self.install))
+        before = self.snapshot()
+        self.assertEqual(self.main("--dry-run"), 2)
+        self.assertIn("NOT-NEWER", self.err[0])
+        self.assertEqual(self.main("--dry-run", "--allow-older"), 0)
+        self.assertIn("WOULD-MOVE", self.out[0])
+        self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.main("--allow-older"), 0)
         self.assertEqual(self.head(), self.v1)
 

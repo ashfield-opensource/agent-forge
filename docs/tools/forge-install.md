@@ -41,7 +41,7 @@ it every minute is cheap. To see what it would do, run it by hand with
 | `--versions` | off | Install each release beside the running one, in `<install>.d/<sha>`, and switch a symlink. Nothing waits for jobs ([designs/0015](../designs/0015-install-beside-never-under.md)). |
 | `--allow-older` | off | Install the pin even when it isn't newer than what is installed. For one run by hand ([Going back](#going-back)), never in a crontab. |
 | `--bin DIR` | `~/.local/bin` | Where the host links the tools. New tools get a link here (see below). |
-| `--dry-run` | off | Say what would be done, and change nothing. |
+| `--dry-run` | off | Say what would be done, or refused, and change nothing. |
 
 ## Environment
 
@@ -91,9 +91,11 @@ branch, since a tag can move. And only one on the default branch of
 that branch is fetched afresh, and the pin must be its tip or a commit
 in its history. Nothing is fetched by SHA. A pin that branch doesn't
 hold is refused; a branch that can't be fetched leaves the installation
-unchanged and exits 1. A host already at its pin fetches nothing. A
-`--dry-run` fetches nothing either, so it checks neither this nor
-whether the pin is newer.
+unchanged and exits 1. A host already at its pin fetches nothing.
+
+**A `--dry-run` makes the same checks**, with the same refusals and exit
+statuses. It fetches the default branch into a temporary directory, so
+the installation isn't touched.
 
 ### Going back
 
@@ -120,6 +122,12 @@ installation isn't at the pin:
 
 `--allow-older` lifts only this rule. The pin must still be on the
 default branch of `--url`.
+
+The pin file can't ask for `--allow-older`, nor for another `--url`:
+both come only from the command line. That protects a host only as far
+as its crontab is protected. Where the crontab is installed from a file
+in the project's checkout, a change to that file can add either option,
+so give that file a code owner, as for who may approve.
 
 An installation cloned from another copy of agent-forge, such as the
 source repository a public one is mirrored from, has a history of its
