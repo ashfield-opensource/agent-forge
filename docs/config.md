@@ -617,9 +617,11 @@ default branch's tip (`git merge-tree`) is handed back to its author at
 once. The comment and reason are the same as at the front, it is said
 once per approval and head, and it is recorded with `"early": true`.
 A held candidate isn't checked, as its hold already covers it, except
-one held only for an instance's context on `checks.instances`: waiting
-won't remove the conflict, and the instance may never run. Off by
-default (designs/0012).
+one held only for an instance's context on `checks.instances`, or, with
+`merge.own_head_green`, for its own build check (agent-forge #902):
+waiting won't remove the conflict, the instance may never run, and a
+check can be hours in its queue. `merge.main_conflicts` leaves both to
+this. Off by default (designs/0012).
 
 ### `merge.resolve_slots`
 
@@ -1251,7 +1253,10 @@ the Merger made by merging the default branch into an approved one is
 judged by the approved commit, and by the commit before each merge of
 the default branch (or of a merged layer's final head, a RESTACK) into
 it, back to the first that isn't one, so an update or a restack
-doesn't hold it: a batch member updated again, whose
+doesn't hold it. A merge whose conflicts the author resolved is the
+author's own work, and waits for its own green (agent-forge #902); one
+the Merger resolved (`merge.resolve`) doesn't. So a batch member updated
+again, whose
 `covered by batch` green the build check posts a minute later, stays
 in its batch rather than recutting it. The merge itself still waits
 for the context on the head it merges. This

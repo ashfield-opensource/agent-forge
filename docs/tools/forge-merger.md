@@ -269,7 +269,8 @@ request handed back under an approval isn't updated again until it is
 approved again. With
 [`merge.early_conflicts`](../config.md#mergeearly_conflicts), every
 candidate behind the front that conflicts with the default branch is
-handed back at once, not when it reaches the front.
+handed back at once, not when it reaches the front, and so is one that
+waits for its own build check.
 [`merge.hold_conflicting`](../config.md#mergehold_conflicting) holds,
 rather than hands back, one that conflicts with one ahead of it.
 

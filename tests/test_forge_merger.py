@@ -7623,6 +7623,86 @@ class EarlyConflicts(RepoCase):
                       [(d["pr"], d["action"], d.get("early"))
                        for d in record["decisions"]])
 
+    def own_pending(self, six, live=True, minutes=0, prs=None, **merge):
+        """A tick with #6's own build check pending; #5's is green."""
+        m.configure(project(**dict({"early_conflicts": True,
+                                    "own_head_green": True}, **merge)))
+        approved = m.approval_of(six)["commit"]["oid"]
+        pending = [status("pending")]
+        return self.tick(prs or [self.item(), six], live=live,
+                         minutes=minutes, extra={
+                             SLUG + "/commits/" + six["headRefOid"]: pending,
+                             SLUG + "/commits/" + approved: pending})[0]
+
+    def about(self, record, number=6):
+        return [(d["action"], d.get("early")) for d in record["decisions"]
+                if d["pr"] == number]
+
+    def test_one_waiting_for_its_own_check_is_told_once(self):
+        # agent-forge #902: it was told only once the check had finished,
+        # hours later when its queue is long.
+        six = self.behind()
+        record = self.own_pending(six)
+        self.assertIn("is pending on", record["held"]["6"])
+        self.assertEqual(self.about(record), [("HAND-BACK", True)])
+        self.assertEqual(len([c for c in self.comments() if "/6/" in c[0]]),
+                         1)
+        self.assertEqual(self.about(self.own_pending(six, minutes=1)), [])
+
+    def test_one_waiting_for_its_own_check_and_clean_still_waits(self):
+        record = self.own_pending(self.other_pr())
+        self.assertIn("is pending on", record["held"]["6"])
+        self.assertEqual(self.about(record), [])
+
+    def test_without_the_key_one_waiting_for_its_check_is_untold(self):
+        record = self.own_pending(self.behind(), early_conflicts=False)
+        self.assertEqual(self.about(record), [])
+
+    def test_a_layer_waiting_for_its_own_check_is_left_alone(self):
+        six = self.behind()
+        six["baseRefName"] = "lower"
+        self.assertEqual(self.about(self.own_pending(six)), [])
+
+    def test_its_author_is_told_by_one_of_the_two_not_both(self):
+        # merge.main_conflicts tells whoever nothing else will.
+        six = self.behind()
+        record = self.own_pending(six, main_conflicts=True)
+        self.assertEqual(self.about(record), [("HAND-BACK", True)])
+        self.assertEqual(len([c for c in self.comments() if "/6/" in c[0]]),
+                         1)
+
+    def test_one_held_for_an_instance_is_told_by_one_of_the_two(self):
+        six = self.behind()
+        m.configure(gated_project({"paths": ["g.*"]}, early_conflicts=True,
+                                  main_conflicts=True))
+        record, _ = self.tick([self.item(), six], conclusions=(None,),
+                              live=True)
+        self.assertIn("6", record["held"])
+        self.assertEqual(self.about(record), [("HAND-BACK", True)])
+        self.assertEqual(len([c for c in self.comments() if "/6/" in c[0]]),
+                         1)
+
+    def test_one_red_itself_gets_one_hand_back(self):
+        # Even where a second hand-back at the head is allowed.
+        six = self.behind()
+        m.configure(project(early_conflicts=True, own_head_green=True,
+                            hand_back_once_per_head=False))
+        head = six["headRefOid"]
+        red = [status("failure")]
+        record, _ = self.tick(
+            [self.item(), six], live=True, extra={
+                SLUG + "/commits/" + head: red},
+            check_state={"results": {head: {
+                "ok": False, "failed": ["test"], "tree": "t" * 40,
+                "finished": "2026-10-07T11:00:00Z"}}})
+        self.assertEqual([a for a, _ in self.about(record)], ["HAND-BACK"])
+
+    def test_its_hand_back_waits_for_a_resolve_slot(self):
+        six = self.behind()
+        record = self.own_pending(six, resolve_slots=1)
+        self.assertEqual(self.about(record), [("HAND-BACK", True)])
+        self.assertEqual(record["resolving"], [6])
+
     def test_a_layer_held_for_an_instance_is_left_to_its_restack(self):
         six = self.behind()
         six["baseRefName"] = "lower"
@@ -7964,6 +8044,41 @@ class ResolveSlots(RepoCase):
                               minutes=15)
         self.assertEqual(record["resolving"], [7])
         self.assertNotIn("resolve_queue", record)
+
+    def test_one_waiting_for_a_slot_and_its_own_check_does_not_board(self):
+        # merge.test_ahead.own_green_to_board false: not handed back yet,
+        # but no train takes one that conflicts with main.
+        self.configure(early_conflicts=True, own_head_green=True,
+                       test_ahead={"batch": 2, "trains": "live",
+                                   "own_green_to_board": False})
+        prs = self.conflicting(6, 7)
+        prs += [self.rival(n, "2026-10-08T0%d:00:00Z" % n, (
+            ("clean%d.txt" % n, "clean\n"),)) for n in (8, 9)]
+        record, lines = self.tick(prs, live=True, extra={
+            SLUG + "/commits/" + p["headRefOid"]: [status("pending")]
+            for p in prs})
+        self.assertEqual((record["resolving"], record["resolve_waiting"]),
+                         ([6], [7]))
+        self.assertEqual(record["trains"], [[8, 9]])
+
+    def test_with_push_one_waiting_for_its_own_check_keeps_its_slot(self):
+        # Its approval is of the head before. Waiting for its own check,
+        # it would be told of a new conflict like a candidate
+        # (agent-forge #902), but is still a resolution.
+        self.configure(resolve_slot_on="push", early_conflicts=True,
+                       own_head_green=True)
+        prs = self.conflicting(6, 7)
+        self.tick(prs, live=True)
+        six = self.resolved(6, "2026-10-07T10:00:00Z")
+        six["reviews"] = prs[0]["reviews"]
+        seven = self.resolved(7, "2026-10-07T11:00:00Z")
+        pending = [status("pending")]
+        record, _ = self.tick([six, seven], live=True, minutes=5, extra={
+            SLUG + "/commits/" + item["headRefOid"]: pending
+            for item in (six, prs[0])})
+        self.assertIn("is pending on", record["held"]["6"])
+        self.assertEqual((record["resolving"], record["resolve_queue"]),
+                         ([6], [7]))
 
     def test_with_push_a_slot_runs_out(self):
         self.configure(resolve_slot_on="push", resolve_slot_minutes=30)
@@ -10713,9 +10828,48 @@ class Stacks(RepoCase):
                       self.github.writes[-1][2]["body"])
         # The approval of #6 covers the pushed head: it merges.
         self.repo.publish_pr(6, pushed)
+        # And a green before it still counts (merge.own_head_green).
+        self.assertIn(head, m.update_walk({"headRefOid": pushed},
+                                          self.repo.path,
+                                          self.repo.main_tip(), clean=True))
         record, _ = self.tick([self.layer("main", head=pushed)], minutes=4)
         self.assertEqual([(d["action"], d.get("result"))
                           for d in record["decisions"]], [("MERGE", "done")])
+
+    def test_a_layer_built_on_the_final_head_needs_no_restack(self):
+        # agent-forge #902: the Merger merges main in against #5's head
+        # at once. That is an update, not #6's author's work, so a layer
+        # that boarded without a green of its own stays a candidate.
+        m.RESOLVE_IDENTITY = IDENTITY
+        self.addCleanup(setattr, m, "RESOLVE_IDENTITY", None)
+        self.repo.branch("feature", "feature")
+        self.lower = self.repo.commit("l.txt", self.lines(), "lower l.txt")
+        self.repo.publish_pr(5, self.lower)
+        self.repo.branch("upper", self.lower)
+        self.upper = self.repo.commit("l.txt", self.lines(l8="U"),
+                                      "upper l.txt")
+        self.repo.publish_pr(6, self.upper)
+        run_git(self.repo.path, "push", "-q", "-f", "origin",
+                self.upper + ":refs/heads/b6")
+        self.repo.branch("feature", "feature")
+        self.merge_bottom()
+        record, _ = self.tick([self.layer()], minutes=1)
+        self.assertEqual(record["decisions"][0]["action"], "RETARGET")
+        record, _ = self.tick([self.layer("main")], minutes=2)
+        self.assertEqual([(d["action"], d.get("result"))
+                          for d in record["decisions"]],
+                         [("STACK-UPDATE", "done")])
+        pushed = run_git(self.repo.origin, "rev-parse", "refs/heads/b6")
+        self.repo.publish_pr(6, pushed)
+        item, main = self.layer("main", head=pushed), self.repo.main_tip()
+        self.assertIsNone(m.own_green_wait(
+            item, m.approval_of(item),
+            FakeGitHub({SLUG + "/commits/": []}), {}, self.repo.path, main,
+            boarded=self.upper))
+        # #5's head is still found once the commit before the next update
+        # is itself a merge of main.
+        self.assertIn(self.lower,
+                      m.merged_below(self.repo.path, pushed, main))
 
     def test_never_against_a_head_the_layer_lacks(self):
         # Without the restack, the base would undo #5's line 3 silently.
@@ -11611,6 +11765,10 @@ class Resolve(unittest.TestCase):
         self.repo.push("main")
         new = run_git(self.repo.path, "rev-parse", "origin/b5")
         self.assertIsNone(self.boards(new))
+        # And a green before it still counts (merge.own_head_green).
+        self.assertEqual(m.update_walk(
+            {"headRefOid": new}, self.repo.path, self.repo.main_tip(),
+            clean=True)[:2], [new, self.head])
 
     def test_a_merge_whose_check_cant_say_waits_and_says_so(self):
         self.resolve()
@@ -11802,6 +11960,13 @@ class Union(unittest.TestCase):
         self.assertEqual(got[0]["result"], "done")
         self.assertTrue(got[0]["early"])
         self.assertEqual(got[0]["files"], {"CHANGES.md": [[1, 1]]})
+        # A green before it still counts (merge.own_head_green).
+        run_git(self.repo.path, "fetch", "-q", "origin")
+        new = run_git(self.repo.path, "rev-parse", "origin/b5")
+        self.assertNotEqual(new, self.head)
+        self.assertEqual(m.update_walk(
+            {"headRefOid": new}, self.repo.path, self.repo.main_tip(),
+            clean=True)[:2], [new, self.head])
 
     def test_a_member_of_a_train_is_left_alone(self):
         self.assertEqual(self.ahead(skip=[5]), [])
@@ -14047,6 +14212,41 @@ class OwnGreenWaitAfterUpdates(RepoCase):
         self.head = self.repo.commit("f.txt", "more\n", "more")
         self.assertIsNotNone(self.wait({self.approved: [], self.head: [],
                                         self.first: [status()]}))
+
+    def test_a_conflict_the_author_resolved_waits_for_its_own_green(self):
+        # agent-forge #902: the green before it says nothing of the
+        # resolution.
+        self.first = self.repo.commit("c.txt", "ours\n", "ours")
+        self.advance_main("c.txt", "theirs\n")
+        run_git(self.repo.path, "merge", "-q", "-s", "ours", "--no-edit",
+                "origin/main")
+        self.head = run_git(self.repo.path, "rev-parse", "HEAD")
+        self.assertIn("absent on " + self.head[:10], self.wait({
+            self.approved: [], self.head: [], self.first: [status()]}))
+
+    def test_a_head_only_github_has_is_fetched_first(self):
+        # agent-forge #902: whether it was held turned on what else had
+        # fetched it.
+        clone = os.path.join(self.tmp.name, "elsewhere")
+        run_git(self.repo.path, "push", "-q", "-f", "origin",
+                self.first + ":refs/heads/b5")
+        self.advance_main("m3.txt")
+        run_git(self.tmp.name, "clone", "-q", self.repo.origin, clone)
+        run_git(clone, "checkout", "-q", "b5")
+        run_git(clone, "-c", "user.name=x", "-c", "user.email=x@example.com",
+                "merge", "-q", "--no-edit", "origin/main")
+        head = run_git(clone, "rev-parse", "HEAD")
+        run_git(clone, "push", "-q", "-f", "origin",
+                "HEAD:refs/pull/5/head")
+        m.configure(project(own_head_green=True))
+        self.addCleanup(m.configure, project())
+        item = pr(5, head=head,
+                  reviews=[review(REVIEWER, oid=self.approved)])
+        record, _ = Tick.tick(self, [item], extra={
+            SLUG + "/commits/" + self.approved: [],
+            SLUG + "/commits/" + head: [],
+            SLUG + "/commits/" + self.first: [status()]})
+        self.assertNotIn("5", record.get("held") or {})
 
 
 class WalksPast(RepoCase):

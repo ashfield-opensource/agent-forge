@@ -5412,8 +5412,9 @@ def resolve_slot_order(waiting, queue, prs, row=None, last=()):
 def early_conflicts(repo, main_tip, rest, approvals, github, said, live,
                     run=sh, layers=(), restacks=None):
     """merge.early_conflicts: the hand-backs for the candidates the tick
-    didn't reach (`rest`, behind the one it stopped at) whose heads
-    conflict with main. Without it, such a pull request is told only
+    didn't reach (`rest`: those behind the one it stopped at, and those
+    held only for an instance or their own green) whose heads conflict
+    with main. Without it, such a pull request is told only
     when it reaches the front, which in a busy queue can be hours after
     the merge that made the conflict, hours its author could have spent
     on the fix. One already told of a conflict for this approval and
@@ -6095,7 +6096,9 @@ def own_green_wait(pr, approval, github, cache, repo=None, main_tip=None,
     `covered by batch` green comes a minute later), would be held for
     that minute, leave its batch, and the batch would be recut, every
     member updated and built again. The merge itself still waits for
-    the context on the head it merges (`decide`). Statuses are read
+    the context on the head it merges (`decide`). A merge its author
+    resolved by hand is the author's work, and waits for its own green
+    (`update_only`; agent-forge #902). Statuses are read
     once a tick per commit, through `cache`, which keeps a green across
     ticks (`load_greens`). A pending, red or absent
     context holds the pull request: nothing merges, boards a batch or a
@@ -6106,7 +6109,7 @@ def own_green_wait(pr, approval, github, cache, repo=None, main_tip=None,
     that one brought up to date as above, it needs no green of its own,
     since the train's top tests it."""
     approved = ((approval or {}).get("commit") or {}).get("oid")
-    shas = [approved] + update_walk(pr, repo, main_tip, run)
+    shas = [approved] + update_walk(pr, repo, main_tip, run, clean=True)
     if boarded and boarded in shas[1:]:
         return None
     seen = []
@@ -6125,11 +6128,12 @@ def own_green_wait(pr, approval, github, cache, repo=None, main_tip=None,
                                 sha[:10] or "its head")
 
 
-def update_walk(pr, repo=None, main_tip=None, run=sh):
+def update_walk(pr, repo=None, main_tip=None, run=sh, clean=False):
     """[head, then (given `repo` and `main_tip`) the commit before each
     merge of the default branch into it, back to the first commit that
     isn't one]: the head and the commits it only brought up to date
-    (`own_green_wait`, `head_red`)."""
+    (`own_green_wait`, `head_red`). With `clean`, a merge that also holds
+    the author's own work ends it too (`update_only`)."""
     head = pr.get("headRefOid")
     shas = [head]
     if repo is not None and main_tip and head:
@@ -6142,9 +6146,52 @@ def update_walk(pr, repo=None, main_tip=None, run=sh):
                                                    main_tip, run,
                                                    layer_heads):
                 break
+            if clean and not update_only(repo, commit, parents[1:], run):
+                break
             commit = parents[1]
             shas.append(commit)
     return shas
+
+
+def merged_below(repo, layer, main_side, run=sh):
+    """The commits `layer` holds and `main_side` has as a squash
+    (`squashed`), newest first: the final heads of the merged layers
+    below it, whether a RESTACK brought them in or it was built on them.
+    Read from git, not the stack file, which forgets a stack once its
+    last layer has left it."""
+    held = git(repo, "log", "--format=%H %T", "-n", str(SQUASH_DEPTH),
+               layer, "^" + main_side, run=run)
+    trees = git(repo, "log", "--first-parent", "--format=%T",
+                "-n", str(SQUASH_DEPTH), main_side, run=run)
+    if held.returncode != 0 or trees.returncode != 0:
+        return []
+    squashes = set(trees.stdout.split())
+    return [sha for sha, tree in map(str.split, held.stdout.splitlines())
+            if tree in squashes]
+
+
+def update_only(repo, merge, parents, run=sh):
+    """Whether `merge`, of the default branch or a merged layer's head
+    into a pull request (`parents`, the pull request's side first), is
+    one the Merger could have made: the clean merge, or one it resolves
+    itself, against the layer below (STACK-UPDATE), by regenerating files
+    (`merge.resolve`) or by keeping both sides' additions (its `union`).
+    Whether regenerated files are right is the rule's `check`'s to say,
+    before it merges (`covers_head`)."""
+    if clean_merge(repo, merge, parents, run):
+        return True
+    side, main_side = parents
+    tree = git(repo, "rev-parse", merge + "^{tree}", run=run)
+    if tree.returncode != 0:
+        return False
+    tree = tree.stdout.strip()
+    if any(based_merge(repo, main_side, side, lower, run) == tree
+           for lower in merged_below(repo, side, main_side, run)):
+        return True
+    if RESOLVE and regenerated_merge(repo, parents, merge, run) is not None:
+        return True
+    return bool(UNION) and union.resolve(repo, side, main_side, UNION,
+                                         run).tree == tree
 
 
 def load_greens(state_dir):
@@ -11975,6 +12022,10 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
     # green, they may still board a train when one is cut.
     unproven = []
     own_reds = []
+    # merge.early_conflicts: held for their own green, so outside the
+    # queue, but a conflict with main won't go away by waiting for it
+    # (agent-forge #902). Those red themselves are handed back for that.
+    own_held = []
     if OWN_HEAD_GREEN:
         # merge.test_ahead.layers_need_own_green false: a layer that
         # boarded a train is tested by its top, and stays a candidate
@@ -11982,11 +12033,12 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         said_trains = load_json(os.path.join(state_dir, AHEAD_FILE), {})
         aboard = boarded_now(said_trains)
         for pr in list(candidates):
-            if pr["number"] in aboard:
-                # The walk back to the head it boarded with reads the
-                # new head's parents, which only the pull requests a
-                # tick decided on were fetched for.
-                have_head(repo, pr, run)
+            # The walk back from the head reads its parents, which only
+            # the pull requests a tick decided on were fetched for:
+            # without them, whether one waited turned on what else had
+            # fetched it, and a train's member the Merger had just updated
+            # could leave its train.
+            have_head(repo, pr, run)
             why = own_green_wait(pr, approvals[pr["number"]], github, greens,
                                  repo, main_tip, run,
                                  aboard.get(pr["number"]))
@@ -11996,6 +12048,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 # brought up to date waits for the head's own run.
                 own_reds.append(pr)
                 why = OWN_RED_HELD % (head_context(), pr["headRefOid"][:10])
+            elif why and EARLY_CONFLICTS \
+                    and pr.get("baseRefName", MAIN) == MAIN:
+                own_held.append(pr)
             if why:
                 held[str(pr["number"])] = why
                 candidates.remove(pr)
@@ -12082,8 +12137,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
     clear_green_reruns(said, prs, check_state, out)
     clear_returned_heads(said, prs, out)
     told_conflicts = main_conflicts(
-        state_dir, repo, prs, candidates, said, github, live, main_tip,
-        when, out, run) if MAIN_CONFLICTS else []
+        state_dir, repo, prs, candidates + own_held + (
+            instance_held if EARLY_CONFLICTS else []), said, github, live,
+        main_tip, when, out, run) if MAIN_CONFLICTS else []
     stale = []
     if graph:
         stale = base_mismatches(state_dir, prs, differ, github, live, when,
@@ -12897,15 +12953,16 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 waiting = decision
             stopped = at + 1
             break
+    outside = instance_held + own_held
     if EARLY_CONFLICTS:
         # A listed base's pull requests are asked of their own base, in
         # the queue, never of the default branch (designs/0077).
         early = early_conflicts(
-            repo, main_tip, [pr for pr in queue[stopped:] + instance_held
+            repo, main_tip, [pr for pr in queue[stopped:] + outside
                              if pr["number"] not in LISTED], approvals,
             github, said, live and not gate, run, layers,
             restacks if PREDICT_RESTACKED else None)
-        by_number = {pr["number"]: pr for pr in queue + instance_held}
+        by_number = {pr["number"]: pr for pr in queue + outside}
         for decision in early:
             if gate:
                 pr = by_number[decision["pr"]]
@@ -12927,7 +12984,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 first.append(entry)
         entries = {entry[0]["number"]: entry for entry in first}
         ranked = resolve_slot_order([entry[0] for entry in first],
-                                    queue + instance_held, prs, row,
+                                    queue + outside, prs, row,
                                     last=set(expired))
         free = max(0, RESOLVE_SLOTS - len(resolving))
         for pr in ranked[:free]:
@@ -12962,7 +13019,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                                if n not in slot_waiting]
     pushed = None
     if RESOLVE_SLOTS and RESOLVE_SLOT_ON == "push":
-        # designs/0053: the resolutions pushed, slotted or queued.
+        # designs/0053: the resolutions pushed, slotted or queued. One
+        # that waits for its own green is still a resolution, and keeps
+        # its slot.
         found = resolutions(said, prs, queue + instance_held, repo,
                             main_tip, run, known=load_json(slots_path, {}))
         # A push that conflicts with main (again) is told at once, like
