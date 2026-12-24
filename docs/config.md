@@ -713,45 +713,46 @@ merge with `gh pr merge N --match-head-commit <head>`.
 
 ### `merge.area_reviewers`
 
-With `area_reviewers: true`, or `{"ignore": [...], "tell": ..., "general": ...}`
+With `area_reviewers: true`, or `{"ignore": [...], "tell": ...,
+"general": ...}`
 ([designs/0058](designs/0058-the-merger-waits-for-each-areas-reviewer.md)),
-`agents.<name>.reviews` decides what merges as well as who
-reviews. A candidate whose merge would change (as for
-[`code_owners`](#mergecode_owners)) a path
-some reviewer's `reviews` globs match (`fnmatch`, `*` crossing `/`, as
-the routing matches them) is held until a reviewer of that path's
-**area** has approved it: her newest `APPROVED`, `CHANGES_REQUESTED` or
-`DISMISSED` review is `APPROVED`, at a commit that covers the head as
-any approval must (a merge of the default branch or a regenerated file
-keeps it; a real change doesn't). Reviewers with identical globs are one
-area, and any one of them clears it; a path two areas match needs one
-approval from each. An `away` reviewer's stand-in clears her area. The
-author never clears her own. Paths no glob matches, and paths an
-`ignore` glob matches (such as `".agent-forge/**"`, which a code owner
-reviews), hold nothing. `held` says `waits for UIReviewer
-(crates/x/reports/**): crates/x/reports/a.typ and 3 more`, or `waits
-for Reviewer2 or Reviewer3 (...)` for a shared area. It adds a hold and
-never replaces the general approval, which the area's approval also is,
-so one review can be both. It is independent of `code_owners`; a held
-candidate never boards a train, and a stack's layer is judged as for
-code owners. `forge-merger --ready N` reports it too. With `tell`
-(default `true`), a live tick wakes each waiting area's first reviewer
-(her stand-in when she is `away`) through the relay, once per pull
-request, head and area (`AREA-TOLD #<pr> <sha> <name>`; kept in the
-state directory's `told-areas.json`), and a message nobody took is
-tried on the next tick. Nothing is posted on GitHub and no issue is
-opened; `false` leaves the hold silent. `forge-config check` refuses it
-without a reviewer that has `reviews`, an `ignore` entry that isn't a
-non-empty string, and a `tell` that isn't a boolean. Off by default
-(`false` or left out): `reviews` only routes. With `general: true`
-(agent-forge #573, the amendment to designs/0058), an area reviewer's
-approval stops standing in for the general one: a path no area's globs
-match (and no `ignore` glob does) waits for a reviewer with no
-`reviews`, judged as an area's reviewer is, `waits for Reviewer
-(outside every area): src/a.rs`. That reviewer isn't woken by `tell`,
-since the routing already sends her the pull request. `forge-config
-check` refuses `general` without a reviewer that has no `reviews`.
-Off by default.
+`agents.<name>.reviews` decides what merges as well as who reviews. A
+candidate whose merge would change (as for
+[`code_owners`](#mergecode_owners)) a path some reviewer's `reviews`
+globs match (`fnmatch`, `*` crossing `/`, as the routing matches them)
+is held until a reviewer of that path's **area** has approved it: her
+newest `APPROVED`, `CHANGES_REQUESTED` or `DISMISSED` review is
+`APPROVED`, at a commit that covers the head as any approval must (a
+merge of the default branch or a regenerated file keeps it; a real
+change doesn't). Reviewers with identical globs are one area, and any
+one of them clears it; a path two areas match needs one approval from
+each. An `away` reviewer's stand-in clears her area. The author never
+clears her own. Paths no glob matches, and paths an `ignore` glob
+matches (such as `".agent-forge/**"`, which a code owner reviews), hold
+nothing. `held` says `waits for UIReviewer (crates/x/reports/**):
+crates/x/reports/a.typ and 3 more`, or `waits for Reviewer2 or Reviewer3
+(...)` for a shared area. It adds a hold and never replaces the general
+approval, which the area's approval also is, so one review can be both.
+It is independent of `code_owners`; a held candidate never boards a
+train, a train's members are judged again where they land, and a stack's
+layer is judged, as for [code owners](#mergecode_owners). `forge-merger
+--ready N` reports it too. With `tell` (default `true`), a live tick
+wakes each waiting area's first reviewer (her stand-in when she is
+`away`) through the relay, once per pull request, head and area
+(`AREA-TOLD #<pr> <sha> <name>`; kept in the state directory's
+`told-areas.json`), and a message nobody took is tried on the next tick.
+Nothing is posted on GitHub and no issue is opened; `false` leaves the
+hold silent. `forge-config check` refuses it without a reviewer that has
+`reviews`, an `ignore` entry that isn't a non-empty string, and a `tell`
+that isn't a boolean. Off by default (`false` or left out): `reviews`
+only routes. With `general: true` (agent-forge #573, the amendment to
+designs/0058), an area reviewer's approval stops standing in for the
+general one: a path no area's globs match (and no `ignore` glob does)
+waits for a reviewer with no `reviews`, judged as an area's reviewer is,
+`waits for Reviewer (outside every area): src/a.rs`. That reviewer isn't
+woken by `tell`, since the routing already sends her the pull request.
+`forge-config check` refuses `general` without a reviewer that has no
+`reviews`. Off by default.
 
 ### `merge.code_owners`
 
@@ -780,6 +781,15 @@ a train for it before (remembered in the Merger's
 with an App's token, so it costs one refused train, once). Where the
 rules don't require it, the member, already approved by its owner,
 trains like any other (agent-forge #472).
+
+A train's members are judged once more before it merges as one, each
+where it lands: by the paths it changes in the tree of the member before
+it, and by the CODEOWNERS there. The train stops below the first member
+that needs an approval it doesn't have: the members before it merge on
+the top's green (`TRAIN-UNCLEARED #a..#b: behind #c, #d waits for code
+owner ...`), and it is then judged against the default branch they are
+in, and held there. `area_reviewers` is judged the same way (agent-forge
+#905).
 
 `code_owner_ask`, `{"labels": [...], "title": ...}` (each optional;
 needs `code_owners`; agent-forge #153), makes that hold visible to an

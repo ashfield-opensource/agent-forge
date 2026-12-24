@@ -14364,6 +14364,221 @@ class UpdateWalk(RepoCase):
             False)
 
 
+class TrainUncleared(RepoCase):
+    """agent-forge #905: a train's member is judged for owners and areas
+    where it lands, behind the members before it, as well as against the
+    default branch. #6 changes an owned file, with its owner's approval;
+    #7, on an older branch, changes that file too."""
+
+    tick = Tick.tick
+    ahead_json = TickAhead.ahead_json
+    OWNER, UI = "theowner", "uireviewerwidgetagent"
+    AHEAD = {"batch": 3, "train_merge": True}
+    RULES = SLUG + "/rules/branches/"
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(m.configure, project())
+        self.write_main(".github/CODEOWNERS", "/web/ @TheOwner\n")
+        self.old = self.write_main("web/x.json", "one\n")
+        self.write_main("web/x.json", "two\n")
+
+    def write(self, name, text):
+        os.makedirs(os.path.join(self.repo.path, os.path.dirname(name)),
+                    exist_ok=True)
+        return self.repo.commit(name, text, "write " + name)
+
+    def write_main(self, name, text):
+        self.repo.branch("main", "origin/main")
+        sha = self.write(name, text)
+        self.repo.push("main")
+        return sha
+
+    def member(self, number, base, files, *approvers):
+        self.repo.branch("m%d" % number, base)
+        for name, text in files:
+            sha = self.write(name, text)
+        self.repo.publish_pr(number, sha)
+        return pr(number, T1, head=sha, reviews=[
+            review(who, oid=sha) for who in (REVIEWER,) + approvers])
+
+    def revert(self, who):
+        return self.member(6, "origin/main", [("web/x.json", "one\n")], who)
+
+    def older(self, *approvers):
+        # b.txt first: the same change on the same parent would be the
+        # very commit main has.
+        return self.member(7, self.old, [("b.txt", "b\n"),
+                                         ("web/x.json", "two\n")],
+                           *approvers)
+
+    def land(self, prs, rules=()):
+        """Two live ticks, the train's top green on the second: the
+        numbers merged, the second's lines."""
+        self.tick(prs, conclusions=(None,), live=True)
+        entries = self.ahead_json()["entries"]
+        self.assertEqual([e["pr"] for e in entries],
+                         [p["number"] for p in prs])
+        return self.green_tick(prs, entries[-1], rules)
+
+    def green_tick(self, prs, top, rules=(), minutes=1, results=None):
+        """A live tick with `top` green: as `land`."""
+        origin = self.repo.origin
+
+        def run(args, cwd=None, env=None):
+            if "push" in args:
+                args = [origin if a.startswith("https://github.com/")
+                        else a for a in args]
+            return tools_run()(args, cwd, env)
+        with mock.patch.object(m, "RESOLVE_IDENTITY", ("Merger", "m@x")), \
+                mock.patch.object(m, "CI_WORKFLOW", ""):
+            record, lines = self.tick(
+                prs, conclusions=(None,), live=True, minutes=minutes,
+                run=run, check_state={"results": dict(results or {}, **{
+                    top["sha"]: {"tree": top["tree"], "ok": True}})},
+                extra=dict({SLUG + "/pulls/%d" % p["number"]:
+                            {"merged": True} for p in prs},
+                           **{self.RULES: list(rules)}))
+        return [d["pr"] for d in record["decisions"]
+                if d["action"] == "MERGE"], lines
+
+    def owners(self):
+        m.configure(project(code_owners=True, test_ahead=self.AHEAD))
+
+    def areas(self):
+        m.configure(area_project(test_ahead=self.AHEAD))
+
+    def uncleared(self, lines):
+        return [l for l in lines if l.startswith("TRAIN-UNCLEARED")]
+
+    def after(self, item):
+        """What holds `item` once the train has merged."""
+        top = next(w[2]["sha"] for w in self.github.writes
+                   if w[1].endswith("/merge"))
+        run_git(self.repo.path, "fetch", "-q", "origin",
+                "+refs/heads/forge/*:refs/remotes/origin/forge/*")
+        run_git(self.repo.path, "push", "-q", "origin", top + ":main")
+        record, _ = self.tick([item], live=True, minutes=2)
+        return record["held"]
+
+    def test_a_member_that_needs_an_owner_there_is_left_out(self):
+        # No ruleset asks for the owner's review, and the state directory
+        # starts empty: no refusal is remembered.
+        self.owners()
+        older = self.older()
+        merged, lines = self.land([self.revert(self.OWNER), older])
+        self.assertFalse(os.path.exists(os.path.join(
+            self.state, m.OWNER_REVIEW_FILE)))
+        self.assertEqual(merged, [6])
+        self.assertEqual(self.uncleared(lines), [
+            "TRAIN-UNCLEARED #6..#7: behind #6, #7 waits for code owner "
+            "@TheOwner: web/x.json; #6..#6 merge without it"])
+        # Then main alone says so: it waits for the owner.
+        self.assertEqual(self.after(older), {
+            "7": "waits for code owner @TheOwner: web/x.json"})
+
+    def test_the_owners_approval_lets_it_merge_in_the_train(self):
+        self.owners()
+        merged, lines = self.land([self.revert(self.OWNER),
+                                   self.older(self.OWNER)])
+        self.assertEqual((merged, self.uncleared(lines)), ([6, 7], []))
+
+    def test_an_area_is_judged_there_too(self):
+        self.areas()
+        older = self.older()
+        merged, lines = self.land([self.revert(self.UI), older])
+        self.assertEqual(merged, [6])
+        self.assertEqual(self.uncleared(lines), [
+            "TRAIN-UNCLEARED #6..#7: behind #6, #7 waits for UIReviewer "
+            "(web/**): web/x.json; #6..#6 merge without it"])
+        self.assertEqual(self.after(older), {
+            "7": "waits for UIReviewer (web/**): web/x.json"})
+
+    def test_the_areas_approval_lets_it_merge_in_the_train(self):
+        self.areas()
+        merged, lines = self.land([self.revert(self.UI),
+                                   self.older(self.UI)])
+        self.assertEqual((merged, self.uncleared(lines)), ([6, 7], []))
+
+    def test_the_members_behind_it_wait_as_well(self):
+        self.owners()
+        merged, _ = self.land([
+            self.revert(self.OWNER), self.older(),
+            self.member(8, "origin/main", [("c.txt", "c\n")])])
+        self.assertEqual(merged, [6])
+
+    def test_a_train_that_bypasses_a_search_is_judged_too(self):
+        m.configure(project(code_owners=True, ci_workflow="", test_ahead=dict(
+            self.AHEAD, batch=2, batches=2, trains="live",
+            trains_within="clean",
+            bypass_search=True)))
+        suspects = [self.member(n, "origin/main", [("s%d.txt" % n, "s\n")])
+                    for n in (4, 5)]
+        self.tick(suspects, conclusions=(None,), live=True)
+        top = self.ahead_json()["entries"][-1]
+        red = {top["sha"]: {"tree": top["tree"], "ok": False}}
+        self.tick(suspects, conclusions=(None,), live=True, minutes=1,
+                  check_state={"results": red})
+        prs = suspects + [self.revert(self.OWNER), self.older()]
+        self.tick(prs, conclusions=(None,), live=True, minutes=2,
+                  check_state={"results": red})
+        bypass = self.ahead_json()["bypass"]["entries"]
+        self.assertEqual([e["pr"] for e in bypass], [6, 7])
+        merged, lines = self.green_tick(prs, bypass[-1], minutes=3,
+                                        results=red)
+        self.assertEqual(merged, [6])
+        self.assertEqual(len(self.uncleared(lines)), 1, lines)
+
+    def test_a_ruleset_still_merges_them_one_at_a_time(self):
+        self.owners()
+        merged, lines = self.land(
+            [self.revert(self.OWNER), self.older()],
+            [{"type": "pull_request",
+              "parameters": {"require_code_owner_review": True}}])
+        self.assertNotIn(7, merged)
+        self.assertTrue(any(l.startswith("TRAIN-SKIP") for l in lines),
+                        lines)
+
+    def test_an_owner_a_member_before_it_names_is_asked(self):
+        # #6 gives docs/ an owner; #7, behind it, changes docs/.
+        self.owners()
+        merged, lines = self.land([
+            self.member(6, "origin/main", [(
+                ".github/CODEOWNERS", "/web/ @TheOwner\n/docs/ @Else\n")]),
+            self.member(7, "origin/main", [("docs/a.md", "a\n")])])
+        self.assertEqual(merged, [6])
+        self.assertIn("#7 waits for code owner @Else: docs/a.md",
+                      self.uncleared(lines)[0])
+
+    def test_a_criss_cross_behind_another_member_is_not_held(self):
+        # agent-forge #838: main's own owned change isn't the member's.
+        self.owners()
+        self.repo.branch("crossed", "origin/main")
+        first = self.write("lib/c1.txt", "one\n")
+        owned = self.write_main("web/y.json", "y\n")
+        self.repo.merge(first)
+        self.repo.push("main")
+        self.repo.branch("crossed", "crossed")
+        self.repo.merge(owned)
+        crossed = self.member(7, "crossed", [("lib/c2.txt", "two\n")])
+        self.assertEqual(len(run_git(
+            self.repo.path, "merge-base", "--all", "origin/main",
+            crossed["headRefOid"]).split()), 2)
+        merged, lines = self.land([
+            self.member(6, "origin/main", [("lib/a.txt", "a\n")]), crossed])
+        self.assertEqual((merged, self.uncleared(lines)), ([6, 7], []))
+
+    def test_paths_git_cannot_list_leave_the_member_out(self):
+        self.owners()
+        prs = [self.revert(self.OWNER), self.older(self.OWNER)]
+        with mock.patch.object(m.git_paths, "between",
+                               lambda *a: None):
+            self.assertEqual(m.uncleared_in_train(
+                self.repo.path, [{"pr": 6, "tree": "a"},
+                                 {"pr": 7, "tree": "b"}], prs, "main"),
+                (1, "its changed paths can't be listed"))
+
+
 class CodeOwnerAsk(unittest.TestCase):
     """agent-forge #153: a pull request held for a code owner opens an
     ask issue, closed when the hold ends at that head."""

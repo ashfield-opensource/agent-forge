@@ -873,7 +873,10 @@ email's path waits for good, since the Merger can't check it. A path
 whose changes can't be listed waits too. It is a hold, not a
 hand-back: nothing is said, and the author isn't asked to do anything.
 With `merge.code_owner_ask`, the hold opens an issue for the owner,
-once per pull request and head, closed when the hold ends.
+once per pull request and head, closed when the hold ends. A train that
+merges as one stops below the first member that waits for an owner, or
+an area's reviewer, where it lands behind the others
+(`uncleared_in_train`, `TRAIN-UNCLEARED`).
 
 **With `merge.yield_ignores_conflicts`, a conflict with `main` doesn't
 count toward the yield** (default false). A conflict is mostly what
@@ -6311,17 +6314,20 @@ def merge_changes(repo, base_ref, head, run=sh):
 
 
 def code_owner_wait(repo, pr, rules, main_ref, run=sh, regenerated=None,
-                    found=None):
+                    found=None, changed=None):
     """Why `pr` waits for a code owner, or None. Each path its merge
     would change in `main_ref` (`merge_changes`; its own base, when that
     is a listed one) that `rules` gives owners needs one of them: its
     author, or an owner whose newest review is `APPROVED` at a commit
     that covers the head. Owners are `@login`s; a team or an email
     can't be checked, so it is never satisfied. A `found` list is given
-    every path still waiting, for the owner's ask (agent-forge #819)."""
+    every path still waiting, for the owner's ask (agent-forge #819).
+    `changed`, when given, is the paths to judge instead
+    (`uncleared_in_train`)."""
     head = pr["headRefOid"]
     have_head(repo, pr, run)
-    changed = merge_changes(repo, main_ref, head, run)
+    if changed is None:
+        changed = merge_changes(repo, main_ref, head, run)
     if changed is None:
         return "waits for a code owner: its changed paths can't be listed"
     latest = newest_verdicts(pr)
@@ -6429,16 +6435,19 @@ def area_reason(waits):
 
 
 def area_waits(repo, pr, areas, main_ref, run=sh, regenerated=None,
-               ignore=None):
+               ignore=None, changed=None):
     """`area_wait`'s findings: [] when `pr` waits for no area, a string
     when its paths can't be listed, else one (members, glob, first path,
-    paths waiting in all) for each area it waits for, in `areas`' order."""
+    paths waiting in all) for each area it waits for, in `areas`' order.
+    `changed`, when given, is the paths to judge instead
+    (`uncleared_in_train`)."""
     if not areas:
         return []
     ignore = AREA_IGNORE if ignore is None else ignore
     head = pr["headRefOid"]
     have_head(repo, pr, run)
-    changed = merge_changes(repo, main_ref, head, run)
+    if changed is None:
+        changed = merge_changes(repo, main_ref, head, run)
     if changed is None:
         return ("waits for an area's reviewer: its changed paths can't "
                 "be listed")
@@ -9593,6 +9602,38 @@ def code_owned_members(repo, numbers, prs, main_tip, run=sh):
     return owned
 
 
+def uncleared_in_train(repo, entries, queue, main_tip, run=sh,
+                       regenerated=None):
+    """(place in `entries`, why) of the first member of a train ready to
+    merge that waits for a code owner or an area's reviewer on the tree
+    it lands on, the member before it's, or None (agent-forge #905).
+    Every candidate is judged against the default branch alone as well;
+    what it changes there and here can differ. The paths are those its
+    entry's tree changes in the one before, and the owners those the
+    CODEOWNERS there names. The first member lands on the default branch
+    itself, which the tick has judged it by."""
+    if not CODE_OWNERS and not AREAS:
+        return None
+    prs = {pr["number"]: pr for pr in queue}
+
+    def ask(*args):
+        return git(repo, "-c", "core.quotePath=true", *args, run=run)
+    for k, (below, entry) in enumerate(zip(entries, entries[1:]), 1):
+        changed = git_paths.between(ask, below["tree"], entry["tree"])
+        if changed is None:
+            return k, "its changed paths can't be listed"
+        pr = prs[entry["pr"]]
+        rules = codeowners_rules(repo, below["tree"], run) \
+            if CODE_OWNERS else None
+        why = rules and code_owner_wait(repo, pr, rules, main_tip, run,
+                                        regenerated, changed=changed) \
+            or area_reason(area_waits(repo, pr, AREAS, main_tip, run,
+                                      regenerated, changed=changed))
+        if why:
+            return k, why
+    return None
+
+
 OWNER_REVIEW_FILE = "owner-review-required.json"
 
 
@@ -12457,6 +12498,22 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
     set_main_twin(main_tip if train_base != main_tip else None)
     if TRAIN_MERGE and retarget is None and AHEAD_BATCH > 1:
         last_ahead = load_json(os.path.join(state_dir, AHEAD_FILE), {})
+
+    def cleared_train(entries):
+        """`entries` cut back to the members below the first that needs
+        an approval it doesn't have where it lands
+        (`uncleared_in_train`). They merge on the top's green; that one
+        is judged by the default branch again once they are in it."""
+        found = uncleared_in_train(repo, entries, members, main_tip, run,
+                                   regenerated) if entries else None
+        if not found:
+            return entries
+        k, why = found
+        out("TRAIN-UNCLEARED #%d..#%d: behind #%d, #%d %s; #%d..#%d merge "
+            "without it" % (entries[0]["pr"], entries[-1]["pr"],
+                            entries[k - 1]["pr"], entries[k]["pr"], why,
+                            entries[0]["pr"], entries[k - 1]["pr"]))
+        return entries[:k]
     if TRAIN_MERGE and live and retarget is None and AHEAD_BATCH > 1:
         # Layers held as stacked are members too: without their own
         # greens (layers_need_own_green false), the train's top is what
@@ -12517,6 +12574,10 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                     ", ".join("#%d" % n for n in stale)))
             last_ahead = forget_batch(state_dir, last_ahead)
         if entries:
+            top_tree = entries[-1]["tree"]
+            entries = cleared_train(entries)
+            if entries[-1]["tree"] != top_tree:
+                tested_tree = tested_tree or top_tree
             opened = {}
             merged, _ = train_merge(repo, state_dir, entries, members,
                                     train_base, check_state, github, run,
@@ -12549,7 +12610,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                             check_state, repo, run,
                             restacks if PREDICT_RESTACKED else None) \
             if BYPASS_SEARCH and not entries and not train_failed else None
-        bypassing = under_review(ready)
+        bypassing = cleared_train(under_review(ready))
         if bypassing:
             # designs/0060: the train that bypasses a red train's search
             # is green on the tip it was cut on, and goes in as one.
