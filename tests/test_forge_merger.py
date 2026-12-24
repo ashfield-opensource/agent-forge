@@ -13573,6 +13573,8 @@ class Trains(RepoCase):
         self.assertTrue(body.startswith("Not-a-review\n"))
         self.assertIn("Left the Merger's train: pushed %s mid-train."
                       % pushed[:10], body)
+        # It rides nothing now (agent-forge #914).
+        self.assertNotIn(m.TRAIN_BOARDED_AGAIN, body)
         self.assertIn("TOLD-LEFT #6 %s" % pushed[:10], lines)
         self.assertEqual([(t["pr"], t["result"]) for t in
                           record["told_left"]], [(6, "done")])
@@ -13598,9 +13600,9 @@ class Trains(RepoCase):
         self.assertEqual([(t["pr"], t["why"]) for t in item],
                          [(6, "pushed %s mid-train" % pushed[:10])])
 
-    def left_and_boarded_again(self, **config):
-        """#6 leaves its train in the tick that cuts it into another:
-        (#6's head, record, lines)."""
+    def left_and_boarded_again(self, refuse=None, **config):
+        """#6 leaves its train in the tick that cuts it into another,
+        whose writes `refuse` may refuse: (#6's head, record, lines)."""
         self.configure(batch=3, batches=1, **config)
         prs = [self.item(), self.change(6, "y.txt", "y\n")]
         self.tick(prs, conclusions=(None,), live=True)
@@ -13613,7 +13615,7 @@ class Trains(RepoCase):
 
         with mock.patch.object(m, "cut_trains", cut):
             record, lines = self.tick(prs, conclusions=(None,), live=True,
-                                      minutes=1)
+                                      minutes=1, refuse=refuse)
         self.assertEqual(record["trains"], [[5, 6]])
         return prs[1]["headRefOid"], record, lines
 
@@ -13628,6 +13630,21 @@ class Trains(RepoCase):
         self.assertIn("Left the Merger's train: no longer merges cleanly."
                       "\n\nIn the Merger's train at %s: please don't push"
                       % head[:10], notes[0])
+
+    def test_a_refused_boarding_note_leaves_the_reason_to_the_other(self):
+        path = "repos/%s/issues/6/comments" % m.REPO_SLUG
+        refusals = ["502"]
+
+        def refuse(method, where):
+            return refusals.pop() if where == path and refusals else None
+
+        head, record, lines = self.left_and_boarded_again(
+            refuse=refuse, tell_boarded=True)
+        self.assertIn("TOLD-BOARDED #6 %s: refused: 502" % head[:10], lines)
+        self.assertEqual([(t["pr"], t["result"]) for t in
+                          record["told_left"]], [(6, "done")])
+        self.assertIn(m.TRAIN_BOARDED_AGAIN,
+                      self.left_notes(6)[-1][2]["body"])
 
     def test_without_tell_boarded_the_left_note_says_it_boarded(self):
         head, record, lines = self.left_and_boarded_again()

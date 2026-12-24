@@ -373,6 +373,21 @@ class Versions(Install):
         self.assertEqual(self.main(), 0)
         self.assertIn("AT-PIN", self.out[0])
 
+    def test_a_dry_run_refuses_a_dirty_plain_directory(self):
+        # One not yet moved into its versions directory: at its pin, so
+        # nothing but the check of the clone could refuse it.
+        self.pin("%s v1\n" % self.v1)
+        Install.main(self)
+        self.assertFalse(os.path.islink(self.install))
+        self.assertEqual(self.main("--dry-run"), 0)
+        self.assertIn("WOULD-MOVE", self.out[0])
+        with open(os.path.join(self.install, "local"), "w") as handle:
+            handle.write("x")
+        before = self.snapshot()
+        self.assertEqual(self.main("--dry-run"), 2)
+        self.assertIn("DIRTY", self.err[0])
+        self.assertEqual(self.snapshot(), before)
+
     def test_a_running_job_is_not_waited_for(self):
         self.pin("%s v1\n" % self.v1)
         self.main()
