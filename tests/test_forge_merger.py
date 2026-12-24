@@ -13598,6 +13598,45 @@ class Trains(RepoCase):
         self.assertEqual([(t["pr"], t["why"]) for t in item],
                          [(6, "pushed %s mid-train" % pushed[:10])])
 
+    def left_and_boarded_again(self, **config):
+        """#6 leaves its train in the tick that cuts it into another:
+        (#6's head, record, lines)."""
+        self.configure(batch=3, batches=1, **config)
+        prs = [self.item(), self.change(6, "y.txt", "y\n")]
+        self.tick(prs, conclusions=(None,), live=True)
+        real = m.cut_trains
+
+        def cut(*args, **kwargs):
+            got = real(*args, **kwargs)
+            kwargs["note"]["left"] = [[6, "no longer merges cleanly", []]]
+            return got
+
+        with mock.patch.object(m, "cut_trains", cut):
+            record, lines = self.tick(prs, conclusions=(None,), live=True,
+                                      minutes=1)
+        self.assertEqual(record["trains"], [[5, 6]])
+        return prs[1]["headRefOid"], record, lines
+
+    def test_one_that_boards_again_at_once_is_told_so(self):
+        # agent-forge #914: its last note said it had left.
+        head, record, lines = self.left_and_boarded_again(tell_boarded=True)
+        self.assertIn("TOLD-BOARDED #6 %s" % head[:10], lines)
+        self.assertNotIn("told_left", record)
+        notes = [w[2]["body"] for w in self.github.writes
+                 if w[1] == "repos/%s/issues/6/comments" % m.REPO_SLUG]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("Left the Merger's train: no longer merges cleanly."
+                      "\n\nIn the Merger's train at %s: please don't push"
+                      % head[:10], notes[0])
+
+    def test_without_tell_boarded_the_left_note_says_it_boarded(self):
+        head, record, lines = self.left_and_boarded_again()
+        self.assertIn("TOLD-LEFT #6 %s" % head[:10], lines)
+        self.assertNotIn("told_boarded", record)
+        notes = self.left_notes(6)
+        self.assertEqual(len(notes), 1)
+        self.assertIn(m.TRAIN_BOARDED_AGAIN, notes[0][2]["body"])
+
     def test_a_spent_top_is_kept_with_why(self):
         # agent-forge #706: for forge-pr-check's STOPPED-SPENT line.
         self.configure(batch=3, batches=1)
@@ -13681,9 +13720,37 @@ class ToldBoarded(unittest.TestCase):
         self.state = tempfile.mkdtemp()
         self.github = FakeGitHub({})
 
-    def tell(self, numbers, heads, live=True):
+    def tell(self, numbers, heads, live=True, reasons=None):
         return m.tell_boarded(self.github, self.state,
-                              [{"pr": n} for n in numbers], heads, live)
+                              [{"pr": n} for n in numbers], heads, live,
+                              reasons)
+
+    def test_one_leave_and_reboard_in_one_tick_is_told_once(self):
+        # agent-forge #914.
+        heads, why = {5: "a" * 40, 6: "b" * 40}, {6: "main moved"}
+        self.tell([5, 6], heads)
+        told = self.tell([5, 6], heads, reasons=why)
+        self.assertEqual([(t["pr"], t["why"]) for t in told],
+                         [(6, "main moved")])
+        # The same leave again, and then none: nothing more is said.
+        self.assertEqual(self.tell([5, 6], heads, reasons=why), [])
+        self.assertEqual(m.tell_left(self.github, self.state, why, heads,
+                                     True), [])
+        self.assertEqual(self.tell([5, 6], heads), [])
+        self.assertEqual(len(self.github.writes), 3)
+        # Another leave is told.
+        self.assertEqual(len(self.tell([5, 6], heads,
+                                       reasons={6: "main moved on"})), 1)
+
+    def test_a_refused_reboard_is_tried_again(self):
+        heads = {6: "b" * 40}
+        self.tell([6], heads)
+        self.github.refuse = "403"
+        told = self.tell([6], heads, reasons={6: "main moved"})
+        self.assertEqual(told[0]["result"], "refused: 403")
+        self.github.refuse = None
+        self.assertEqual([t["result"] for t in self.tell([6], heads)],
+                         ["done"])
 
     def test_told_once_while_it_rides(self):
         heads = {5: "a" * 40, 6: "b" * 40}
