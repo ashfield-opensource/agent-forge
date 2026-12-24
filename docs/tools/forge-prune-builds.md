@@ -185,7 +185,10 @@ do), at most once an hour; one not taken is tried again on the next
 run. On a filesystem still at `--high-water`, the same message goes out
 for what the run couldn't rename or delete, and for a run that failed,
 at most once an hour too, but counted apart: neither holds back the
-other.
+other. Where such a directory holds another user's files, it says to ask
+their owner or the host's administrator. Don't work around the
+ownership, for example by deleting them from a container that runs as
+root: what made them may still need them.
 A dry run reports but tells nobody.
 
 ### Live caches (`--live-trim-hours`)

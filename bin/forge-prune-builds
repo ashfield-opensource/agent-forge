@@ -159,6 +159,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import pwd
 import socket
 import shutil
 import subprocess
@@ -710,6 +711,41 @@ def clear(cache, reason, *, dry_run, out, stuck=None):
         return kib
     finally:
         locks.release()
+
+
+def other_owner(path):
+    """The name of another user who owns `path` or something under it,
+    the first one found; None when all of it is this user's."""
+    me = os.geteuid()
+
+    def owner(name):
+        try:
+            uid = os.lstat(name).st_uid
+        except OSError:
+            return None
+        if uid == me:
+            return None
+        try:
+            return pwd.getpwuid(uid).pw_name
+        except KeyError:
+            return "uid %d" % uid
+
+    found = owner(path)
+    for dirpath, dirs, files in os.walk(path):
+        for name in dirs + files:
+            if found:
+                return found
+            found = owner(os.path.join(dirpath, name))
+    return found
+
+
+def what_to_do(path):
+    """What the alert asks for about `path`, which couldn't be deleted."""
+    other = other_owner(path)
+    if other is None:
+        return "clear it by hand"
+    return ("it isn't all this user's: ask its owner (%s) or the host's "
+            "administrator, and don't work around the ownership" % other)
 
 
 def left_behind(path, why, out, stuck):
@@ -1636,11 +1672,10 @@ def alert(roots, *, percent, usage, to, send, stamp, now, dry_run, err,
                      "may have cleared little or nothing: %s. Its log has "
                      "the rest." % (host, said(pressed.values()), failed))
     if held:
-        parts.append("Couldn't be deleted on %s, under disk pressure (%s); "
-                     "clear by hand:\n%s" % (
-                         host, said(pressed.values()), "\n".join(
-                             "- %s: %s" % item
-                             for item in sorted(held.items()))))
+        parts.append("Couldn't be deleted on %s, under disk pressure (%s):"
+                     "\n%s" % (host, said(pressed.values()), "\n".join(
+                         "- %s: %s; %s" % (path, why, what_to_do(path))
+                         for path, why in sorted(held.items()))))
     if strays:
         parts.append("Cleared Cargo build output outside the worktrees on "
                      "%s, under disk pressure:\n%s" % (host, "\n".join(

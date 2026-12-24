@@ -1114,6 +1114,7 @@ class Alert(unittest.TestCase):
         self.assertIn("Couldn't be deleted on ", self.sent[0][1])
         self.assertIn("%s 90%% used" % self.fx.root, self.sent[0][1])
         self.assertIn("- %s: " % left, self.sent[0][1])
+        self.assertIn("; clear it by hand", self.sent[0][1])
         self.assertNotIn("nearly full", self.sent[0][1])
         # At most once an hour.
         self.main("--alert-to", "LeadDev", now=NOW + 600,
@@ -1131,6 +1132,40 @@ class Alert(unittest.TestCase):
             self.assertEqual(len(self.sent), sent, minutes)
         self.assertNotIn("nearly full", self.sent[0][1])
         self.assertIn("nearly full", self.sent[1][1])
+
+    @NOT_ROOT
+    def test_anothers_files_are_left_to_their_owner(self):
+        # agent-forge #919. The directory is the user's; what it holds
+        # isn't.
+        left = undeletable(self, os.path.join(
+            self.fx.worktree("a"), "target.forge-pruning"))
+        real = os.lstat
+
+        def lstat(path, *args, **kwargs):
+            got = real(path, *args, **kwargs)
+            if path == os.path.join(left, "held"):
+                return os.stat_result(
+                    got[:4] + (4294967293,) + got[5:], {
+                        "st_blocks": got.st_blocks, "st_atime": got.st_atime,
+                        "st_mtime": got.st_mtime})
+            return got
+
+        with unittest.mock.patch.object(prune.os, "lstat", lstat):
+            self.main("--alert-to", "LeadDev", usage=lambda r: 90)
+        self.assertIn("ask its owner (uid 4294967293) or the host's "
+                      "administrator, and don't work around the ownership",
+                      self.sent[0][1])
+        self.assertNotIn("by hand", self.sent[0][1])
+
+    @NOT_ROOT
+    def test_the_longest_wait_of_two_kinds_decides(self):
+        self.main("--alert-to", "LeadDev")
+        undeletable(self, os.path.join(
+            self.fx.worktree("a"), "target.forge-pruning"))
+        for minutes, used, sent in ((50, 90, 2), (55, 98, 2), (61, 98, 3)):
+            self.main("--alert-to", "LeadDev", now=NOW + 60 * minutes,
+                      usage=lambda r: used)
+            self.assertEqual(len(self.sent), sent, minutes)
 
     def test_nearly_full_never_holds_back_what_is_stuck(self):
         self.main("--alert-to", "LeadDev")
