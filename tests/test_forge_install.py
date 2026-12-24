@@ -94,8 +94,119 @@ class Install(unittest.TestCase):
         self.pin("%s v1\n" % self.v1)
         self.main()
         self.pin("%s v9\n" % ("1" * 40))
-        self.assertEqual(self.main(), 1)
+        self.assertEqual(self.main(), 2)
+        self.assertIn("BAD-PIN", self.err[0])
         self.assertEqual(self.head(), self.v1)
+
+    def off_main(self, branch=None):
+        """A commit upstream serves by its SHA, on `branch` or on no
+        branch at all, but not on its default branch."""
+        self.r.git(self.upstream, "checkout", "-q", "--detach", self.v1)
+        sha = self.commit("elsewhere")
+        if branch:
+            self.r.git(self.upstream, "branch", branch, sha)
+        self.r.git(self.upstream, "checkout", "-q", "main")
+        # The premise: a fetch by SHA would get it.
+        probe = os.path.join(self.r.dir, "probe-" + sha[:12])
+        self.r.git(self.r.dir, "init", "-q", probe)
+        self.r.git(probe, "fetch", "-q", self.url, sha)
+        self.r.git(probe, "cat-file", "-e", sha + "^{commit}")
+        return sha
+
+    def test_a_pin_off_the_default_branch_is_never_cloned(self):
+        for sha in (self.off_main(), self.off_main("side")):
+            self.pin("%s v3\n" % sha)
+            self.assertEqual(self.main(), 2)
+            self.assertIn("BAD-PIN: %s isn't on the default branch" % sha,
+                          self.err[0])
+            self.assertFalse(os.path.lexists(self.install))
+            self.assertFalse(os.path.exists(self.install + ".new"))
+
+    def test_a_pin_off_the_default_branch_moves_nothing(self):
+        self.pin("%s v1\n" % self.v1)
+        self.main()
+        was = os.path.realpath(self.install)
+        for sha in (self.off_main(), self.off_main("side")):
+            self.pin("%s v3\n" % sha)
+            self.assertEqual(self.main(), 2)
+            self.assertIn("BAD-PIN", self.err[0])
+            self.assertEqual(self.head(), self.v1)
+            self.assertEqual(os.path.realpath(self.install), was)
+            self.assertFalse(locks.install_wanted(self.install))
+
+    def test_the_default_branch_is_whatever_upstream_says(self):
+        side = self.off_main("side")
+        self.r.git(self.upstream, "symbolic-ref", "HEAD", "refs/heads/side")
+        self.pin("%s v3\n" % side)
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(self.head(), side)
+        self.pin("%s v2\n" % self.v2)
+        self.assertEqual(self.main(), 2)
+        self.assertIn("BAD-PIN", self.err[0])
+        self.assertEqual(self.head(), side)
+
+    def test_an_older_pin_takes_the_option(self):
+        self.pin("%s v2\n" % self.v2)
+        self.main()
+        self.pin("%s v1 --allow-older\n" % self.v1)
+        self.assertEqual(self.main(), 2)
+        self.assertIn("NOT-NEWER: the pin is %s, but %s is installed and "
+                      "isn't in its history" % (self.v1[:12], self.v2[:12]),
+                      self.err[0])
+        self.assertIn("--allow-older", self.err[0])
+        self.assertEqual(self.head(), self.v2)
+        self.assertFalse(locks.install_wanted(self.install))
+        self.assertEqual(self.main("--allow-older"), 0)
+        self.assertEqual(self.head(), self.v1)
+        # Forward again, as usual.
+        self.assertEqual(self.main(), 0)
+        self.assertIn("AT-PIN", self.out[0])
+        self.pin("%s v2\n" % self.v2)
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(self.head(), self.v2)
+
+    def test_the_option_does_not_lift_the_default_branch(self):
+        self.pin("%s v1\n" % self.v1)
+        self.main()
+        self.pin("%s v3\n" % self.off_main())
+        self.assertEqual(self.main("--allow-older"), 2)
+        self.assertIn("BAD-PIN", self.err[0])
+        self.assertEqual(self.head(), self.v1)
+
+    def test_an_installation_with_another_history_says_so(self):
+        # Cloned from a copy whose commits aren't this one's.
+        self.pin("%s v1\n" % self.v1)
+        self.main()
+        other = self.r.git(self.install, "-c", "user.name=t", "-c",
+                           "user.email=t@t", "commit-tree", "-m", "other",
+                           "HEAD^{tree}").stdout.strip()
+        self.r.git(self.install, "checkout", "-q", "--detach", other)
+        self.pin("%s v2\n" % self.v2)
+        self.assertEqual(self.main(), 2)
+        self.assertIn("%s is installed, which isn't on the default branch"
+                      % other[:12], self.err[0])
+        self.assertEqual(self.head(), other)
+        self.assertEqual(self.main("--allow-older"), 0)
+        self.assertEqual(self.head(), self.v2)
+
+    def test_a_default_branch_that_cannot_be_fetched_is_a_failure(self):
+        self.pin("%s v1\n" % self.v1)
+        self.main()
+        # v2 is in the installation already: having it is not enough.
+        self.assertEqual(self.git(["-C", self.install, "cat-file", "-e",
+                                   self.v2]).returncode, 0)
+        self.pin("%s v2\n" % self.v2)
+        os.rename(self.upstream, self.upstream + ".away")
+        self.assertEqual(self.main(), 1)
+        self.assertIn("can't fetch the default branch", self.err[0])
+        self.assertEqual(self.head(), self.v1)
+
+    def test_a_host_at_its_pin_needs_no_network(self):
+        self.pin("%s v1\n" % self.v1)
+        self.main()
+        os.rename(self.upstream, self.upstream + ".away")
+        self.assertEqual(self.main(), 0)
+        self.assertIn("AT-PIN", self.out[0])
 
     def test_a_dirty_or_foreign_installation_is_refused(self):
         self.pin("%s v1\n" % self.v1)
@@ -260,11 +371,51 @@ class Versions(Install):
     def test_a_failed_clone_leaves_the_link_where_it_was(self):
         self.pin("%s v1\n" % self.v1)
         self.main()
-        self.pin("%s v9\n" % ("1" * 40))
+        self.pin("%s v2\n" % self.v2)
+        real = self.git
+        self.git = lambda args, cwd=None: subprocess.CompletedProcess(
+            args, 128, "", "no") if "clone" in args else real(args, cwd)
         self.assertEqual(self.main(), 1)
         self.assertEqual(os.path.realpath(self.install),
                          self.release(self.v1))
-        self.assertFalse(os.path.exists(self.release("1" * 40) + ".new"))
+        self.assertFalse(os.path.exists(self.release(self.v2) + ".new"))
+
+    def test_a_refused_pin_leaves_a_directory_as_it_was(self):
+        self.pin("%s v1\n" % self.v1)
+        super().main()
+        self.pin("%s v3\n" % self.off_main())
+        self.assertEqual(self.main(), 2)
+        self.assertIn("BAD-PIN", self.err[0])
+        self.assertFalse(os.path.islink(self.install))
+        self.assertEqual(self.head(), self.v1)
+
+    def test_an_older_pin_leaves_a_directory_as_it_was(self):
+        self.pin("%s v2\n" % self.v2)
+        super().main()
+        self.pin("%s v1\n" % self.v1)
+        self.assertEqual(self.main(), 2)
+        self.assertIn("NOT-NEWER", self.err[0])
+        self.assertFalse(os.path.islink(self.install))
+        self.assertEqual(self.main("--allow-older"), 0)
+        self.assertEqual(self.head(), self.v1)
+
+    def test_a_release_already_there_is_checked_too(self):
+        self.pin("%s v1\n" % self.v1)
+        self.main()
+        side = self.off_main()
+        left = self.release(side)
+        self.r.git(self.r.dir, "clone", "-q", "--no-checkout", self.url, left)
+        self.r.git(left, "fetch", "-q", "origin", side)
+        self.r.git(left, "checkout", "-q", "--detach", side)
+        self.pin("%s v3\n" % side)
+        self.assertEqual(self.main(), 2)
+        self.assertIn("BAD-PIN", self.err[0])
+        self.assertEqual(self.head(), self.v1)
+        # And when there is no installation to compare it with.
+        os.unlink(self.install)
+        self.assertEqual(self.main(), 2)
+        self.assertIn("BAD-PIN", self.err[0])
+        self.assertFalse(os.path.lexists(self.install))
 
     def test_the_installation_is_the_link_from_inside_a_release(self):
         self.pin("%s v1\n" % self.v1)

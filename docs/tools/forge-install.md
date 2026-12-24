@@ -12,7 +12,8 @@ hand.
 ## Usage
 
     forge-install [--checkout DIR] [--install DIR] [--url URL]
-                  [--wait SECONDS] [--versions] [--bin DIR] [--dry-run]
+                  [--wait SECONDS] [--versions] [--allow-older]
+                  [--bin DIR] [--dry-run]
 
 Run it from cron every minute or every few minutes. Run it directly,
 **not** through `forge-cron-run`: that wrapper refuses to start anything
@@ -38,6 +39,7 @@ it every minute is cheap. To see what it would do, run it by hand with
 | `--url URL` | the public repository, `https://github.com/ashfield-opensource/agent-forge.git` (`DEFAULT_URL` in the tool) | Where agent-forge is cloned from. An installation whose `origin` is anything else is refused, except one cloned from an earlier address of agent-forge (`MOVED` in the tool): its `origin` is re-pointed to `--url`, a `MOVED:` line says so, and the install goes on. A trailing `/` or `.git` doesn't count as a difference. Passing the default explicitly, as the README's cron lines do, changes nothing. |
 | `--wait SECONDS` | `240` | How long to wait for running jobs to finish before moving the installation in place. Not used by `--versions`, except on its first run (see below). |
 | `--versions` | off | Install each release beside the running one, in `<install>.d/<sha>`, and switch a symlink. Nothing waits for jobs ([designs/0015](../designs/0015-install-beside-never-under.md)). |
+| `--allow-older` | off | Install the pin even when it isn't newer than what is installed. For one run by hand ([Going back](#going-back)), never in a crontab. |
 | `--bin DIR` | `~/.local/bin` | Where the host links the tools. New tools get a link here (see below). |
 | `--dry-run` | off | Say what would be done, and change nothing. |
 
@@ -72,7 +74,10 @@ run still waits for jobs.
 
 **It refuses rather than guesses.** It exits 2 and touches nothing when:
 
-* the pin isn't a full SHA (`BAD-PIN`);
+* the pin isn't a full SHA, or isn't on the default branch of `--url`
+  (`BAD-PIN`);
+* the pin's history doesn't have the installed commit (`NOT-NEWER`),
+  without `--allow-older`;
 * the installation's `origin` isn't `--url`, nor an earlier address of
   it (`FOREIGN`);
 * the installation has local changes (`DIRTY`);
@@ -81,9 +86,47 @@ run still waits for jobs.
 * with `--versions`, the symlink points at nothing (`BROKEN`).
 
 **Only the pinned commit is checked out**, detached, never a tag or a
-branch, since a tag can move. It fetches the SHA directly first, then
-every ref if the server won't serve a SHA. A commit it can't fetch
-leaves the installation unchanged and exits 1.
+branch, since a tag can move. And only one on the default branch of
+`--url`: whenever the installation is to move, however it is laid out,
+that branch is fetched afresh, and the pin must be its tip or a commit
+in its history. Nothing is fetched by SHA. A pin that branch doesn't
+hold is refused; a branch that can't be fetched leaves the installation
+unchanged and exits 1. A host already at its pin fetches nothing. A
+`--dry-run` fetches nothing either, so it checks neither this nor
+whether the pin is newer.
+
+### Going back
+
+The installation only moves forward: the pin must have the installed
+commit in its history. The usual way to undo a release is a newer one
+without the change. To go back to an older release at once, both of
+these are needed, since `forge-cron-run` runs nothing while the
+installation isn't at the pin:
+
+1. Move `.agent-forge/pin` back to the older commit, and have each
+   host's cron checkout at that change. Until step 2 is done on a host,
+   the cron line's own runs there exit 2 with `NOT-NEWER`, and its jobs
+   stop with `PIN-MISMATCH`.
+2. On every host, run the cron line's command once by hand with
+   `--allow-older`:
+
+       FORGE_CRON_CHECKOUT=$HOME/widget-cron \
+           $HOME/.local/share/agent-forge/bin/forge-install --versions \
+           --url https://github.com/ashfield-opensource/agent-forge.git \
+           --allow-older
+
+   It prints `INSTALLED`. On `BUSY`, the cron line's own run was under
+   way: run it again.
+
+`--allow-older` lifts only this rule. The pin must still be on the
+default branch of `--url`.
+
+An installation cloned from another copy of agent-forge, such as the
+source repository a public one is mirrored from, has a history of its
+own. Its commit can't be compared with a pin from `--url`, so the move
+is refused with `NOT-NEWER`, which says that the installed commit isn't
+on that default branch. The command in step 2 moves it, once, and later
+pins are compared as usual.
 
 ### In place (without `--versions`)
 
@@ -117,7 +160,8 @@ per release.
   that are due (see below).
 * **At another commit**: it clones the current release into
   `<install>.d/<pin>.new`, so its objects are hard links, points its
-  `origin` at `--url`, fetches and checks out the pin, and renames it
+  `origin` at `--url`, fetches the default branch, checks out the pin,
+  and renames it
   to `<install>.d/<pin>`. Then it renames a new symlink over the old
   one, so a job always sees one release or the other. It prints
   `INSTALLED ... beside it`.
@@ -168,7 +212,7 @@ stderr, so cron mails them or the crontab redirects them.
 | --- | --- |
 | 0 | At the pin, now installed, no pin, or busy. A dry run that would install exits 0 too. |
 | 1 | A step failed (a fetch, a clone, a checkout), or the jobs didn't drain in `--wait` seconds. The installation is unchanged. |
-| 2 | Refused: no checkout, a bad pin, a foreign or dirty installation, a symlink without `--versions`, or a broken symlink. Nothing was touched. |
+| 2 | Refused: no checkout, a bad pin (not a full SHA, or not on the default branch), a pin that isn't newer, a foreign or dirty installation, a symlink without `--versions`, or a broken symlink. Nothing was touched. |
 
 ## See also
 

@@ -2,7 +2,7 @@
 """Keep this agent-forge installation at the commit a project pins.
 
     forge-install [--checkout DIR] [--install DIR] [--wait SECONDS]
-                  [--versions]
+                  [--versions] [--allow-older]
     forge-install --dry-run
 
 `forge-cron-run` runs a tool only when the installation it runs from is
@@ -15,7 +15,15 @@ makes the installation follow the pin:
 **Only ever the pinned commit.** The pin's first word is a full commit
 SHA, and that SHA is the only thing checked out, detached: never a tag
 or a branch, since a tag can move. So it never installs ahead of the
-pin.
+pin. And only a commit on the default branch of `--url`, fetched afresh
+each time the installation is to move.
+
+**Only ever forward.** The pin must have the installed commit in its
+history (`NOT-NEWER` otherwise). Going back takes `--allow-older`, given
+by hand on each host: nothing in the project's checkout can ask for it.
+An installed commit that isn't on that default branch (a clone of
+another copy, with a history of its own) can't be compared with the pin,
+so it is refused the same way, saying so.
 
 **Never under a running job.** forge-cron-run holds the installation's
 lock (`<install>.lock`, beside it) shared for each whole job, and hands
@@ -41,12 +49,12 @@ its lock. The first `--versions` run on an installation that is a
 directory moves it into this layout once, the old way: the marker,
 then the wait for running jobs.
 
-**It refuses rather than guesses.** An installation whose `origin`
-isn't `--url`, or that has local changes, or a pin that isn't a full
-SHA: exit 2, nothing touched. A fetch or checkout that fails leaves
-the installation where it was: exit 1. A missing installation is cloned
-beside its path and renamed into place, so a half-made clone is never
-the installation.
+**It refuses rather than guesses.** An installation whose `origin` isn't
+`--url`, or that has local changes, or a pin that isn't a full SHA,
+isn't on the default branch or isn't newer: exit 2, nothing moved. A
+fetch or checkout that fails leaves the installation where it was: exit
+1. A missing installation is cloned beside its path and renamed into
+place, so a half-made clone is never the installation.
 
 **New tools get a link where the host keeps its links.** A host that
 puts the tools on its PATH links each one into a directory (`--bin`,
@@ -92,6 +100,8 @@ MOVED = {
     "https://github.com/ashfield-common/agent-forge": DEFAULT_URL,
 }
 PIN_NAME = os.path.join(config.CONFIG_DIR, "pin")
+# The default branch of --url as last fetched, in the installation.
+DEFAULT_REF = "refs/forge-install/default"
 GIT_TIMEOUT_S = 120
 # Releases live in <install> + VERSIONS_SUFFIX with --versions.
 VERSIONS_SUFFIX = ".d"
@@ -189,14 +199,45 @@ def has_commit(repo, sha, run=git):
 
 
 def fetch_pin(repo, url, pin, run=git):
-    """Make `pin` present in `repo`: by SHA first, which GitHub serves for
-    a reachable commit, then every ref, for a server that won't."""
-    for args in (["fetch", "-q", "origin", pin], ["fetch", "-q", "origin"]):
-        if has_commit(repo, pin, run):
-            return
-        run(["-C", repo] + args)
-    if not has_commit(repo, pin, run):
-        raise Failed("can't fetch %s from %s" % (pin, url))
+    """Make `pin` present in `repo`, which must have it from the default
+    branch of `url`, its origin: fetched afresh, and refused when that
+    branch doesn't hold it. Never fetched by its SHA. Without git's
+    automatic maintenance, which could repack `repo` while a new release
+    is cloned from it."""
+    got = run(["-C", repo, "fetch", "-q", "--no-tags",
+               "--no-auto-maintenance", "origin", "+HEAD:" + DEFAULT_REF])
+    if got.returncode != 0:
+        raise Failed("can't fetch the default branch of %s: %s"
+                     % (url, got.stderr.strip()))
+    if has_commit(repo, pin, run) and holds(repo, pin, DEFAULT_REF, run):
+        return
+    raise Refused("BAD-PIN: %s isn't on the default branch of %s"
+                  % (pin, url))
+
+
+def holds(repo, commit, tip, run=git):
+    """Whether `tip`'s history in `repo` has `commit` (or is it)."""
+    got = run(["-C", repo, "merge-base", "--is-ancestor", commit, tip])
+    if got.returncode not in (0, 1):
+        raise Failed("git merge-base in %s: %s" % (repo, got.stderr.strip()))
+    return got.returncode == 0
+
+
+def check_move(install, url, pin, was, run=git, older=False):
+    """Refuse to move `install` from `was` to `pin` unless the default
+    branch of `url` holds the pin (`fetch_pin`) and the pin's history has
+    `was`, or `older` (--allow-older) says it needn't."""
+    fetch_pin(install, url, pin, run)
+    if older or holds(install, was, pin, run):
+        return
+    if holds(install, was, DEFAULT_REF, run):
+        why = "%s is installed and isn't in its history" % was[:12]
+    else:
+        why = ("%s is installed, which isn't on the default branch of %s, "
+               "so the two can't be compared" % (was[:12], url))
+    raise Refused("NOT-NEWER: the pin is %s, but %s; to install it all the "
+                  "same, run this once by hand with --allow-older"
+                  % (pin[:12], why))
 
 
 def checkout(repo, pin, run=git):
@@ -222,7 +263,7 @@ def clone_into_place(install, url, pin, run=git):
         fetch_pin(temp, url, pin, run)
         checkout(temp, pin, run)
         os.rename(temp, install)
-    except (Failed, OSError):
+    except (Refused, Failed, OSError):
         shutil.rmtree(temp, ignore_errors=True)
         raise
 
@@ -248,7 +289,7 @@ def drained(install, wait, clock=time.monotonic, nap=time.sleep):
 
 
 def install_pin(install, url, pin, wait, run=git, dry_run=False,
-                clock=time.monotonic, nap=time.sleep):
+                clock=time.monotonic, nap=time.sleep, older=False):
     """Bring `install` to `pin`; the line that says what was done."""
     if os.path.islink(install):
         # Checking out in place would change a release under its jobs.
@@ -270,7 +311,7 @@ def install_pin(install, url, pin, wait, run=git, dry_run=False,
         clone_into_place(install, url, pin, run)
         return "INSTALLED: %s cloned at %s" % (install, pin[:12])
     # Fetched before waiting for the lock: jobs keep running meanwhile.
-    fetch_pin(install, url, pin, run)
+    check_move(install, url, pin, was, run, older)
     held = drained(install, wait, clock, nap)
     if held is None:
         raise Failed("jobs still hold %s after %gs (new ones are held off; "
@@ -315,17 +356,20 @@ def retire(release, now=time.time):
 
 def make_release(install, url, pin, source, run=git):
     """`<install>.d/<pin>`, a clean clone at the pin: kept if it already
-    is one, else cloned beside as `.new` (from `source`, the current
-    release, when there is one, so its objects are hard links) and
-    renamed into place once it is at the pin."""
+    is one (and the default branch still holds the pin), else cloned
+    beside as `.new` (from `source`, the current release, when there is
+    one, so its objects are hard links) and renamed into place once it
+    is at the pin."""
     target = os.path.join(versions_dir(install), pin)
     if os.path.isdir(target):
         try:
             check_clone(target, url, run)
-            if head(target, run) == pin:
-                return target
+            kept = head(target, run) == pin
         except (Refused, Failed):
-            pass
+            kept = False
+        if kept:
+            fetch_pin(target, url, pin, run)
+            return target
         # Never current (the current release is not at the pin), so no
         # job runs it: a leftover, made again.
         shutil.rmtree(target, ignore_errors=True)
@@ -344,7 +388,7 @@ def make_release(install, url, pin, source, run=git):
         fetch_pin(temp, url, pin, run)
         checkout(temp, pin, run)
         os.rename(temp, target)
-    except (Failed, OSError):
+    except (Refused, Failed, OSError):
         shutil.rmtree(temp, ignore_errors=True)
         raise
     return target
@@ -421,7 +465,8 @@ def move_into_versions(install, url, wait, run=git, clock=time.monotonic,
 
 
 def install_versions(install, url, pin, wait, run=git, dry_run=False,
-                     clock=time.monotonic, nap=time.sleep, now=time.time):
+                     clock=time.monotonic, nap=time.sleep, now=time.time,
+                     older=False):
     """--versions: bring `install` to `pin` beside the running release;
     the line that says what was done."""
     moved = ""
@@ -431,6 +476,11 @@ def install_versions(install, url, pin, wait, run=git, dry_run=False,
             return ("WOULD-MOVE: %s into %s%s"
                     % (install, versions_dir(install), "" if was == pin
                        else ", then install %s beside it" % pin[:12]))
+        # Before anything moves: a pin refused leaves it as it was.
+        check_clone(install, url, run)
+        was = head(install, run)
+        if was != pin:
+            check_move(install, url, pin, was, run, older)
         move_into_versions(install, url, wait, run, clock, nap)
         moved = " (moved into %s first)" % versions_dir(install)
     current = os.path.realpath(install) if os.path.lexists(install) else None
@@ -449,6 +499,8 @@ def install_versions(install, url, pin, wait, run=git, dry_run=False,
     if dry_run:
         return "WOULD-INSTALL: %s from %s to %s beside it" % (
             install, was[:12] if current else "nothing", pin[:12])
+    if current:
+        check_move(current, url, pin, was, run, older)
     release = make_release(install, url, pin, current, run)
     point_at(install, release)
     if current:
@@ -514,6 +566,10 @@ def main(argv=None, run=git, out=print, err=None, environ=None,
                         help="install each release beside the running one "
                         "and switch a symlink, never waiting for jobs "
                         "(docs/designs/0015)")
+    parser.add_argument("--allow-older", action="store_true",
+                        help="install the pin even when it isn't newer than "
+                        "what is installed; for one run by hand, never in a "
+                        "crontab")
     parser.add_argument("--bin", default=os.path.join(
         environ.get("HOME") or os.path.expanduser("~"), ".local", "bin"),
         help="where the host links the tools (default ~/.local/bin)")
@@ -545,7 +601,8 @@ def main(argv=None, run=git, out=print, err=None, environ=None,
             del SAID[:]
             try:
                 line = do(install, args.url, pin, args.wait, run,
-                          args.dry_run, clock, nap)
+                          args.dry_run, clock, nap,
+                          older=args.allow_older)
             finally:
                 for said in SAID:
                     out(said)

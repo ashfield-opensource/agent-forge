@@ -2254,8 +2254,11 @@ code owner as the configuration.
 `forge-install` keeps the installation at the pin. Run it directly from
 cron (not through `forge-cron-run`, which would refuse it for the very
 mismatch it is there to end). It checks out only the pinned commit,
-never a tag. It refuses an installation with local changes or another
-`origin`. It moves the installation only between jobs:
+never a tag, and only one on the default branch of `--url` that is
+newer than the installed one;
+[going back](tools/forge-install.md#going-back) takes `--allow-older`,
+by hand on each host. It refuses an installation with local changes or
+another `origin`. It moves the installation only between jobs:
 * `forge-cron-run` holds the installation's lock (`<install>.lock`,
   beside it) shared for each whole job, and hands it on to what the job
   starts. A forge-pr-check worker outlives its tick, so a check never
@@ -2275,6 +2278,7 @@ Its options:
 | `--install` | the installation it runs from | The installation to move. |
 | `--url` | agent-forge's GitHub URL | Where a release is fetched from. |
 | `--wait` | 240 | Seconds to wait for running jobs before giving up until the next run. |
+| `--allow-older` | off | Install a pin that isn't newer than what is installed. For one run by hand, never in a crontab. |
 | `--versions` | off | Install beside the running release and switch a symlink (below). |
 | `--bin` | `~/.local/bin` | Where the host links the tools. When it already links one tool into the installation, each tool it lacks gets a link of the same kind, said as `LINKED`, so a new tool runs by name from its first release. Nothing there is replaced. |
 | `--dry-run` | off | Say what would be done and change nothing. |
