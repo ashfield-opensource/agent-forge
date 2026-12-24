@@ -42,7 +42,10 @@ class Repo:
         self.env = dict(os.environ, HOME=tmp.name,
                         GIT_CONFIG_GLOBAL=os.path.join(tmp.name, "gitconfig"),
                         GIT_CONFIG_NOSYSTEM="1")
-        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        # The last two are forge-cron-run's, which a build check runs
+        # under: a test of git's stall limit sets its own.
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                    "GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME"):
             self.env.pop(key, None)
 
     def git(self, cwd, *args, check=True, input=None):
