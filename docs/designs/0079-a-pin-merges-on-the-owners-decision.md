@@ -50,6 +50,11 @@ owner's newest verdict on it is an approval, or all of these hold:
 - **The newest comment, not any.** If the owner writes "stop" after a
   yes, the review that quotes the yes no longer counts. The price is
   that a later "thanks" also costs a new approval.
+- **An approval at an earlier commit still counts** while it is about
+  the same change: the pin there is the one that would merge, and the
+  default branch's pin hasn't moved since. A clean merge of the default
+  branch then costs nobody a second approval. This holds for the owner's
+  own approval as well as the reviewer's.
 - **What can't be read never passes.** The tool exits 3, and the Merger
   asks again.
 - **The rule is the default branch's.** The Merger runs the tool with
