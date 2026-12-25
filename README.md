@@ -59,6 +59,7 @@ Identity, signing and decisions, which agents run:
 | [`forge-new-body`](docs/tools/forge-new-body.md), [`forge-gh-signed`](docs/tools/forge-gh-signed.md) | Write a signed body file, and run `gh` with it as the agent's App. |
 | [`forge-arm`](docs/tools/forge-arm.md) | Arms a reviewer's approval: puts `labels.armed` on, and posts the approval when the checks are green. |
 | [`forge-decision`](docs/tools/forge-decision.md) | Says whether the owner decided something, on this item, after it was asked. |
+| [`forge-pin-decision`](docs/tools/forge-pin-decision.md) | A merge gate: a changed agent-forge pin merges only when the owner decided on that commit. |
 | [`forge-approval-scope`](docs/tools/forge-approval-scope.md) | Says whether a branch adds text to an approved design without saying so. |
 | [`forge-closing-keywords`](docs/tools/forge-closing-keywords.md) | Reports every issue a squash merge will close, refusing a negated one. |
 | [`forge-resolve`](docs/tools/forge-resolve.md) | Merges the default branch in as the Merger would, keeping both sides of a conflict of additions. |

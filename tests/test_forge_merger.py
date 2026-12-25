@@ -7064,6 +7064,81 @@ class TickAhead(RepoCase):
         self.assertIn(6, record["ahead"])
         self.assertEqual(comments(), 0)
 
+    def refused_then(self, verdict):
+        """Ticks with #6 refused by its gate, then with `verdict` added
+        to its reviews and a gate that passes; the gate's calls in the
+        second and a third tick, and whether #6 is predicted."""
+        m.configure(project(test_ahead={"batch": 3}))
+        self.addCleanup(m.configure, project())
+        prs = [self.item(), self.other_pr()]
+        self.tick(prs, conclusions=(None,), live=True,
+                  run=self.gate_refuses(6))
+        prs[1] = dict(prs[1], reviews=prs[1]["reviews"] + [dict(
+            verdict, commit={"oid": prs[1]["headRefOid"]})])
+        calls = []
+        for minutes in (1, 2):
+            record, _ = self.tick(prs, conclusions=(None,), live=True,
+                                  minutes=minutes,
+                                  run=self.gate_refuses(0, calls))
+        return calls, 6 in record["ahead"]
+
+    def test_a_new_approval_of_the_same_head_asks_the_gate_again(self):
+        # agent-forge #931: a gate may read what the approval says.
+        self.assertEqual(self.refused_then(review(REVIEWER, at=T2)),
+                         (["6"], True))
+
+    def test_the_owners_verdict_asks_the_gate_again(self):
+        self.assertEqual(self.refused_then(review("example-owner", at=T2)),
+                         (["6"], True))
+
+    def test_a_remark_does_not_ask_the_gate_again(self):
+        self.assertEqual(self.refused_then(review(
+            "example-owner", "COMMENTED", at=T1)), ([], False))
+
+    def test_a_refusal_after_the_owners_verdict_is_said_once(self):
+        # The verdict was there when the gate refused, at merge time (#5)
+        # and ahead of its batch (#6): neither is asked or told again.
+        m.configure(project(test_ahead={"batch": 3}))
+        self.addCleanup(m.configure, project())
+        for number, minutes in ((6, (0, 1)), (5, (10, 11))):
+            prs = [self.item(), self.other_pr()]
+            for item in prs:
+                item["reviews"] = item["reviews"] + [
+                    review("example-owner", oid=item["headRefOid"])]
+            told = []
+            for minute in minutes:
+                self.tick(prs, live=True, minutes=minute,
+                          conclusions=(None,) if number == 6
+                          else ("success",), run=self.gate_refuses(number))
+                told.append(len([w for w in self.github.writes if
+                                 "/issues/%d/comments" % number in str(w)]))
+                said = m.load_json(os.path.join(self.state,
+                                                "handed-back.json"), {})
+                self.assertTrue(m.handed_back(
+                    said, prs[number - 5],
+                    m.approval_of(prs[number - 5])), number)
+            self.assertEqual(told, [1, 0], number)
+
+    def test_a_dismissed_owners_approval_asks_the_gate_again(self):
+        six = self.other_pr()
+        approval, own = m.approval_of(six), review("example-owner", at=T2)
+        m.configure(project())
+        six["reviews"] = six["reviews"] + [own]
+        said = {"6": m.hand_back_key(approval, six["headRefOid"], "gate",
+                                     m.judged_on(six))}
+        self.assertTrue(m.handed_back(said, six, approval))
+        own["state"] = "DISMISSED"
+        self.assertFalse(m.handed_back(said, six, approval))
+
+    def test_the_owners_verdict_does_not_stop_the_description_save(self):
+        six = dict(self.other_pr(), title="t", body="b")
+        m.configure(project())
+        six["reviews"] = six["reviews"] + [review("example-owner", at=T2)]
+        github = FakeGitHub({SLUG + "/pulls/6": {"title": "t", "body": "b"}})
+        self.assertIn("saved again", m.resave_body(6, m.judged_on(six),
+                                                   github))
+        self.assertEqual(len(github.writes), 1)
+
     def test_a_refusal_for_good_is_not_asked_again(self):
         # The control: exit 1 stays handed back at the same head,
         # approval and description, however long it waits.

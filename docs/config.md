@@ -76,7 +76,7 @@ letter.
 | --- | --- |
 | `app_id`, `installation_id` | The agent's GitHub App and its installation on `repo`. `null` while the App doesn't exist yet: no tool mints a token for it. |
 | `slug` | The App's slug, where it isn't the name followed by `naming.app_slug_suffix`, lower case. |
-| `key` | The private key's file in `key_dir`, where it isn't `<name>.pem`. |
+| `key` | The private key's file in `key_dir`, where it isn't `<name>.pem`; or, absolute or starting `~`, a file elsewhere. |
 | `session_name` | The name the agent's session is woken by, where it isn't `naming.session_prefix` followed by the name. |
 | `twins` | More sessions that work as the agent, by session name: twins sharing her App, such as sessions on a second host or a second account. Wakes and the Merger's messages go to each of them as well as to her, and are delivered when any one takes them. An idle offer goes out when any of them is idle. No session name may belong to two agents, since the relay only wakes a name one session holds. |
 | `away` | Another agent who stands in while she is away: every turn of hers (as owner, author, reviewer, triager or idle-report recipient) wakes the stand-in's sessions instead, saying whose it is, and so do the Merger's messages. A reviewer who is away is left out of the choice of reviewer and her stand-in, who must be a reviewer, reviews her globs too. She is never offered idle work. The stand-in must be here herself (not `away`). Her sessions stay hers in statistics. Use it to move a whole agent's work for a while, such as when one account or host is out of action; removing it hands the work back. Labels and authorship don't change, so the stand-in's own comments don't count as hers: for a long absence, relabel the items. |
@@ -1197,6 +1197,37 @@ same refusal of the same title and body, since the author may fix
 the description alone; and one after a gate's refusal for now, for
 another reason. With `false`, each new reason for the same head is
 said again. On by default.
+
+### `merge.pin_decisions`
+
+Lets a changed `.agent-forge/pin` merge without the owner's approval on
+the pull request, when they have decided on that commit elsewhere
+([designs/0079](designs/0079-a-pin-merges-on-the-owners-decision.md),
+[forge-pin-decision](tools/forge-pin-decision.md)). Default none.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `repo` | required | The repository of decisions, `owner/name`. |
+| `app` | required | The `machinery` App that reads it. It needs *Issues: read* there and nothing else. |
+| `url` | `forge-install`'s | Where agent-forge is fetched from, when the installation is run with another `--url`. |
+
+It is refused without the tool in `merge.gate`:
+
+```json
+"machinery": {
+  "DecisionReader": {"app_id": 106, "installation_id": 206,
+                     "key": "~/.config/decision-reader/key.pem"}
+},
+"merge": {
+  "gate": [["forge-pin-decision", "--pr", "{pr}", "--base", "{base}",
+            "--head", "{head}"]],
+  "pin_decisions": {"repo": "example/decisions", "app": "DecisionReader"}
+}
+```
+
+`merge.code_owners` and GitHub's own rules come first: while
+`CODEOWNERS` gives the pin an owner, their approval is needed whatever
+this says.
 
 ### `merge.gate_tier`
 

@@ -147,7 +147,11 @@ MERGE = {"merger": str, "ci_workflow": str, "gate": list,
          "mode": str, "code_owner_ask": dict, "code_owner_sequence": bool,
          "approval": str, "gate_tier": str,
          "area_reviewers": (bool, dict), "train_branch": str,
-         "bases": list}
+         "bases": list, "pin_decisions": dict}
+# merge.pin_decisions (designs/0079): where the owner decides on a new
+# pin, the App that reads it, and where agent-forge is fetched from.
+PIN_DECISIONS = {"repo": str, "app": str, "url": str}
+PIN_GATE = "forge-pin-decision"
 # merge.train_branch (designs/0057): the prefix the Merger pushes the
 # tops of trains to, for the instances that check trains, when it isn't
 # DEFAULT_TOPS_BRANCH. A branch name's characters, ending in "/" or "-"
@@ -989,6 +993,8 @@ def check(data):
                     and merge.get("own_head_green") is False:
                 problems.append("merge.approval green needs own_head_green")
         _check_gate_tier(data, problems)
+        if isinstance(merge.get("pin_decisions"), dict):
+            _check_pin_decisions(merge, data, problems)
         if isinstance(merge.get("train_branch"), str) and (
                 not TOPS_BRANCH_RE.match(merge["train_branch"])
                 or ".." in merge["train_branch"]
@@ -1401,6 +1407,23 @@ def _check_escalate(escalate, problems):
     for key in ("label", "to"):
         if isinstance(escalate.get(key), str) and not escalate[key].strip():
             problems.append("%s.%s must not be empty" % (where, key))
+
+
+def _check_pin_decisions(merge, data, problems):
+    """merge.pin_decisions (designs/0079): it names both a repository and
+    a machinery App, and is read by a gate, without which it would only
+    look like a rule."""
+    where, setting = "merge.pin_decisions", merge["pin_decisions"]
+    if not _fields(where, setting, PIN_DECISIONS, problems):
+        return
+    if not (isinstance(setting.get("repo"), str)
+            and REPO_RE.match(setting["repo"])):
+        problems.append("%s.repo must be OWNER/NAME" % where)
+    if setting.get("app") not in (data.get("machinery") or {}):
+        problems.append("%s.app must be in machinery" % where)
+    if not any(isinstance(argv, list) and argv and argv[0] == PIN_GATE
+               for argv in merge.get("gate") or ()):
+        problems.append("%s needs %s in merge.gate" % (where, PIN_GATE))
 
 
 def _check_area_reviewers(merge, data, problems):
@@ -2903,8 +2926,8 @@ class Project:
         key_dir = self.data.get("key_dir")
         if not key_dir:
             return None
-        return os.path.join(os.path.expanduser(key_dir),
-                            self.app(name).get("key") or name + ".pem")
+        return os.path.join(os.path.expanduser(key_dir), os.path.expanduser(
+            self.app(name).get("key") or name + ".pem"))
 
     def reviewers_for(self, path):
         """The reviewers whose globs match `path`, in order."""

@@ -1804,6 +1804,12 @@ class ProjectQueries(unittest.TestCase):
         self.assertTrue(self.p.exists("LeadDev"))
         self.assertFalse(self.p.exists("UIReviewer"))
 
+    def test_a_key_may_be_outside_the_key_dir(self):
+        data = example()
+        data["machinery"]["Merger"]["key"] = "~/elsewhere/m.pem"
+        self.assertEqual(config.Project(data).key_path("Merger"),
+                         os.path.expanduser("~/elsewhere/m.pem"))
+
     def test_key_paths(self):
         home = os.path.expanduser("~")
         self.assertEqual(self.p.key_path("LeadDev"),

@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""A merge gate for `.agent-forge/pin`: only a commit the owner decided on.
+
+    forge-pin-decision --pr {pr} --base {base} --head {head}
+
+Run by the Merger as a `merge.gate` tool (designs/0079). A pull request
+that leaves the commit the pin names alone passes. One that changes it
+passes in one of two ways:
+
+**The owner approved the change on the pull request**: the newest
+verdict of the configuration's `owner` there is an approval.
+
+**The owner decided on that commit elsewhere**, in the repository
+`merge.pin_decisions.repo` names, read as the App
+`merge.pin_decisions.app`. All of these must hold:
+
+1. the pull request's description has one line `Decision: <number>`,
+   an issue in that repository;
+2. the issue's body names the new commit in full;
+3. the owner answered it, by forge-decision's rules: a comment of
+   their own, not edited, newer than the issue and its last edit;
+4. a reviewer whose newest verdict approves this change quotes, in
+   that review, the id of the owner's newest such comment. Whether its
+   words are a yes is the reviewer's to read, never this tool's;
+5. the new commit is on agent-forge's default branch and has the
+   present pin in its history, as forge-install will ask.
+
+Without `merge.pin_decisions` only the first way is open.
+
+**Which approvals count.** One given at an earlier commit still counts
+while it is about the same change: the pin there is the head's, and the
+default branch's pin hasn't moved since. A clean merge of the default
+branch into the pull request thus costs nobody a second look.
+
+**The configuration is the default branch's** (the Merger's checkout),
+so a pull request can't change the rule it is judged by.
+
+The Merger may post what this prints on the pull request, so it never
+names the repository of decisions or a path on the host.
+
+Exit 0 the pin may merge; 1 it may not, with what is missing; 2 the
+arguments or the configuration can't be used; 3 it can't tell for now
+(GitHub or git didn't answer, or the head moved): ask again.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import re
+import sys
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(BIN)
+sys.path.insert(0, ROOT)
+from agent_forge import config, github, paths, proc  # noqa: E402
+
+PROG = "forge-pin-decision"
+PIN = config.CONFIG_DIR + "/pin"
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+DECISION_RE = re.compile(r"^Decision:[ \t]*#?(\d+)[ \t]*$", re.M)
+FENCE_RE = re.compile(r"^ {0,3}(```|~~~).*?(?:^ {0,3}\1[`~]*[ \t]*$|\Z)",
+                      re.M | re.S)
+VERDICTS = ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+
+
+class No(Exception):
+    """Exit 1: this way isn't open, and why."""
+
+
+class Unknown(Exception):
+    """Exit 3: it can't be told for now."""
+
+
+def load_tool(name):
+    loader = importlib.machinery.SourceFileLoader(
+        name.replace("-", "_"), os.path.join(BIN, name))
+    module = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+class Pins:
+    """The pin at each commit, read with `git` in the checkout."""
+
+    def __init__(self, run, cwd):
+        self.git = lambda *args: run(["git"] + list(args), cwd=cwd)
+
+    def at(self, commit):
+        """The pin file's (mode, text) at `commit`, None without one."""
+        got = self.git("ls-tree", commit, "--", PIN)
+        if got.returncode != 0:
+            raise Unknown("can't read the pin at %s" % commit[:10])
+        if not got.stdout.strip():
+            return None
+        mode, _, blob = got.stdout.split("\t")[0].split()
+        text = self.git("cat-file", "blob", blob)
+        if text.returncode != 0:
+            raise Unknown("can't read the pin at %s" % commit[:10])
+        return mode, text.stdout
+
+    def has(self, commit):
+        return self.git("cat-file", "-e",
+                        commit + "^{commit}").returncode == 0
+
+    def left(self, base, head):
+        """The pins at the commits `head` left `base` from."""
+        bases = paths.bases(self.git, base, head)
+        if bases is None:
+            raise Unknown("can't find where %s left %s"
+                          % (head[:10], base[:10]))
+        return [self.at(b) for b in bases]
+
+
+def named(pin):
+    """The commit a pin names, or None: a file that isn't a plain one, or
+    doesn't start with a full SHA, names none."""
+    if pin is None or pin[0] not in ("100644", "100755"):
+        return None
+    words = pin[1].split()
+    sha = words[0].lower() if words else ""
+    return sha if SHA_RE.match(sha) else None
+
+
+def newest_verdicts(reviews):
+    """{login: its newest review that approves, requests changes or was
+    dismissed}, `reviews` being GitHub's, oldest first."""
+    newest = {}
+    for review in reviews:
+        who = ((review.get("user") or {}).get("login") or "").lower()
+        if who and review.get("state") in VERDICTS:
+            newest[who] = review
+    return newest
+
+
+def about_this(review, pins, base, head):
+    """Whether an approval is of this change of the pin: given at `head`,
+    or at a commit with the same pin that left the default branch when
+    its pin was the one `base` has."""
+    at = review.get("commit_id") or ""
+    if at == head:
+        return True
+    return bool(at) and pins.has(at) and pins.at(at) == pins.at(head) \
+        and all(pin == pins.at(base) for pin in pins.left(base, at))
+
+
+def check_decision(project, setting, pull, reviews, pins, args, old, new,
+                   call, sign):
+    """Return what to say when the decision the pull request names lets
+    the pin merge; No or Unknown otherwise."""
+    decision = load_tool("forge-decision")
+    numbers = set(DECISION_RE.findall(
+        FENCE_RE.sub("", (pull.get("body") or "").replace("\r", ""))))
+    if len(numbers) != 1:
+        raise No("its description needs one line `Decision: <number>`")
+    number, repo = int(numbers.pop()), setting["repo"]
+    try:
+        token = github.token(project, setting["app"], call, sign)
+    except github.MintError:
+        # Not its text, which can name a path on this host, and which
+        # the Merger may post; forge-app-token says it by hand.
+        raise Unknown("no token could be minted for the App that reads the "
+                      "decisions") from None
+    # The body before the answer: an edit in between is then seen as one
+    # after the answer.
+    status, issue = github.rest(token, "GET", "/repos/%s/issues/%d"
+                                % (repo, number), call=call)
+    if status != 200:
+        raise Unknown("can't read decision %d (%s)" % (number, status))
+    if not re.search(r"(?<![0-9a-f])%s(?![0-9a-f])" % new,
+                     (issue.get("body") or "").lower()):
+        raise No("decision %d doesn't name %s in full" % (number, new))
+    try:
+        found = decision.decisions(repo, number, "body", token, call,
+                                   project.owner)
+    except decision.Unreadable as err:
+        raise Unknown(err) from None
+    except decision.DecisionError as err:
+        raise No(err) from None
+    if not found:
+        raise No("the owner hasn't answered decision %d" % number)
+    answer = max(found, key=lambda c: (c["created_at"], c["id"]))["id"]
+    slugs = {project.bot_login(n).lower(): n for n in project.reviewers()}
+    author = ((pull.get("user") or {}).get("login") or "").lower()
+    readers = [slugs[who] for who, review in newest_verdicts(reviews).items()
+               if who in slugs and who != author
+               and review["state"] == "APPROVED"
+               and re.search(r"(?<!\d)%d(?!\d)" % answer,
+                             review.get("body") or "")
+               and about_this(review, pins, args.base, args.head)]
+    if not readers:
+        raise No("no reviewer's approval of this change quotes %d, the id "
+                 "of the owner's newest comment on decision %d"
+                 % (answer, number))
+    install = load_tool("forge-install")
+    try:
+        install.try_move(ROOT, setting.get("url", install.DEFAULT_URL), new,
+                         old)
+    except install.Refused as err:
+        raise No(err) from None
+    except install.Failed:
+        # As above: git's words can name a path too.
+        raise Unknown("agent-forge's default branch can't be fetched and "
+                      "compared") from None
+    return "decision %d, comment %d, read by %s" % (
+        number, answer, ", ".join(sorted(readers)))
+
+
+def hidden(text, setting):
+    """`text` without the repository of decisions, or whose it is."""
+    repo = (setting or {}).get("repo")
+    if not repo:
+        return text
+    for name, said in ((repo + "#", "decision "), (repo, "the decisions"),
+                       (repo.split("/")[0], "their organization")):
+        text = re.sub(re.escape(name), said, text, flags=re.I)
+    return text
+
+
+def judge(args, project, pins, call, sign, environ):
+    """What to say when the pin may merge; No or Unknown otherwise."""
+    before, after = pins.at(args.base), pins.at(args.head)
+    if after == before or all(pin == after for pin in
+                              pins.left(args.base, args.head)):
+        return "the pin isn't changed"
+    old, new = named(before), named(after)
+    if new and new == old:
+        return "the pin names the same commit, %s" % new[:12]
+    token = github.read_token(project, environ, call, sign)
+    path = "/repos/%s/pulls/%d" % (project.repo, args.pr)
+    status, pull = github.rest(token, "GET", path, call=call)
+    if status != 200:
+        raise Unknown("can't read #%d (%s)" % (args.pr, status))
+    if (pull.get("head") or {}).get("sha") != args.head:
+        raise Unknown("#%d's head is no longer %s"
+                      % (args.pr, args.head[:10]))
+    status, reviews = github.paged(token, path + "/reviews", call)
+    if status != 200:
+        raise Unknown("can't read #%d's reviews (%s)" % (args.pr, status))
+    own = newest_verdicts(r for r in reviews if (r.get("user") or {})
+                          .get("type") == "User").get(project.owner.lower())
+    if own and own["state"] == "APPROVED" \
+            and about_this(own, pins, args.base, args.head):
+        return "%s approved it on the pull request" % project.owner
+    setting = project.section("merge").get("pin_decisions")
+    if new is None:
+        raise No("the new pin doesn't start with a full commit SHA")
+    if before is not None and old is None:
+        raise No("the present pin names no commit to compare with")
+    if not setting:
+        raise No("the project has no merge.pin_decisions")
+    return check_decision(project, setting, pull, reviews, pins, args, old,
+                          new, call, sign)
+
+
+def main(argv=None, out=print, err=None, call=github.api_call,
+         sign=github.openssl_sign, load=config.load_reviewed, run=proc.sh,
+         environ=None, cwd=None):
+    err = err or (lambda line: print(line, file=sys.stderr))
+    parser = argparse.ArgumentParser(prog=PROG,
+                                     description=__doc__.splitlines()[0])
+    parser.add_argument("--pr", type=int, required=True)
+    parser.add_argument("--base", required=True, metavar="SHA",
+                        help="the default branch's tip")
+    parser.add_argument("--head", required=True, metavar="SHA")
+    args = parser.parse_args(argv)
+    try:
+        project = load()
+    except config.ConfigError as problem:
+        err("%s: %s" % (PROG, problem))
+        return 2
+    setting = project.section("merge").get("pin_decisions")
+    try:
+        out("%s: %s" % (PROG, judge(args, project, Pins(run, cwd), call,
+                                    sign, environ)))
+        return 0
+    except No as why:
+        err("%s: the pin needs %s's approval on this pull request, or a "
+            "decision of theirs that covers it: %s"
+            % (PROG, project.owner, hidden(str(why), setting)))
+        return 1
+    except Unknown as why:
+        err("%s: can't tell for now: %s" % (PROG, hidden(str(why), setting)))
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

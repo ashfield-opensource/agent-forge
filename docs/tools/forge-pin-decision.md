@@ -1,0 +1,99 @@
+# forge-pin-decision
+
+`forge-pin-decision` is a [`merge.gate`](../config.md#keys) tool. It
+lets a pull request that changes `.agent-forge/pin` merge only when the
+owner has decided on that very commit. A project wants it when its owner
+approves a new agent-forge version once, in a shared repository of
+decisions, rather than on each project's pull request
+([designs/0079](../designs/0079-a-pin-merges-on-the-owners-decision.md)).
+
+## Usage
+
+    forge-pin-decision --pr N --base SHA --head SHA
+
+The Merger runs it for every pull request, from `merge.gate`. An agent
+can run it by hand to see what is missing.
+
+**The author** opens an issue in the repository of decisions whose body
+names the new commit in full. Once the owner has answered, the author
+puts one line in the pull request's description:
+
+    Decision: 12
+
+**The reviewer** reads the owner's answer, and approves with the id of
+the owner's newest comment on that issue in the review's text.
+
+## Options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--pr N` | required | The pull request. |
+| `--base SHA` | required | The default branch's tip. |
+| `--head SHA` | required | The pull request's head. |
+| `-h`, `--help` | | Print the usage and exit. |
+
+## Environment
+
+| Variable | Meaning |
+| --- | --- |
+| `GH_TOKEN` | Reads the pull request and its reviews; the Merger sets it. |
+| `FORGE_AGENT` | If set, and its App's token mints, that App reads them instead. |
+| `FORGE_CONFIG`, `FORGE_CRON_CHECKOUT` | Where the configuration is: the first if set, else the default branch's checkout. |
+| `FORGE_GITHUB_API` | The GitHub API base URL. Default `https://api.github.com`. |
+
+## Configuration
+
+[`merge.pin_decisions`](../config.md#mergepin_decisions) names the
+repository of decisions and the App that reads it, and `owner` who
+decides. Without `merge.pin_decisions`, only the owner's approval on the
+pull request lets a changed pin merge.
+
+## What it does
+
+**A pull request that leaves the pinned commit alone passes** at once,
+without asking GitHub anything.
+
+**The owner's approval on the pull request is enough.** That is the way
+to go back to an older version, or to a commit no decision names.
+
+**Otherwise all of these must hold:**
+
+1. The description has one `Decision: <number>` line, outside code.
+2. That issue's body names the new commit, all 40 characters of it.
+3. The owner answered, by [forge-decision](forge-decision.md)'s rules: a
+   comment of their own, not edited, newer than the issue and its last
+   edit.
+4. A reviewer whose newest verdict approves the change quotes the id of
+   the owner's **newest** such comment in that review. A later "stop"
+   thus undoes an earlier yes, and after any later comment the reviewer
+   approves again. The tool never reads the words: whether they are a
+   yes is the reviewer's to say.
+5. The new commit is on agent-forge's default branch and has the present
+   one in its history, checked by [forge-install](forge-install.md)'s
+   own code. The installation is only read.
+
+**An approval at an earlier commit still counts** while the pin there is
+the head's and the default branch's pin hasn't moved since, so a clean
+merge of the default branch needs no new one.
+
+**Other files keep their own rules:** the tool looks only at the pin.
+
+**What it prints never names the repository of decisions or a path on
+the host**, since the Merger may post it on the pull request. When it
+says no token could be minted, `forge-app-token --token <app>`, run on
+that host with its output thrown away, says why.
+
+## Exit status
+
+| Status | Meaning |
+| --- | --- |
+| 0 | The pin may merge, or isn't changed. |
+| 1 | It may not; the line says what is missing. |
+| 2 | The arguments or the configuration can't be used. |
+| 3 | It can't tell for now: GitHub or git didn't answer, or the head moved. The Merger asks again. |
+
+## Related
+
+* [forge-decision](forge-decision.md), whose rules it uses.
+* [forge-install](forge-install.md), which installs the pinned commit.
+* [forge-merger](forge-merger.md), which runs the gates.

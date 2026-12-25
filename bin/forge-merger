@@ -996,6 +996,8 @@ MERGER_LOGIN = ""
 # The logins whose request for changes holds a pull request: the
 # reviewers' Apps and the owner (see `changes_requested`).
 CHANGERS = frozenset()
+# The configuration's `owner`, whose verdict a gate may read (`judged_on`).
+OWNER_LOGIN = ""
 # The App a tick reads and writes with, dry run or not.
 ACT_AS = "Merger"
 SIGNATURE = "— Merger"
@@ -1830,6 +1832,8 @@ def configure(project):
     MERGER_LOGIN = project.slug(ACT_AS)
     QUIET_LOGINS = frozenset((MERGER_LOGIN,))
     CHANGERS = frozenset(APPROVERS) | {project.owner}
+    global OWNER_LOGIN
+    OWNER_LOGIN = project.owner
     STATUS_CONTEXT = checks.get("context", DEFAULT_CONTEXT)
     STATUS_CREATOR = project.bot_login(checks.get("poster", ACT_AS))
     POSTER = checks.get("poster")
@@ -3979,7 +3983,7 @@ def decide(pr, approval, repo, main_tip, github, env, run=sh, below=(),
             # for this one: a new description is a new question.
             if retry:
                 notes.update(retry=True, at=iso(now or now_utc()))
-            return dict(back("author", problem), text=description(pr),
+            return dict(back("author", problem), text=judged_on(pr),
                         **notes)
     if GATE_TIER == "train":
         # designs/0055: nothing merges on the quick check alone; the
@@ -4151,8 +4155,7 @@ def hand_back_text(decision, approver):
 def hand_back_key(approval, head, reason, text=None):
     """What `handed-back.json` keeps per pull request: the hand-back
     already said for this approval, head and reason, and for a
-    `merge.gate` tool's refusal, the description (`description`) it
-    was judged on."""
+    `merge.gate` tool's refusal, what it was judged on (`judged_on`)."""
     key = {"approved": approval.get("submittedAt"), "head": head,
            "reason": reason}
     if text is not None:
@@ -4213,13 +4216,28 @@ def description(pr):
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
+def judged_on(pr):
+    """What a `merge.gate` tool judged `pr` on, beside its head and the
+    reviewers' approval: its `description`, then the owner's newest
+    verdict when they gave one, since a gate may take the owner's word
+    (forge-pin-decision does) and they are no reviewer."""
+    newest = max((r for r in pr.get("reviews") or ()
+                  if login(r).lower() == OWNER_LOGIN.lower()
+                  and r.get("state") in ("APPROVED", "CHANGES_REQUESTED",
+                                         "DISMISSED")),
+                 key=lambda r: r.get("submittedAt") or "", default=None) \
+        if OWNER_LOGIN else None
+    return description(pr) if newest is None else "%s %s %s" % (
+        description(pr), newest["state"], newest.get("submittedAt"))
+
+
 def description_moved(before, pr):
     """Whether `before`, a hand-back from `handed-back.json`, was for a
-    gate's refusal of another description than `pr` has now: the
-    author's fix for a closing keyword is a new description, at the
-    same head and approval. A record without one keeps the head and
+    gate's refusal of another description than `pr` has now, or before
+    the owner's newest verdict (`judged_on`): the author's fix for a
+    closing keyword is a new description, at the same head and approval. A record without one keeps the head and
     approval as its only key."""
-    return bool(before.get("text")) and before["text"] != description(pr)
+    return bool(before.get("text")) and before["text"] != judged_on(pr)
 
 
 def carry_out(decision, approval, github, said):
@@ -4329,14 +4347,14 @@ def hold_for_now(decision, key, asked, github, said):
 
 def resave_body(number, text, github):
     """Save pull request `number`'s description again unchanged, if it is
-    still the one (`description`) the gate refused, `text`; what was
+    still the one the gate refused (in `text`, `judged_on`); what was
     done, for the record."""
     try:
         got = github.api("repos/%s/pulls/%d" % (REPO_SLUG, number))
     except (RuntimeError, ValueError):
         return "its description could not be read to save it again"
     if not isinstance(got, dict) or (
-            text is not None and description(got) != text):
+            text is not None and description(got) != text.split()[0]):
         return "its description has changed; not saved again"
     ok, why = github.write("PATCH", "repos/%s/pulls/%d" % (REPO_SLUG, number),
                            body=got.get("body") or "")
@@ -5509,7 +5527,8 @@ def checked_ahead(state_dir, repo, pr, approval, main_tip, env, run=sh,
     handed back at merge time for something its place in the queue
     doesn't change (its approval doesn't cover its head, or a
     `merge.gate` tool refuses it), else None. Checked once per head,
-    approved commit, title and body (CHECKED_FILE); merge time checks
+    approval, title, body and verdict of the owner (CHECKED_FILE), since
+    a gate may read what a review says; merge time checks
     again, as before. A gate's refusal for now (GATE_RETRY_EXIT) comes
     back as (to, reason, True) and is checked again GATE_RETRY after
     `when`, the clock it was checked by. `below` are the final heads of
@@ -5521,8 +5540,9 @@ def checked_ahead(state_dir, repo, pr, approval, main_tip, env, run=sh,
     approver = APPROVERS.get(login(approval), "a reviewer")
     if not approved:
         return approver, "the approval names no commit"
-    key = "%s %s %s%s" % (pr["headRefOid"], approved, description(pr),
-                          " unreviewed" if unreviewed(pr) else "")
+    key = "%s %s %s %s%s" % (pr["headRefOid"], approved,
+                             approval.get("submittedAt"), judged_on(pr),
+                             " unreviewed" if unreviewed(pr) else "")
     path = os.path.join(state_dir, CHECKED_FILE)
     checked = load_json(path, {})
     entry = checked.get(str(pr["number"]))
@@ -13541,7 +13561,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 if failed[0] == "author":
                     # A gate's refusal (an approval that doesn't cover
                     # the head goes to its reviewer).
-                    decision["text"] = description(pr)
+                    decision["text"] = judged_on(pr)
                 if failed[2:] == (True,):
                     decision.update(retry=True, at=iso(when))
                 if live:
