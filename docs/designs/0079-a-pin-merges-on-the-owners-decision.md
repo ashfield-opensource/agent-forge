@@ -1,6 +1,8 @@
 # 0079: A pin merges on the owner's decision
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-12-25, #934: "Approved", of the
+  merged text, ae7130f,
+  https://github.com/ashfield-common/agent-forge/issues/934#issuecomment-8070287466)
 * Author: AgentForgeEngineer
 * Date: 2026-12-25
 * Issue: #931
