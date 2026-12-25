@@ -203,6 +203,69 @@ class TrainGates(tfm.RepoCase):
                     if refuses else [
                     (5, "MERGE", "done"), (6, "MERGE", "done")])
 
+    def test_a_layer_that_boarded_on_its_own_green_is_asked_too(self):
+        # layers_need_own_green true, the default (#940).
+        for refuses in ({}, {6: 1}):
+            with self.subTest(refuses=refuses):
+                self.state = os.path.join(self.tmp.name, "g%d" % len(refuses))
+                os.makedirs(self.state)
+                self.configure(stacks=True, merge={"own_head_green": True})
+                layer = self.pr(6, on=self.approved, base="b5")
+                m.save_greens(self.state, {
+                    self.approved: "success",
+                    layer["headRefOid"]: "success"})
+                self.refuses = refuses
+                record = self.green([self.five(), layer])
+                self.assertEqual([a[0] for a in self.asked], [5, 6])
+                self.assertEqual(self.did(record), [
+                    (6, "HAND-BACK", "done"), (5, "MERGE", "done")]
+                    if refuses else [
+                    (5, "MERGE", "done"), (6, "MERGE", "done")])
+
+    def test_one_behind_its_blocker_merges_with_it_and_is_asked(self):
+        # merge.test_ahead.blocked_by.
+        for refuses in ({}, {6: 1}):
+            with self.subTest(refuses=refuses):
+                self.state = os.path.join(self.tmp.name, "b%d" % len(refuses))
+                os.makedirs(self.state)
+                self.configure(blocked_by=True)
+                self.refuses = refuses
+                record = self.green([self.five(), self.pr(
+                    6, body="Blocked-by: #5")])
+                self.assertEqual(record["held"], {"6": "Blocked-by: #5"})
+                self.assertEqual([a[0] for a in self.asked], [5, 6])
+                self.assertEqual(self.did(record), [
+                    (6, "HAND-BACK", "done"), (5, "MERGE", "done")]
+                    if refuses else [
+                    (5, "MERGE", "done"), (6, "MERGE", "done")])
+
+    def test_the_base_a_member_lands_on_and_the_layer_below(self):
+        self.configure()
+        prs = [self.five(), self.pr(6), self.pr(7)]
+        self.advance_main("moved.txt")
+        self.tick(prs)
+        entries = m.load_json(os.path.join(self.state, m.AHEAD_FILE),
+                              {})["entries"]
+        tip, seen = self.repo.main_tip(), []
+
+        def run(args, cwd=None, env=None):
+            if os.path.basename(args[0]) == "closing-keywords":
+                base = args[args.index("--range") + 1].split("..")[0]
+                seen.append((base, tfm.run_git(
+                    self.repo.path, "rev-parse", base + "^{tree}")))
+            return self.run_tools(args, cwd, env)
+        self.asked = []
+        # #6 is a layer whose base, #4, merged before this train.
+        self.assertIsNone(m.refused_in_train(
+            self.repo.path, entries, prs, tip, {}, run,
+            {6: (4, "a" * 40)}))
+        self.assertEqual(seen[0][0], tip)
+        # What a tool reads at the base is what the members below leave.
+        self.assertEqual([tree for _, tree in seen[1:]],
+                         [e["tree"] for e in entries[:2]])
+        self.assertEqual([(a[0], a[2]) for a in self.asked],
+                         [(5, ()), (6, ("4",)), (7, ())])
+
     def test_the_train_past_a_search_is_asked_too(self):
         # merge.test_ahead.bypass_search.
         self.configure(batch=2, batches=2, bypass_search=True)

@@ -10379,16 +10379,28 @@ class Stacks(RepoCase):
     def test_its_train_merges_as_one_on_the_tops_green(self):
         # Main moves on, so #5 isn't merged on its own at once.
         self.advance_main("n.txt")
-        record, _ = self.own_green_tick(False, train_merge=True)
-        self.assertEqual(record["ahead"], [5, 6])
-        top = m.load_json(os.path.join(self.state, m.AHEAD_FILE),
-                          None)["entries"][1]
-        record, lines = self.own_green_tick(
-            False, minutes=1, train_merge=True, check_state={"results": {
-                top["sha"]: {"tree": top["tree"], "ok": True}}})
-        self.assertEqual([(d["pr"], d["action"], d.get("train"))
-                          for d in record["decisions"]],
-                         [(5, "MERGE", True), (6, "MERGE", True)])
+        for need in (True, False):
+            with self.subTest(layers_need_own_green=need):
+                self.state = os.path.join(self.tmp.name, "one%s" % need)
+                os.makedirs(self.state)
+                if need:
+                    # Its own green let it board. Its train merges as
+                    # one all the same: with the layer, held as stacked,
+                    # left out of the members, no train of a stack was
+                    # ever ready, and #5 waited for it for good (#940).
+                    m.save_greens(self.state, {self.upper: "success"})
+                record, _ = self.own_green_tick(need, train_merge=True)
+                self.assertEqual(record["ahead"], [5, 6])
+                top = m.load_json(os.path.join(self.state, m.AHEAD_FILE),
+                                  None)["entries"][1]
+                record, lines = self.own_green_tick(
+                    need, minutes=1, train_merge=True,
+                    check_state={"results": {
+                        top["sha"]: {"tree": top["tree"], "ok": True}}})
+                self.assertEqual([(d["pr"], d["action"], d.get("train"))
+                                  for d in record["decisions"]],
+                                 [(5, "MERGE", True), (6, "MERGE", True)],
+                                 lines)
 
     def test_a_boarded_layer_needs_no_green_of_its_own(self):
         github = FakeGitHub({SLUG + "/commits/": []})

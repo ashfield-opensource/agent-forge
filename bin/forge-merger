@@ -671,8 +671,8 @@ true; with `merge.own_head_green`), a layer boards without its own
 build check's green, its train's top testing it; once its base has
 merged it stays a candidate without one while its head is the one it
 boarded with, or that one brought up to date (`own_green_wait`'s
-`boarded`), and `train_merge` takes the layers held as stacked as
-members, so the train goes in as one. With `own_green_to_board` false
+`boarded`). Either way `train_merge` takes the layers held as stacked
+as members, so the train goes in as one. With `own_green_to_board` false
 (default true; with `merge.own_head_green` and `trains: "live"`), so
 does any pull request on the default branch held only for its own
 green: it is tried for a train after the candidates, and once aboard
@@ -12856,13 +12856,14 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             refused.add(number)
         return entries[:k]
     if TRAIN_MERGE and live and retarget is None and AHEAD_BATCH > 1:
-        # Layers held as stacked are members too: without their own
-        # greens (layers_need_own_green false), the train's top is what
-        # tested them. One red on its own head never goes in with its
-        # train, a search's suspect included: its green prefix is merged
-        # here, before the search looks at its head (#936).
-        members = [pr for pr in (queue if LAYERS_OWN_GREEN
-                                 else queue + batch_layers)
+        # Layers held as stacked are members too, with their own greens
+        # or without (layers_need_own_green): the train's top tested
+        # them. Left out, their green train would never be ready, while
+        # its first member waited for it (`train_boarded`). One red on
+        # its own head never goes in with its train, a search's suspect
+        # included: its green prefix is merged here, before the search
+        # looks at its head (#936).
+        members = [pr for pr in queue + batch_layers
                    if not (OWN_HEAD_GREEN and head_red(check_state, pr))]
         entries = train_ready(last_ahead, members, train_base, check_state,
                               repo, run,
