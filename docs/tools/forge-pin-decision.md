@@ -91,9 +91,10 @@ App can't read whether the owner is an admin of the organization, and
 
 ## What it doesn't do
 
-* **It doesn't notice a deleted comment.** If the owner deletes their
-  newest comment on the decision, the one before it is the newest again,
-  and an approval that quotes it counts again.
+* **It doesn't notice a deleted comment.** If the owner's newest comment
+  is deleted, by them or by an App that may write issues there, the one
+  before it is the newest again, and an approval that quotes it counts
+  again. The issue's timeline on GitHub shows the deletion.
 * **It doesn't judge the words.** Whether the owner's comment is a yes is
   the reviewer's to read.
 
