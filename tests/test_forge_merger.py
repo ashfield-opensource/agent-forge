@@ -2046,6 +2046,53 @@ class Tick(Decide):
         self.assertFalse([w for w in self.github.writes
                           if w[1].endswith("/issues/5/comments")])
 
+    def test_a_red_head_is_held_though_the_approved_commit_is_green(self):
+        # agent-forge #936: the first green found let it board and merge,
+        # and the red on its head was never looked at.
+        green = {SLUG + "/commits/" + self.approved: [status()],
+                 SLUG + "/commits/" + self.head: [status("failure")]}
+        record, lines = self.own_red_tick(self.own_red(), statuses=green)
+        self.assertEqual(record["held"]["5"], m.OWN_RED_HELD % (
+            "vm/build-and-test", self.head[:10]))
+        self.assertEqual([(d["action"], d["reason"], d["result"])
+                          for d in record["decisions"] if d["pr"] == 5],
+                         [("HAND-BACK", m.OWN_RED_REASON
+                           % "vm/build-and-test", "done")])
+        self.assertTrue(any(l.startswith("OWN-RED #5: ") for l in lines),
+                        lines)
+
+    def test_a_pending_head_still_goes_by_the_approved_commits_green(self):
+        # An update or a restack doesn't hold it, nor does a red that
+        # doesn't count.
+        green = {SLUG + "/commits/" + self.approved: [status()],
+                 SLUG + "/commits/" + self.head: [status("pending")]}
+        for check_state in ({}, dict(self.own_red(), main_red={"issue": 9}),
+                            {"results": {self.head: {
+                                "ok": False, "covered": True}}},
+                            {"results": {self.head: {
+                                "ok": False, "conflicts": ["f.txt"]}}}):
+            with self.subTest(check_state=check_state):
+                record, _ = self.own_red_tick(check_state, statuses=green)
+                self.assertNotIn("5", record["held"])
+
+    def test_a_kept_green_does_not_outweigh_a_rerun_that_went_red(self):
+        state = os.path.join(self.tmp.name, "state")
+        os.makedirs(state)
+        m.save_greens(state, {self.head: "success",
+                              self.approved: "success"})
+        record, _ = self.own_red_tick(self.own_red())
+        self.assertIn("5", record["held"])
+
+    def test_a_hand_back_kept_with_the_reason_as_it_was_is_released(self):
+        # Said before #936, and still waiting for a green rerun.
+        said = {"5": {"head": self.head, "at": "2026-10-07T11:00:00Z",
+                      "reason": "vm/build-and-test is red on its own head, "
+                                "and no approved commit is green"}}
+        self.assertEqual(m.clear_green_reruns(said, [self.item()], {
+            "results": {self.head: {
+                "ok": True, "finished": "2026-10-07T12:00:00Z"}}},
+            lambda line: None), [5])
+
     def test_pending_or_no_run_of_its_own_is_not_handed_back(self):
         for check_state in ({}, {"results": {self.head: {
                 "ok": False, "covered": True, "failed": ["test"]}}}, {
@@ -5559,6 +5606,22 @@ class TickAhead(RepoCase):
                            % "vm/build-and-test")])
         self.assertNotIn("6", record.get("train_waits") or {})
 
+    def test_a_member_whose_own_head_goes_red_leaves_its_train(self):
+        # agent-forge #936: aboard, it needs no green of its own, but a
+        # red still holds it.
+        self.unproven(False)
+        six = self.prs[1]["headRefOid"]
+        record, _ = self.tick(
+            self.prs, conclusions=(None,), live=True, minutes=1,
+            extra=self.pending, check_state={"results": {six: {
+                "ok": False, "failed": ["test"]}}})
+        self.assertEqual(record["trains"], [[5]])
+        self.assertEqual(sorted(record["held"]), ["6"])
+        self.assertEqual([(d["action"], d["reason"]) for d in
+                          record["decisions"] if d["pr"] == 6],
+                         [("HAND-BACK", m.OWN_RED_REASON
+                           % "vm/build-and-test")])
+
     def test_one_red_before_the_merger_updated_it_does_not_board(self):
         # agent-forge #502: a head red on its own whose author's commit
         # the Merger then brought up to date lost its red, boarded a
@@ -6473,22 +6536,88 @@ class TickAhead(RepoCase):
             self.repo.main_tip()))
 
     def test_a_suspect_whose_own_head_turns_red_goes_at_once(self):
+        self.suspect_turns_red({"batch": 2})
+
+    def test_the_search_hands_it_back_with_own_head_green_too(self):
+        # agent-forge #936: a red head is held, but a suspect is left to
+        # the search, which this ends.
+        self.suspect_turns_red({"batch": 2}, own_head_green=True)
+
+    def test_a_red_suspect_does_not_merge_on_its_green_prefix(self):
+        # agent-forge #936: both results came between two ticks, and the
+        # prefix merged before the search looked at the suspect's head.
+        m.configure(project(own_head_green=True, test_ahead={
+            "batch": 2, "trains": "live", "train_merge": True}))
+        prs = [self.item(), self.other_pr()]
+        green = {SLUG + "/commits/" + sha: [status()] for sha in (
+            self.approved, prs[1]["headRefOid"])}
+        self.tick(prs, conclusions=(None,), live=True, extra=green)
+        one, top = self.ahead_json()["entries"]
+        red = {"results": {top["sha"]: {"tree": top["tree"], "ok": False}}}
+        self.tick(prs, conclusions=(None,), live=True, extra=green,
+                  minutes=1, check_state=red)
+        self.assertTrue(os.path.exists(os.path.join(self.state,
+                                                    m.SUSPECTS_FILE)))
+        red["results"][one["sha"]] = {"tree": one["tree"], "ok": True}
+        red["results"][self.head] = {"pr": 5, "ok": False,
+                                     "failed": ["vet"]}
+        record, lines = self.tick(prs, conclusions=(None,), live=True,
+                                  minutes=2, extra=green, check_state=red)
+        self.assertFalse([l for l in lines if l.startswith("TRAIN-MERGE")],
+                         lines)
+        self.assertEqual([(d["pr"], d["suspect"], d["result"])
+                          for d in record["decisions"]
+                          if d["action"] == "HAND-BACK"], [(5, True, "done")])
+        self.assertNotIn("MERGE", [d["action"] for d in record["decisions"]
+                                   if d["pr"] == 5])
+        self.assertTrue(any(l.startswith("SUSPECT-RED #5: ")
+                            for l in lines), lines)
+        self.assertFalse(os.path.exists(os.path.join(self.state,
+                                                     m.SUSPECTS_FILE)))
+
+    def test_without_the_search_hand_back_a_red_suspect_is_held(self):
+        self.addCleanup(m.configure, project())
+        m.configure(project(own_head_green=True, test_ahead={
+            "batch": 2, "trains": "live", "hand_back_red_suspect": False}))
+        prs = [self.item(), self.other_pr()]
+        green = {SLUG + "/commits/" + sha: [status()] for sha in (
+            self.approved, prs[1]["headRefOid"])}
+        self.tick(prs, conclusions=(None,), live=True, extra=green)
+        top = self.ahead_json()["entries"][1]
+        red = {"results": {top["sha"]: {"tree": top["tree"], "ok": False}}}
+        self.tick(prs, conclusions=(None,), live=True, extra=green,
+                  minutes=1, check_state=red)
+        self.assertTrue(os.path.exists(os.path.join(self.state,
+                                                    m.SUSPECTS_FILE)))
+        red["results"][prs[1]["headRefOid"]] = {"pr": 6, "ok": False,
+                                                "failed": ["vet"]}
+        record, lines = self.tick(prs, conclusions=(None,), live=True,
+                                  minutes=2, extra=green, check_state=red)
+        self.assertIn("6", record["held"])
+        self.assertTrue(any(l.startswith("OWN-RED #6: ") for l in lines),
+                        lines)
+
+    def suspect_turns_red(self, ahead, **kw):
         # agent-forge #596: one project, 2026-11-25, a suspect's own head
         # check was red at 10:45Z while the search still ran the prefixes
         # before it at 11:00Z.
-        m.configure(project(test_ahead={"batch": 2}))
+        m.configure(project(test_ahead=ahead, **kw))
         prs = [self.item(), self.other_pr()]
-        self.tick(prs, conclusions=(None,), live=True)
+        # Each approved commit is green; #5's present head is pending.
+        green = {SLUG + "/commits/" + sha: [status()] for sha in (
+            self.approved, prs[1]["headRefOid"])} if kw else None
+        self.tick(prs, conclusions=(None,), live=True, extra=green)
         top = self.ahead_json()["entries"][1]
         red = {"results": {top["sha"]: {"tree": top["tree"], "ok": False}}}
-        self.tick(prs, conclusions=(None,), live=True, check_state=red)
+        self.tick(prs, conclusions=(None,), live=True, extra=green,
+                  check_state=red)
         self.assertTrue(os.path.exists(os.path.join(self.state,
                                                     m.SUSPECTS_FILE)))
         # #6's own head goes red; #5's prefix has no verdict yet.
         six = prs[1]["headRefOid"]
         red["results"][six] = {"pr": 6, "ok": False, "failed": ["vet"]}
         record, lines = self.tick(prs, conclusions=(None,), live=True,
-                                  minutes=1, check_state=red)
+                                  minutes=1, extra=green, check_state=red)
         self.assertIn("SUSPECTS #5..#6: #6's own head is red; the search "
                       "ends", lines)
         self.assertIn("SUSPECT-RED #6: red on its own at %s; handed back, "
@@ -10126,6 +10255,51 @@ class Stacks(RepoCase):
         self.state = os.path.join(self.tmp.name, "without")
         record, _ = self.own_green_tick(False)
         self.assertEqual(record["ahead"], [5, 6])
+
+    def test_a_layer_red_on_its_own_head_does_not_board(self):
+        # agent-forge #936: a layer, approved at a green commit, was
+        # restacked, and its new head went red. It boarded behind its
+        # base, and merged on the train's green: only those that board
+        # themselves were asked whether they were red.
+        red = {"results": {self.upper: {"ok": False, "failed": ["test"]}}}
+        # Main moves on, so #5 isn't merged on its own at once.
+        self.advance_main("n.txt")
+        for need in (True, False):
+            with self.subTest(layers_need_own_green=need):
+                self.state = os.path.join(self.tmp.name, "red%s" % need)
+                os.makedirs(self.state)
+                m.save_greens(self.state, {self.upper: "success"})
+                # Nothing red: it boards, on its green or without one.
+                record, _ = self.own_green_tick(need)
+                self.assertEqual(record["ahead"], [5, 6])
+                record, lines = self.own_green_tick(need, minutes=1,
+                                                    check_state=red)
+                self.assertEqual(record["ahead"], [5])
+                self.assertEqual(
+                    [(d["action"], d["to"], d["reason"], d["result"])
+                     for d in record["decisions"] if d["pr"] == 6],
+                    [("HAND-BACK", "author", m.OWN_RED_REASON
+                      % "vm/build-and-test", "done")])
+                self.assertTrue(any(l.startswith("OWN-RED #6: ")
+                                    for l in lines), lines)
+                # Told once, and kept out.
+                record, lines = self.own_green_tick(need, minutes=2,
+                                                    check_state=red)
+                self.assertEqual(record["ahead"], [5])
+                self.assertFalse([l for l in lines
+                                  if l.startswith("OWN-RED")])
+
+    def test_a_red_layer_does_not_merge_with_its_green_train(self):
+        self.advance_main("n.txt")
+        self.own_green_tick(False, train_merge=True)
+        top = m.load_json(os.path.join(self.state, m.AHEAD_FILE),
+                          None)["entries"][1]
+        record, _ = self.own_green_tick(
+            False, minutes=1, train_merge=True, check_state={"results": {
+                top["sha"]: {"tree": top["tree"], "ok": True},
+                self.upper: {"ok": False, "failed": ["test"]}}})
+        self.assertNotIn((6, "MERGE"), [(d["pr"], d["action"])
+                                        for d in record["decisions"]])
 
     def test_its_train_merges_as_one_on_the_tops_green(self):
         # Main moves on, so #5 isn't merged on its own at once.

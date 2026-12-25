@@ -487,7 +487,7 @@ trains. `forge-config check` checks what applies, defaults included.
 | `bypass_search` | `false` | With `trains: "live"`, `train_merge` and `hand_back_red_suspect` ([designs/0060](designs/0060-a-train-of-non-suspects-runs-during-a-search.md)): whether, while a red train's suspects are searched, one train of the boarding pull requests that are neither suspects nor stacked on one is cut on the default branch's tip (`TRAIN-BYPASS: #a #b`, ahead.json's `bypass`), run in a slot the search's own runs leave free, and merged as a train once green. The search stays on its base meanwhile (`SEARCH-KEPT`); a green prefix it finds there no longer merges, so the search ends once nothing is left to find, the one found red is handed back, and the kept trains are cut again on the new tip, where the green ones run once more. |
 | `urgent_spare` | `false` | With `trains: "live"` ([designs/0070](designs/0070-an-urgent-pull-request-rides-a-spare-train.md)): whether an urgent pull request that waits because every train is full ("every train is full", or no room in a train) rides a spare train rather than waiting for a train to land and then a whole run of its own. The spare is cut on the last train's top, so its tree holds every train ahead; it takes the urgent pull requests waiting so, their stacks with them, in the queue's order (those that rode it last tick first). No train is cut again for it, and it doesn't count in `batches`. It is the last `later` batch in `ahead.json`, marked `"spare": true`, and the tick record says `"spare": true`, its `trains`' last being the spare; the Merger logs `TRAIN-SPARE n: #a #b` when it changes. Like any train it merges once its top is green and every train ahead has merged (a green top folds the trains ahead into it, as a later train's does), a red train ahead spends it, and when a train ahead lands it is kept as an ordinary train. The build check runs its top only in a free full slot: after every other top, when no head wants the slot, never in one `train_slots` keeps (it counts as a head's run against them while it runs), never first under `later_first`, and stopping nothing (`STARTED-SPARE`, and `SPARE-WAITS` saying why when it gets no slot; [forge-pr-check](tools/forge-pr-check.md)). [forge-flow](tools/forge-flow.md) draws it last among the trains now, as the spare train. |
 | `suspects_own_first` | `false` | With `hand_back_red_suspect` ([designs/0073](designs/0073-a-red-trains-suspects-own-heads-run-early.md)): whether `forge-pr-check` runs each red train's suspect's own head early, while the search runs, so that the Merger can hand back a suspect red on its own (agent-forge #596) before the search's prefixes reach it. It reads the Merger's `suspects.json` (one not written in the last ten minutes gives no suspects) and takes each suspect at the head the search holds. A head only `covered` by a batch has its cover moved aside (`covers` in its state) and is queued for a run of its own, posting no pending, so its green cover stands until its own verdict replaces it; it gets the cover back, and leaves the queue, if it stops being a suspect before its run starts. Logged `SUSPECT-OWN #N <sha>: a red train's suspect, queued for its own run`. Among approved heads (`checks.approved_first`) a suspect's head goes right after the Merger's own pull request's and before the Merger's other predictions, several in the search's order. It takes an ordinary head's slot, never one `train_slots` keeps, stops nothing, and runs on the tier any head runs on (quick, with `checks.quick`). The Merger is unchanged: a green run changes nothing, a red one is handed back as `hand_back_red_suspect` says ([forge-pr-check](tools/forge-pr-check.md)). |
-| `own_green_to_board` | `true` | With `merge.own_head_green` and `trains: "live"`: whether a pull request needs its own `checks.context` green to board a train (amendment of 2026-11-12, ninth). `false`: one held only for its own green (pending or absent, not red), at its approved commit or that one brought up to date, is tried for a train too, after the candidates, and its train's top tests it; once aboard it is a candidate while its head is the one it boarded with, or that one brought up to date. Its gated instances, hand-backs, approval and code owners still apply, and a red train is searched as any. For a build check whose queue of own runs is long: on one project four approved pull requests waited an hour for their own runs while one train ran. |
+| `own_green_to_board` | `true` | With `merge.own_head_green` and `trains: "live"`: whether a pull request needs its own `checks.context` green to board a train (amendment of 2026-11-12, ninth). `false`: one held only for its own green (pending or absent, not red), at its approved commit or that one brought up to date, is tried for a train too, after the candidates, and its train's top tests it; once aboard it is a candidate while its head is the one it boarded with, or that one brought up to date, and its own run isn't red ([`merge.own_head_green`](#mergeown_head_green)). Its gated instances, hand-backs, approval and code owners still apply, and a red train is searched as any. For a build check whose queue of own runs is long: on one project four approved pull requests waited an hour for their own runs while one train ran. |
 | `train_slots` | `0` | How many of the build check's slots (`checks.slots`) only the Merger's predictions, its train tops, may use (amendment of 2026-11-12). The pull requests' own heads and the default branch's runs share the rest: one starts only while fewer than `slots` - `train_slots` of them are running, and a prediction running in any slot counts against `train_slots`. No more slots are kept than there are predictions running or waiting to start (second amendment of 2026-11-12): a slot is never kept for a train that doesn't exist. A prediction may still use any free slot, and goes in a kept slot even while the Merger's own head waits (that head couldn't have it). Running checks are never stopped for it. Logged `RESERVED: k free slots kept for the Merger's predictions ...` when a head waits for want of a slot. At least `0` and less than `checks.slots`. |
 | `later_first` | `0` | How many later batches' tops (`batches`) go before an ordinary waiting head (designs/0035, amendment of 2026-11-11). With `0`, a later top runs only in a slot no ordinary head wants, so on a host whose slots are always full no batch's top starts until the one before it has merged, and the merge rate is one batch per run. With `1`, the next batch's top takes the next free slot once the batch's own top is running or green, so the two overlap. The rules that put a head first (the Merger's own pull request, `labels.urgent`, `checks.first_authors`, `max_wait_minutes`, the default branch's run) still win, and `spare_slots_only` still keeps every prediction behind every head. A later top whose batch before it goes red was run for nothing. At least `0`. |
 | `wait_runs` | `6` | The limit on a pull request's 90th-percentile wait, in runs, under which `forge-merger --batch-report` picks the best batch size ([designs/0035](designs/0035-batches-take-stacks-run-side-by-side-and-size-themselves.md) part 3; [The batch report](tools/forge-merger.md#the-batch-report)). Only the report reads it: the Merger's own batch size is still `batch`. At least 1. |
@@ -1257,7 +1257,8 @@ the head, as branch protection does.
 A pull request is a candidate, to merge or to join a batch, a train
 or a prediction (or a stack's layer to board with the layer below),
 only once `checks.context` is green on the commit its approval names
-or on its head. While it is pending, red or absent on both, the pull
+or on its head, and only while the head's own run isn't red. While it
+is pending, red or absent on both, the pull
 request is held, with the reason, and the queue moves past it. A head
 the Merger made by merging the default branch into an approved one is
 judged by the approved commit, and by the commit before each merge of
@@ -1275,17 +1276,33 @@ before it has run, so agents can push without running the whole
 check locally. On by default; `false` judges eligibility by the
 approval alone, as before.
 
-Held so, a pull request whose head's own run is red (the build check's
-verdict on it, not a batch's cover, nor a red from a conflict with the
-default branch; not while the default branch is red, nor for an urgent
-one) can't turn green by waiting, so it is handed back to its author,
-once per approval and head, with the failed steps: push a fix, or
-merge the default branch if it was red because that moved on. Its
-`held` reason says it is red and handed back, and the tick logs
-`OWN-RED #<pr>` (agent-forge #807). A green run of the same head
-finished after the hand-back releases it, as for any red hand-back
-(`HAND-BACK-CLEARED`). Before, it was held as a pending
-check is, and only the Merger's log said so.
+**A head whose own run is red is held whatever an earlier commit
+says** (agent-forge #936): a green on the approved commit stands in
+for a head whose check is pending or absent, never for a red one. It
+can't turn green by waiting, so it is handed back to its author, once
+per approval and head, with the failed steps: push a fix, or merge the
+default branch if it was red because that moved on. Its `held` reason
+says it is red and handed back, and the tick logs `OWN-RED #<pr>`
+(agent-forge #807). A green run of the same head finished after the
+hand-back releases it, as for any red hand-back
+(`HAND-BACK-CLEARED`).
+
+- **What counts as red** is the build check's own verdict on the
+  head, as its state on the Merger's host has it. A batch's cover
+  doesn't count, nor a red from a conflict with the default branch.
+  Nothing counts while the default branch is red, nor for an urgent
+  pull request.
+- **A stack's layer** (`merge.test_ahead.stacks`), and one queued
+  behind its blockers (`blocked_by`), is held and handed back the same
+  way once its red is all that keeps it from boarding. That is so with
+  `layers_need_own_green` `false` too.
+- **A member of a train** whose head goes red leaves it, also with
+  `own_green_to_board` or `layers_need_own_green` `false`, where a
+  head that boarded needs no green of its own. The trains are cut
+  again without it.
+- **A suspect of a red train's search** is left to the search, which
+  hands it back and ends (`hand_back_red_suspect`). It doesn't merge
+  with its part of the train, even if that part is green.
 
 ### `merge.ci_never_started`
 

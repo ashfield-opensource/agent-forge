@@ -152,6 +152,29 @@ class BlockedTick(tfm.RepoCase):
         self.assertEqual([e["pr"] for e in self.ahead()["entries"]], [5, 6])
         self.assertEqual([d["pr"] for d in record["decisions"]], [5])
 
+    def test_one_red_on_its_own_head_stays_out_and_is_handed_back(self):
+        # agent-forge #936: whatever an earlier commit says, or an
+        # earlier run of the same one (greens.json).
+        m.configure(tfm.project(own_head_green=True, test_ahead={
+            "batch": 2, "blocked_by": True}))
+        six = self.blocked()
+        green = {tfm.SLUG + "/commits/" + sha: [tfm.status()]
+                 for sha in (self.approved, six["headRefOid"])}
+        red = {"results": {six["headRefOid"]: {"ok": False,
+                                               "failed": ["test"]}}}
+        for minutes, state, ahead in ((0, None, [5, 6]), (1, red, [5])):
+            record, lines = self.tick(
+                [self.item(), six], conclusions=(None,), live=True,
+                extra=green, minutes=minutes, check_state=state)
+            self.assertEqual([e["pr"] for e in self.ahead()["entries"]],
+                             ahead)
+        self.assertEqual([(d["action"], d["to"], d["reason"], d["result"])
+                          for d in record["decisions"] if d["pr"] == 6],
+                         [("HAND-BACK", "author", m.OWN_RED_REASON
+                           % "vm/build-and-test", "done")])
+        self.assertTrue(any(l.startswith("OWN-RED #6: ") for l in lines),
+                        lines)
+
     def test_in_a_train_too(self):
         record = self.run_tick({"batch": 2, "batches": 1, "trains": "live",
                                 "blocked_by": True})
