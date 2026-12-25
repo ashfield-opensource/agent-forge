@@ -374,6 +374,13 @@ it reaches it.
   was spent, for forge-pr-check's `STOPPED-SPENT` line.
   `"dry-run"` only logs the trains it would cut (`TRAIN-DRY`,
   `trains-dry.json`).
+* **Trains refused for a review** (agent-forge #928): with
+  `merge.test_ahead.train_merge`, where the default branch requires an
+  approving review, GitHub refuses the train's own pull request. The
+  refusal is remembered in `train-review-required.json`
+  (`TRAIN-REVIEW`), each agent of `merge.stall_alert.tell` is messaged
+  once (`TRAIN-REVIEW-TOLD`), and no train is tried for a day
+  (`TRAIN-SKIP`). Turn `train_merge` off there.
 * **Trains an instance checks** (a gated instance's `tier: "train"`,
   [designs/0057](../designs/0057-a-second-instance-checks-trains-not-heads.md)):
   each train with a member in that instance's scope has

@@ -1426,6 +1426,122 @@ class TrainCodeOwnedRefused(TrainSetup):
         self.assertTrue(self.lines[-1].startswith("TRAIN-SKIP"), self.lines)
 
 
+class TrainReviewRequired(TrainSetup):
+    """agent-forge #928: a train GitHub refuses for want of an approving
+    review is remembered, so no train is tried for a day."""
+
+    REFUSED = ("\n{\"message\":\"At least 1 approving review is required by "
+               "reviewers with write access.\",\"documentation_url\":"
+               "\"https://x\",\"status\":\"405\"}")
+    SAYS = "At least 1 approving review is required by reviewers with " \
+        "write access."
+
+    def setUp(self):
+        super().setUp()
+        self.state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.state)
+        self.path = os.path.join(self.state, m.TRAIN_REVIEW_FILE)
+
+    def at(self, hours, why=None, merged=True):
+        self.lines.clear()
+        self.github = FakeGitHub(
+            {SLUG + "/pulls/": {"merged": merged}},
+            lambda method, path: why if path.endswith("/merge") else None)
+        return m.train_merge(
+            self.repo.path, self.state, self.entries, self.queue, self.tip,
+            self.check, self.github, self.git, lambda s: None,
+            self.lines.append,
+            when=m.parse_time(T0) + datetime.timedelta(hours=hours))
+
+    def test_it_is_said_on_one_line_and_not_tried_for_a_day(self):
+        self.assertEqual(self.at(0, self.REFUSED), ([], [5, 6]))
+        self.assertEqual(self.lines[0], (
+            "TRAIN-MERGE #5..#6: GitHub refused to merge #900: %s; each "
+            "member merges on its own" % self.SAYS))
+        self.assertIn("TRAIN-REVIEW #5..#6: ", self.lines[1])
+        self.assertIn("merge.test_ahead.train_merge", self.lines[1])
+        self.assertEqual(len(self.lines), 2)
+        for hours in (0, 1, 23.9):
+            self.assertEqual(self.at(hours), ([], [5, 6]))
+            self.assertEqual(self.github.writes, [])
+            self.assertEqual(len(self.lines), 1)
+            self.assertTrue(self.lines[0].startswith("TRAIN-SKIP #5..#6: "))
+
+    def test_a_day_later_one_is_tried_and_a_merge_forgets_it(self):
+        self.at(0, self.REFUSED)
+        self.at(24, self.REFUSED)
+        self.assertTrue(self.github.writes)
+        self.assertEqual(self.at(47), ([], [5, 6]))
+        self.assertEqual(self.github.writes, [])
+        self.assertEqual(self.at(48), ([5, 6], []))
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(self.at(49), ([5, 6], []))
+
+    def test_a_clock_put_back_does_not_hold_trains_for_longer(self):
+        self.at(48, self.REFUSED)
+        self.assertEqual(self.at(0), ([5, 6], []))
+
+    def test_other_refusals_are_not_remembered(self):
+        for why in ("Waiting on code owner review from @owner",
+                    "Required status check \"x\" is expected.",
+                    "gh: Server Error (HTTP 502)"):
+            self.assertEqual(self.at(0, why), ([], [5, 6]))
+            self.assertEqual(len(self.lines), 1)
+            self.assertFalse(os.path.exists(self.path))
+
+    def test_any_refused_write_is_said_on_one_line(self):
+        self.assertEqual(self.merge(refuse="\nno\nway"), ([], [5, 6]))
+        self.assertEqual(len(self.lines), 1)
+        self.assertTrue(self.lines[0].endswith(
+            ": no way; each member merges on its own"), self.lines)
+
+    def test_a_ruleset_s_wording_counts_too(self):
+        self.at(0, "gh: Repository rule violations found\n\nAt least 1 "
+                "approving review is required by reviewers with write "
+                "access. (HTTP 405)")
+        self.assertTrue(os.path.exists(self.path))
+        self.assertNotIn("\n", "".join(self.lines))
+
+    def test_the_reason_is_said_once(self):
+        self.assertEqual(m.refusal_text(self.REFUSED), self.SAYS)
+        self.assertEqual(m.refusal_text(
+            "gh: %s (HTTP 405)%s" % (self.SAYS, self.REFUSED)),
+            "gh: %s (HTTP 405)" % self.SAYS)
+        self.assertEqual(m.refusal_text("cut {\"mess\nage"),
+                         "cut {\"mess age")
+        self.assertEqual(m.refusal_text(None), "")
+
+    def tell(self, problem=None):
+        sent = []
+
+        def send(name, text):
+            sent.append((name, text))
+            return problem
+        with mock.patch.object(m, "STALL_TELL", ("LeadDev", "Reviewer")):
+            m.tell_train_review(self.state, send, self.lines.append)
+        return sent
+
+    def test_the_agents_are_told_once(self):
+        self.assertEqual(self.tell(), [])
+        self.at(0, self.REFUSED)
+        self.assertEqual(len(self.tell("relay down")), 2)
+        sent = self.tell()
+        self.assertEqual([name for name, _ in sent], ["LeadDev", "Reviewer"])
+        for part in (self.SAYS, "example/widget",
+                     "merge.test_ahead.train_merge"):
+            self.assertIn(part, sent[0][1])
+        self.assertEqual(self.tell(), [])
+        self.at(24, self.REFUSED)
+        self.assertEqual(self.tell(), [])
+
+    def test_a_merge_lets_it_be_told_again(self):
+        self.at(0, self.REFUSED)
+        self.tell()
+        self.at(24)
+        self.at(25, self.REFUSED)
+        self.assertEqual(len(self.tell()), 2)
+
+
 class OwnerReviewRequired(unittest.TestCase):
     """agent-forge #472: whether a train with a code-owned member needs
     the owner's review on its own pull request."""
@@ -14505,7 +14621,8 @@ class TrainUncleared(RepoCase):
                          [p["number"] for p in prs])
         return self.green_tick(prs, entries[-1], rules)
 
-    def green_tick(self, prs, top, rules=(), minutes=1, results=None):
+    def green_tick(self, prs, top, rules=(), minutes=1, results=None,
+                   **more):
         """A live tick with `top` green: as `land`."""
         origin = self.repo.origin
 
@@ -14522,7 +14639,7 @@ class TrainUncleared(RepoCase):
                     top["sha"]: {"tree": top["tree"], "ok": True}})},
                 extra=dict({SLUG + "/pulls/%d" % p["number"]:
                             {"merged": True} for p in prs},
-                           **{self.RULES: list(rules)}))
+                           **{self.RULES: list(rules)}), **more)
         return [d["pr"] for d in record["decisions"]
                 if d["action"] == "MERGE"], lines
 
@@ -14544,6 +14661,33 @@ class TrainUncleared(RepoCase):
         run_git(self.repo.path, "push", "-q", "origin", top + ":main")
         record, _ = self.tick([item], live=True, minutes=2)
         return record["held"]
+
+    def test_a_tick_tells_of_a_train_refused_for_a_review(self):
+        # agent-forge #928, in whole ticks.
+        self.owners()
+        prs = [self.revert(self.OWNER),
+               self.member(7, "origin/main", [("c.txt", "c\n")])]
+        self.tick(prs, conclusions=(None,), live=True)
+        top, sent = self.ahead_json()["entries"][-1], []
+
+        def tick(minutes):
+            with mock.patch.object(m, "STALL_TELL", ("LeadDev",)):
+                return self.green_tick(
+                    prs, top, minutes=minutes,
+                    refuse=lambda method, path: TrainReviewRequired.SAYS
+                    if path.endswith("/merge") else None,
+                    send=lambda name, text: sent.append(name))[1]
+        lines = tick(1)
+        self.assertEqual(sent, ["LeadDev"])
+        self.assertIn("TRAIN-REVIEW-TOLD LeadDev", lines)
+        self.assertEqual(m.load_json(os.path.join(
+            self.state, m.TRAIN_REVIEW_FILE), {}), {
+                "at": "2026-10-07T12:01:00Z", "told": ["LeadDev"],
+                "why": TrainReviewRequired.SAYS})
+        tick(2)
+        self.assertEqual(sent, ["LeadDev"])
+        self.assertFalse(any(w[1].endswith("/pulls")
+                             for w in self.github.writes))
 
     def test_a_member_that_needs_an_owner_there_is_left_out(self):
         # No ruleset asks for the owner's review, and the state directory
