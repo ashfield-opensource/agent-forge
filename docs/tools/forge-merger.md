@@ -231,7 +231,9 @@ For the first candidate it can act on, a tick decides one action:
   merged layer below. A `forge-` tool runs from the installation,
   anything else from the cron checkout, so a pull request can't change
   the rule it is judged by. A tool that exits 3 refuses only for now:
-  it is asked again 5 minutes later.
+  it is asked again 5 minutes later. The members of a train that merges
+  as one (`train_merge`) are asked about too, just before it merges;
+  see [Trains](#test-ahead-batches-and-trains).
 
 A tick makes at most one update or merge. A run whose tick merged, or
 retargeted a stack's layer, ticks again at once, up to 10 ticks, so the
@@ -372,6 +374,12 @@ it reaches it.
   `TOLD-RELEASED` note when it was told it had boarded. ahead.json's
   `spent_tops` says, for an hour, why each top it no longer predicts
   was spent, for forge-pr-check's `STOPPED-SPENT` line.
+  Before a train merges as one (`merge.test_ahead.train_merge`), the
+  `merge.gate` tools are asked about every member, with `{base}` the
+  commit it lands on: the default branch's tip for the first, and for
+  the others a local commit, not on GitHub, with the members below
+  merged. The first one refused is handed back, and those below it merge
+  on the top's green (`TRAIN-GATE #a..#b: #n <tool> exited 1: ...`).
   `"dry-run"` only logs the trains it would cut (`TRAIN-DRY`,
   `trains-dry.json`).
 * **Trains refused for a review** (agent-forge #928): with

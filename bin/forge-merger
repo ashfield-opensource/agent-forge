@@ -762,8 +762,11 @@ predicted from, a chain of merge commits, one per member with its head
 as a parent and the tree its prediction tested, is pushed to
 `train_branch` + `<first>-<last>`, given `checks.context`'s green, and
 merged by one pull request as a merge commit pinned to its top
-(`TRAIN-MERGE`). GitHub then marks each member merged; any it doesn't,
-and any train it refuses, merge one at a time as before. Where it
+(`TRAIN-MERGE`). Every member's `merge.gate` tools are asked first, on
+the commit it lands on; the first refused is handed back, and those
+below it merge without it (`TRAIN-GATE`).
+GitHub then marks each member merged; any it doesn't, and any train it
+refuses, merge one at a time as before. Where it
 refuses one because the default branch wants an approving review, none
 is tried for a day (`TRAIN-REVIEW`, then `TRAIN-SKIP`), and the agents
 `merge.stall_alert` names are told once (agent-forge #928). A member of
@@ -9651,6 +9654,90 @@ def uncleared_in_train(repo, entries, queue, main_tip, run=sh,
     return None
 
 
+def landing(repo, main_tip, entries, prs, run=sh):
+    """A local commit of the tree `entries`, the members of a train below
+    another, leave: `main_tip` itself when there are none. Its parents
+    are `main_tip` and each one's head, so what a member's head adds to
+    it is the member's own, and a stack's layer isn't judged for the
+    layers below it. None when git fails."""
+    if not entries:
+        return main_tip
+    if RESOLVE_IDENTITY is None:
+        return None
+    name, email = RESOLVE_IDENTITY
+    env = dict(os.environ, GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
+               GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
+    parents = []
+    for sha in [main_tip] + [e["head"] for e in entries]:
+        parents += ["-p", sha]
+    for e in entries:
+        have_head(repo, prs[e["pr"]], run)
+    made = run(["git", "-C", repo, "commit-tree", "--no-gpg-sign",
+                entries[-1]["tree"]] + parents
+               + ["-m", "The train up to #%d" % entries[-1]["pr"]], env=env)
+    sha = (made.stdout or "").strip()
+    return sha if made.returncode == 0 and len(sha) == 40 else None
+
+
+def gate_refusal(repo, pr, base, env, run=sh, below=None):
+    """(problem, retry) of the first `merge.gate` tool that refuses `pr`
+    on `base`, asked now, or None. `below` as `gate_args` takes it."""
+    have_head(repo, pr, run)
+    for argv in GATE:
+        problem, retry = gate_problem(
+            gate_args(argv, repo, pr["number"], base, pr["headRefOid"],
+                      below, pr.get("title") or ""), env, repo, run)
+        if problem:
+            return problem, retry
+    return None
+
+
+def gate_stands(repo, pr, approval, said, base, env, run=sh, restacks=None,
+                when=None):
+    """What a hand-back says when a `merge.gate` tool refused `pr` at the
+    head, approval and description it has and does so still, else None.
+    One refused only for now isn't asked again before it is due."""
+    before = said.get(str(pr["number"]))
+    if not isinstance(before, dict) or "text" not in before \
+            or not handed_back(said, pr, approval, when):
+        return None
+    if before.get("retry"):
+        return {"reason": before["reason"], "text": before["text"],
+                "retry": True, "at": before.get("at"),
+                "result": "held for now"}
+    after = (restacks or {}).get(pr["number"])
+    found = gate_refusal(repo, pr, base, env, run,
+                         after[0] if after else None)
+    if not found:
+        return None
+    return dict({"reason": found[0], "text": description(pr)},
+                **({"retry": True, "at": iso(when or now_utc())}
+                   if found[1] else {}))
+
+
+def refused_in_train(repo, entries, queue, main_tip, env, run=sh,
+                     restacks=None):
+    """(place in `entries`, problem, retry) of the first member of a train
+    ready to merge that a `merge.gate` tool refuses, or None. The tools
+    are asked now, as for a pull request that merges on its own
+    (`decide`), not remembered from `checked_ahead`: an answer can change
+    while the head doesn't. Each member is judged on the commit it lands
+    on (`landing`). `problem` is None when git can't make that."""
+    if not GATE:
+        return None
+    prs = {pr["number"]: pr for pr in queue}
+    for k, entry in enumerate(entries):
+        base = landing(repo, main_tip, entries[:k], prs, run)
+        if base is None:
+            return k, None, False
+        after = (restacks or {}).get(entry["pr"])
+        found = gate_refusal(repo, prs[entry["pr"]], base, env, run,
+                             after[0] if after else None)
+        if found:
+            return (k,) + found
+    return None
+
+
 OWNER_REVIEW_FILE = "owner-review-required.json"
 
 
@@ -9787,7 +9874,7 @@ def train_message(entries, prs):
 
 def train_merge(repo, state_dir, entries, queue, main_tip, check_state,
                 github, run=sh, sleep=time.sleep, out=print, note=None,
-                main=None, tested_tree=None, when=None):
+                main=None, tested_tree=None, when=None, gated=None):
     """merge.test_ahead.train_merge (designs/0047, amendment of
     2026-11-11): merge a green train with one pull request. The chain
     of `train_commits` is pushed to TRAIN_BRANCH<first>-<last>, given
@@ -9810,7 +9897,10 @@ def train_merge(repo, state_dir, entries, queue, main_tip, check_state,
     when the train is the members below a left member (`left_ready`), is
     the old top's tree, whose green covers them. A refusal for want of
     an approving review is remembered from `when` (default now), and
-    no train is tried for a day (agent-forge #928)."""
+    no train is tried for a day (agent-forge #928). `gated(entries)`,
+    asked once nothing else keeps the train from being tried, cuts the
+    members back to those below the first a `merge.gate` tool refuses;
+    `note` is given `refused` when that leaves none."""
     when = when or now_utc()
     prs = {pr["number"]: pr for pr in queue}
     numbers = [e["pr"] for e in entries]
@@ -9841,6 +9931,17 @@ def train_merge(repo, state_dir, entries, queue, main_tip, check_state,
             "member merges on its own"
             % (span, ", ".join("#%d" % n for n in owned)))
         return [], numbers
+    if gated is not None:
+        kept = gated(entries)
+        if not kept:
+            if note is not None:
+                note["refused"] = True
+            return [], numbers
+        if len(kept) < len(entries):
+            tested_tree = tested_tree or entries[-1]["tree"]
+            entries = kept
+            numbers = [e["pr"] for e in entries]
+            span = "#%d..#%d" % (numbers[0], numbers[-1])
     top = train_commits(repo, main_tip, entries, prs, run)
     if top is None:
         return fail("git could not make the train's commits")
@@ -12701,6 +12802,39 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                             entries[k - 1]["pr"], entries[k]["pr"], why,
                             entries[0]["pr"], entries[k - 1]["pr"]))
         return entries[:k]
+    # Handed back this tick by `gated_train`: not judged again below.
+    refused = set()
+
+    def gated_train(entries):
+        """`entries` cut back to the members below the first that a
+        `merge.gate` tool refuses (`refused_in_train`), which is handed
+        back as `decide` would. They merge on the top's green."""
+        found = refused_in_train(repo, entries, members, main_tip,
+                                 github.env, run, restacks)
+        if not found:
+            return entries
+        k, problem, retry = found
+        number = entries[k]["pr"]
+        out("TRAIN-GATE #%d..#%d: #%d %s; %s" % (
+            entries[0]["pr"], entries[-1]["pr"], number,
+            "can't be judged: git could not make the commit it lands on"
+            if problem is None else problem.splitlines()[0],
+            "#%d..#%d merge without it" % (entries[0]["pr"],
+                                           entries[k - 1]["pr"])
+            if k else "none merges this tick"))
+        if problem is not None:
+            pr = next(p for p in members if p["number"] == number)
+            decision = {"action": "HAND-BACK", "to": "author",
+                        "reason": problem, "text": description(pr),
+                        "pr": number, "head": pr["headRefOid"],
+                        "gated": True}
+            if retry:
+                decision.update(retry=True, at=iso(when))
+            decision["result"] = carry_out(decision, approval_of(pr) or {},
+                                           github, said)
+            record["decisions"].append(decision)
+            refused.add(number)
+        return entries[:k]
     if TRAIN_MERGE and live and retarget is None and AHEAD_BATCH > 1:
         # Layers held as stacked are members too: without their own
         # greens (layers_need_own_green false), the train's top is what
@@ -12773,10 +12907,12 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             merged, _ = train_merge(repo, state_dir, entries, members,
                                     train_base, check_state, github, run,
                                     sleep, out, opened, main=main_tip,
-                                    tested_tree=tested_tree, when=when)
+                                    tested_tree=tested_tree, when=when,
+                                    gated=gated_train)
             # GitHub wouldn't take the train: its members merge one at
-            # a time this tick, updated as before.
-            train_failed = not merged
+            # a time this tick, updated as before. Not so when a gate
+            # refused its first: the train is cut again without it.
+            train_failed = not merged and not opened.get("refused")
             if merged:
                 trained = set(merged)
                 heads = {e["pr"]: e["head"] for e in entries}
@@ -12810,8 +12946,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 repo, state_dir, bypassing, members, main_tip, check_state,
                 github, run, sleep, out, opened,
                 tested_tree=ready[-1]["tree"]
-                if len(bypassing) < len(ready) else None, when=when)
-            train_failed = not merged
+                if len(bypassing) < len(ready) else None, when=when,
+                gated=gated_train)
+            train_failed = not merged and not opened.get("refused")
             if merged:
                 trained = set(merged)
                 heads = {e["pr"]: e["head"] for e in bypassing}
@@ -12873,6 +13010,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
     for at, pr in enumerate([] if retarget is not None or trained
                             else queue):
         approval = approvals[pr["number"]]
+        if pr["number"] in refused:
+            # Handed back above, with its train.
+            continue
         found_red = reds.get(str(pr["number"]))
         if suspect_rerun_pending(found_red):
             # agent-forge #684: run once more before the hand-back.
@@ -12896,6 +13036,21 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                           regenerated, when, restacks.get(pr["number"]),
                           listed)
         decision.update(pr=pr["number"], head=pr["headRefOid"])
+        if TRAIN_MERGE and decision["action"] in ("UPDATE", "WAIT") \
+                and not listed:
+            still = gate_stands(repo, pr, approval, said, main_tip,
+                                github.env, run, restacks, when)
+            if still:
+                # Refused by a gate at this head already. Left to wait
+                # for its own check, it would head the next train, be
+                # refused there and hold the others back again.
+                decision.pop("reason", None)
+                decision.update(still, action="HAND-BACK", to="author")
+                if live and not still.get("result"):
+                    decision["result"] = carry_out(decision, approval,
+                                                   github, said)
+                record["decisions"].append(decision)
+                continue
         if listed:
             decision["base"] = listed
         # The default branch's red neither holds nor updates one on a
