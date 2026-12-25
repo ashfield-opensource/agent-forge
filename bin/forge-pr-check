@@ -1027,6 +1027,15 @@ most once a day, and is closed once the step is back under (`CLOSED`).
 When most of at least three steps slow at once, one issue names the
 host instead. Nothing is held: the gate and the Merger don't see it.
 
+**With an instance's `alive`, its host is missed when it goes quiet**
+(designs/0078). After a posting tick that read the open pull requests,
+the instance posts a commit status, `<context>-alive`, at most every
+`every_minutes`, on a commit both hosts work out from the default
+branch and the date (`ALIVE`). The check with no `--instance` looks for
+it as often, and messages the agents in `tell` once the newest is over
+`quiet_minutes` old (`INSTANCE-QUIET`), and once when it is back
+(`INSTANCE-BACK`). No gate asks for that context.
+
 **A posting worker starts the next tick when it lets the lock go**,
 through `forge-cron-run`, so a head that arrived while it ran waits for
 that rather than for the next cron minute. A tick with nothing to do
@@ -1592,6 +1601,19 @@ WRITE_KINDS = ("issues", "pulls", "comments", "labels", "statuses",
                "reviews", "requested_reviewers", "assignees", "git",
                "refs", "commits", "trees", "blobs", "contents", "merges")
 WRITE_KINDS_NAMED = ("labels", "refs", "contents")
+# checks.instances.<name>.alive (designs/0078). An instance's own, one of
+# config.alive_instances; None when off, and for the first host's check.
+ALIVE = None
+# The first host's check's: every instance that leaves signs of life,
+# each with its poster's `login`. Empty for an instance.
+WATCHED = ()
+# In the instance's state directory: when it left its last sign.
+ALIVE_POSTED_NAME = "alive-posted.json"
+# In the first host's: what it last saw of each instance, and told.
+ALIVE_SEEN_NAME = "instance-alive.json"
+# A day's commit moves back and forth over this many first parents.
+ALIVE_COMMITS = 10
+DAY_S = 86400
 # checks.red_comment: say on a pull request why its head is red, with
 # the end of each failed step's output, for those who can't read
 # worker.log on the host.
@@ -1719,7 +1741,7 @@ def configure(project, instance=None):
     global LOWER_LAYERS_FIRST
     global QUICK_STOP_ON_RED
     global HELPERS, TOOLCHAIN, HOME_HOST, HELPER, POSTER_LOGIN, REFS_PREFIX
-    global WRITE_REFUSED_ALERT, WRITE_LOG
+    global WRITE_REFUSED_ALERT, WRITE_LOG, ALIVE, WATCHED
     INSTANCE = instance
     HELPER = None
     if instance is None:
@@ -1903,6 +1925,18 @@ def configure(project, instance=None):
         "retell": datetime.timedelta(minutes=alert.get(
             "retell_minutes", DEFAULT_WRITE_REFUSED_RETELL_MINUTES)),
     } if isinstance(alert, dict) else None
+    # designs/0078: an instance leaves its own signs; the first host's
+    # check watches every instance's.
+    signing = config.alive_instances(project.data)
+    ALIVE = next((one for one in signing if one["name"] == instance), None)
+    WATCHED = ()
+    if instance is None:
+        for one in signing:
+            try:
+                one["login"] = project.bot_login(one["poster"])
+            except (AttributeError, KeyError):
+                one["login"] = ""
+        WATCHED = tuple(signing)
     # The configuration refuses fresh without depends.
     FRESH_WAIT = datetime.timedelta(minutes=checks["fresh"].get(
         "wait_minutes", DEFAULT_FRESH_MINUTES)) if "fresh" in checks else None
@@ -5275,6 +5309,19 @@ class Refs:
             % (REPO_SLUG, sha, claiming.PAGE), None, self.call)
         return got if status == 200 and isinstance(got, list) else None
 
+    def sign(self, sha, context, text):
+        """Post a sign of life (designs/0078) on sha: None once GitHub
+        took it, else why not."""
+        tok = self.token()
+        if not tok:
+            return "could not mint %s's token" % POSTER
+        status, got = github.rest(
+            tok, "POST", "/repos/%s/statuses/%s" % (REPO_SLUG, sha),
+            {"state": "success", "context": context,
+             "description": text[:DESCRIPTION_MAX]}, self.call)
+        return None if status == 201 else "HTTP %s %s" % (
+            status, got.get("message", "") if isinstance(got, dict) else "")
+
     def read(self, host, name, known=None):
         """(commit, data, written) of `host`'s ref, (known, None, None)
         when it hasn't moved from `known`, or None when it can't be
@@ -5702,10 +5749,15 @@ def judge_record(sha, record, host, refs, checkout, run=sh):
     return ""
 
 
-def make_refs(project, call=None, timer=time.monotonic):
-    """A Refs whose token is POSTER's, minted in this process."""
+def make_refs(project, call=None, timer=time.monotonic, note=True):
+    """A Refs whose token is POSTER's, minted in this process. Without
+    `note` its writes aren't counted for checks.write_refused_alert: a
+    sign of life GitHub takes every few minutes would end every run of
+    refused writes before it was told."""
     held = {}
-    call = recording(call or github.api_call)  # agent-forge #707
+    call = call or github.api_call
+    if note:
+        call = recording(call)  # agent-forge #707
 
     def token():
         if held and timer() - held["at"] < TOKEN_REUSE_S:
@@ -6468,13 +6520,15 @@ def load_write_log(path):
 
 def save_write_log(path, log):
     """Written whole and renamed into place, as state.json is; an empty
-    record is no file."""
+    record is no file. The signs of life's records (designs/0078) are
+    kept by these two as well."""
     if not log:
         if os.path.exists(path):
             os.remove(path)
         return
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path),
-                               prefix=".write-refused.")
+    fd, tmp = tempfile.mkstemp(
+        dir=os.path.dirname(path),
+        prefix=".%s." % os.path.splitext(os.path.basename(path))[0])
     with os.fdopen(fd, "w") as handle:
         json.dump(log, handle, indent=1, sort_keys=True)
     os.replace(tmp, path)
@@ -6592,6 +6646,22 @@ def write_refused_text(streak, recovered=None):
                streak.get("message") or "no message"))
 
 
+def tell_each(tell, text, what, send, out):
+    """Message each agent in `tell` (send: (name, text) -> None when the
+    relay took it, else why not), log `what` with who took it, and
+    return whether anybody did."""
+    confirmed, problems = [], []
+    for name in tell:
+        problem = send(name, text)
+        if problem:
+            problems.append("%s: %s" % (name, problem))
+        else:
+            confirmed.append(name)
+    out("%s: %s%s" % (what, ",".join(confirmed) or "nobody",
+                      "; " + "; ".join(problems) if problems else ""))
+    return bool(confirmed)
+
+
 def tell_write_refused(state_dir, when, send, out):
     """checks.write_refused_alert (agent-forge #707), once per tick:
     when GitHub has refused the poster's writes for `after` with none
@@ -6609,16 +6679,7 @@ def tell_write_refused(state_dir, when, send, out):
     tell = WRITE_REFUSED_ALERT["tell"]
 
     def told(text, what):
-        confirmed, problems = [], []
-        for name in tell:
-            problem = send(name, text)
-            if problem:
-                problems.append("%s: %s" % (name, problem))
-            else:
-                confirmed.append(name)
-        out("%s: %s%s" % (what, ",".join(confirmed) or "nobody",
-                          "; " + "; ".join(problems) if problems else ""))
-        return bool(confirmed)
+        return tell_each(tell, text, what, send, out)
 
     with locks.locked(path + ".lock"):
         log = load_write_log(path)
@@ -6640,6 +6701,183 @@ def tell_write_refused(state_dir, when, send, out):
                             "WRITE-REFUSED-TOLD"):
                 streak["told"] = iso(when)
         save_write_log(path, log)
+
+
+def stamp_of(entry, key):
+    """The time under `key` in one of our own records, or None."""
+    try:
+        return parse(entry[key])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def due_again(last, minutes, when):
+    """Whether `minutes` have gone by since `last` (None: it never
+    was), by the clock's whole minutes: cron starts a tick a second or
+    two earlier or later in its minute, and one a second short would
+    otherwise wait a whole tick more. A `last` in the future, from a
+    clock since put right, is due."""
+    if last is None:
+        return True
+    gone = int(when.timestamp()) // 60 - int(last.timestamp()) // 60
+    return gone < 0 or gone >= minutes
+
+
+def day_commit(checkout, day, run=sh):
+    """The commit that carries the signs of life of `day`, days since
+    1970 in UTC (designs/0078), the same on every host: the default
+    branch's newest first-parent commit made before the day began, then
+    9 - (day mod 10) first parents further back, or the oldest there is.
+    It moves so that no commit collects GitHub's 1000 statuses for one
+    context. "" when no commit is that old, None when git can't say."""
+    got = run(["git", "-C", checkout, "rev-list", "--first-parent",
+               "--min-age=%d" % (day * DAY_S - 1), "-n",
+               str(ALIVE_COMMITS), "refs/remotes/origin/" + MAIN])
+    found = (got.stdout or "").split()
+    if got.returncode != 0:
+        return None
+    if not found:
+        return ""
+    back = ALIVE_COMMITS - 1 - day % ALIVE_COMMITS
+    return found[min(back, len(found) - 1)]
+
+
+def day_of(when):
+    return int(when.timestamp()) // DAY_S
+
+
+def leave_sign(state_dir, refs, checkout, when, run=sh, out=print):
+    """checks.instances.<name>.alive (designs/0078), after a posting
+    tick that read the open pull requests: post this instance's sign of
+    life, a commit status no gate asks for, unless the last one is less
+    than `every_minutes` old. One GitHub refuses is tried again on the
+    next tick."""
+    if ALIVE is None:
+        return
+    path = os.path.join(state_dir, ALIVE_POSTED_NAME)
+    if not due_again(stamp_of(load_write_log(path), "posted"),
+                     ALIVE["every"], when):
+        return
+    sha = day_commit(checkout, day_of(when), run)
+    if not sha:
+        out("ALIVE-FAILED: git names no commit of %s made before today"
+            % MAIN)
+        return
+    problem = refs.sign(sha, ALIVE["context"], "%s is being started"
+                        % (HOST or host_name()))
+    if problem:
+        out("ALIVE-FAILED: %s on %s: %s"
+            % (ALIVE["context"], sha[:10], problem))
+        return
+    save_write_log(path, {"posted": iso(when)})
+    out("ALIVE %s on %s" % (ALIVE["context"], sha[:10]))
+
+
+def newest_sign(statuses, context, login):
+    """When GitHub took the newest status in `context` that `login`
+    posted, among a commit's `statuses`, or None."""
+    times = [stamp_of(got, "created_at") for got in statuses
+             if isinstance(got, dict) and got.get("context") == context
+             and ((got.get("creator") or {}).get("login") or "").lower()
+             == login.lower()]
+    return max((at for at in times if at), default=None)
+
+
+def quiet_text(one, seen, since):
+    """The message that instance `one` (WATCHED) has gone quiet: its
+    last sign was at `seen`, or none was found since `since`."""
+    return ("Check instance %s (`%s`)%s has gone quiet: %s. Either that "
+            "host no longer starts `forge-pr-check --instance %s`, or it "
+            "can't read or write GitHub. Pull requests that need its check "
+            "wait until it is back. If the host is off on purpose, take "
+            "`alive` out of checks.instances.%s."
+            % (one["name"], one["context"][:-len(config.ALIVE_SUFFIX)],
+               " on " + one["host"] if one["host"] else "",
+               "its last sign of life was at %s" % iso(seen) if seen
+               else "no sign of life since the first look for one, at %s"
+               % iso(since), one["name"], one["name"]))
+
+
+def watch_signs(state_dir, refs, checkout, when, send, out, run=sh):
+    """checks.instances.<name>.alive (designs/0078), on the first host's
+    posting ticks: every `every_minutes`, find each instance's newest
+    sign of life, on today's or yesterday's commit or the last one seen
+    here, and message `tell` once it is over `quiet_minutes` old
+    (`INSTANCE-QUIET`), again every `retell_minutes`, and once when there
+    is a new one (`INSTANCE-BACK`). Nothing is concluded from a GitHub
+    or a git that can't be read, which is tried again on the next tick,
+    as is a message nobody took. A block that lost `alive` is
+    forgotten, so one that gets it back starts afresh."""
+    path = os.path.join(state_dir, ALIVE_SEEN_NAME)
+    if not WATCHED:
+        save_write_log(path, {})
+        return
+    had = load_write_log(path)
+    known = {one["name"]: dict(had[one["name"]]) if isinstance(
+        had.get(one["name"]), dict) else {} for one in WATCHED}
+    pages = {}
+
+    def statuses(day):
+        """That day's commit's; [] when no commit is that old, but None,
+        unread, when that day is today: no instance could sign yet."""
+        if day not in pages:
+            sha = day_commit(checkout, day, run)
+            pages[day] = refs.statuses(sha) if sha else (
+                [] if sha == "" and day != day_of(when) else None)
+        return pages[day]
+
+    try:
+        for one in WATCHED:
+            entry = known[one["name"]]
+            if not due_again(stamp_of(entry, "read"), one["every"], when):
+                continue
+            watch_one(one, entry, [statuses(day_of(when)),
+                                   statuses(day_of(when) - 1)],
+                      when, send, out)
+    finally:
+        save_write_log(path, known)
+
+
+def watch_one(one, entry, pages, when, send, out):
+    """watch_signs for instance `one`: judge the statuses in `pages`
+    (None: unread) and keep what was seen and told in `entry`."""
+    unread = any(page is None for page in pages)
+    seen = max((at for at in [stamp_of(entry, "seen")] + [
+        newest_sign(page or (), one["context"], one["login"])
+        for page in pages] if at), default=None)
+    if seen:
+        entry["seen"] = iso(seen)
+    if not unread:
+        entry.setdefault("since", iso(when))
+        entry["read"] = iso(when)
+    last = seen or stamp_of(entry, "since")
+    quiet = last is None \
+        or when - last > datetime.timedelta(minutes=one["quiet"])
+    if unread and quiet:
+        out("ALIVE-UNREAD %s: its signs of life can't be read"
+            % one["name"])
+    elif quiet:
+        if not due_again(stamp_of(entry, "told"), one["retell"], when):
+            return
+        entry["quiet"] = iso(when)
+        out("INSTANCE-QUIET %s since %s" % (one["name"], iso(last)))
+        if not one["tell"] or tell_each(
+                one["tell"], quiet_text(one, seen, last),
+                "INSTANCE-QUIET-TOLD", send, out):
+            entry["told"] = iso(when)
+        else:
+            entry.pop("read")
+    elif entry.get("quiet"):
+        out("INSTANCE-BACK %s" % one["name"])
+        if one["tell"] and entry.get("told") and not tell_each(
+                one["tell"], "Check instance %s%s is back: its latest sign "
+                "of life was at %s." % (
+                    one["name"], " on " + one["host"] if one["host"] else "",
+                    iso(last)), "INSTANCE-BACK-TOLD", send, out):
+            entry.pop("read", None)
+            return
+        entry.pop("quiet")
+        entry.pop("told", None)
 
 
 REOPENED_TEXT = ("Reopened: this was closed while `%s` is still red for "
@@ -12568,12 +12806,13 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None,
         WRITE_LOG = os.path.join(state_dir, WRITE_REFUSED_NAME)
     # Only a posting tick tells of refused writes: a run without --post
     # messages nobody.
+    send = lazy_sender(lambda: (sender or relay_sender)(project, environ))
+
     def tell():
         if WRITE_REFUSED_ALERT is None or not args.post:
             return
         try:
-            tell_write_refused(state_dir, now_utc(), lazy_sender(
-                lambda: (sender or relay_sender)(project, environ)), out)
+            tell_write_refused(state_dir, now_utc(), send, out)
         except (OSError, RuntimeError, KeyError, TypeError,
                 ValueError) as err:
             out("WRITE-REFUSED-TELL-FAILED: %s" % err)
@@ -12625,6 +12864,7 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None,
                       ahead=args.ahead, main=args.main, report=report,
                       front=front, warm=args.warm, flake=flake,
                       quick=args.quick, claims=claims)
+    started = now_utc()
     token = mint(run)
     if token is None:
         out("NO-TOKEN: could not mint %s's token" % POSTER)
@@ -12664,6 +12904,19 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None,
         publish_queue(state_dir, make_refs(project), merger_dir, now_utc(),
                       out, {h[1] for h in holders if h})
     tell()
+    if args.post:
+        # designs/0078: an instance's sign of life, only from a tick that
+        # read the open pull requests, or the watch for the others'.
+        try:
+            if ALIVE is not None and done == 0:
+                leave_sign(state_dir, make_refs(project, note=False), repo,
+                           started, run, out)
+            elif INSTANCE is None:
+                watch_signs(state_dir, make_refs(project), repo, started,
+                            send, out, run)
+        except (OSError, RuntimeError, KeyError, TypeError,
+                ValueError) as err:
+            out("ALIVE-FAILED: %s" % err)
     return done
 
 

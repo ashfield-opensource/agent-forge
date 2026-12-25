@@ -235,7 +235,8 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "main_paths": bool, "reviewed_heads": (bool, dict),
           "tier": str, "train_wait_minutes": int, "helpers": dict,
           "merge_only": dict, "lower_layers_first": bool,
-          "write_refused_alert": dict, "publish_results": dict}
+          "write_refused_alert": dict, "publish_results": dict,
+          "alive": dict}
 # checks.publish_results (designs/0071): which of a red run's result
 # files are published, as globs relative to its results directory, and
 # the caps on a run's and on one file's bytes.
@@ -273,6 +274,16 @@ STEP_ALERT = {"growth": (int, float), "min_seconds": int, "window_days": int,
 # messages when GitHub goes on refusing its writes.
 WRITE_REFUSED_ALERT = {"tell": list, "after_minutes": int,
                        "retell_minutes": int}
+# checks.instances.<name>.alive (designs/0078): the instance leaves a
+# sign of life on GitHub every `every_minutes`, and the first host's
+# build check messages `tell` once the newest is over `quiet_minutes` old.
+ALIVE = {"tell": list, "every_minutes": int, "quiet_minutes": int,
+         "retell_minutes": int}
+DEFAULT_ALIVE_EVERY_MINUTES = 15
+DEFAULT_ALIVE_QUIET_MINUTES = 60
+DEFAULT_ALIVE_RETELL_MINUTES = 240
+# A sign's context is the instance's own with this added.
+ALIVE_SUFFIX = "-alive"
 # checks.instances (designs/0021): more instances of the check, each on
 # its own host with its own context and steps. A block's keys come from
 # the block alone (OWN), from the block or else `checks` (INHERITED),
@@ -377,7 +388,7 @@ INSTANCE_CHECKS_ONLY = ("first_authors", "merger_first",
 # `tier` (designs/0057): "train" checks the Merger's trains' tops, and
 # gates the train, not each head.
 INSTANCE_ONLY = ("pull_requests", "gate", "main_paths", "reviewed_heads",
-                 "tier", "train_wait_minutes")
+                 "tier", "train_wait_minutes", "alive")
 # An instance's host's own exclusive lock, which agents sharing the
 # machine take with `mkdir` (agent-forge issue 54): {dir, wait_minutes}.
 # Instance-only, and checked here rather than as a `checks` key.
@@ -1472,6 +1483,48 @@ def _check_write_refused_alert(alert, data, problems, where):
             problems.append("%s.%s must be at least 1" % (where, key))
 
 
+def _check_alive(block, data, problems, where):
+    """An instance's `alive` (designs/0078), in block `where`: only
+    agents can be told (none: it is only logged); a sign at most every
+    15 minutes, as GitHub takes 1000 statuses for one commit and
+    context; a limit that allows for a sign that is late; and a host
+    other than the first, which is the one that watches."""
+    alive, at = block["alive"], where + ".alive"
+    if not _fields(at, alive, ALIVE, problems):
+        return
+    if "tell" not in alive:
+        problems.append("%s: missing 'tell' ([] only logs)" % at)
+    elif isinstance(alive["tell"], list):
+        for name in alive["tell"]:
+            if not isinstance(name, str) or name not in (
+                    data.get("agents") or {}):
+                problems.append("%s.tell: %r is not an agent" % (at, name))
+    every = alive.get("every_minutes", DEFAULT_ALIVE_EVERY_MINUTES)
+    quiet = alive.get("quiet_minutes", DEFAULT_ALIVE_QUIET_MINUTES)
+    if _is(every, int) and every < DEFAULT_ALIVE_EVERY_MINUTES:
+        problems.append("%s.every_minutes must be at least %d"
+                        % (at, DEFAULT_ALIVE_EVERY_MINUTES))
+    elif _is(every, int) and _is(quiet, int) and quiet < 2 * every:
+        problems.append("%s.quiet_minutes must be at least twice "
+                        "every_minutes (%d)" % (at, 2 * every))
+    if _is(alive.get("retell_minutes"), int) and alive["retell_minutes"] < 1:
+        problems.append("%s.retell_minutes must be at least 1" % at)
+    first = data.get("host", "")
+    if block.get("host", first) == first:
+        problems.append("%s needs a host other than the first host's, "
+                        "which watches it" % at)
+    if isinstance(block.get("context"), str):
+        checks = data.get("checks") or {}
+        sign = block["context"] + ALIVE_SUFFIX
+        if sign in [checks.get("context"),
+                    (checks.get("quick") or {}).get("context")
+                    if isinstance(checks.get("quick"), dict) else None] + [
+                b.get("context") for b in checks["instances"].values()
+                if isinstance(b, dict)]:
+            problems.append("%s: its signs' context, %r, is another "
+                            "check's context" % (at, sign))
+
+
 def _check_flake_issue(flake, data, problems, where):
     """checks.flake_issue (agent-forge #287): its labels are label
     names, its owner an agent, and it needs merge.test_ahead.retry_red,
@@ -1607,6 +1660,9 @@ def _check_checks(checks, data, problems, where="checks"):
     if "gate" in checks and where == "checks":
         problems.append("checks.gate: only an instance may set it; the "
                         "Merger always requires checks.context")
+    if "alive" in checks and where == "checks":
+        problems.append("checks.alive: only an instance may set it; the "
+                        "first host's check is the one that watches")
     if "tier" in checks or "train_wait_minutes" in checks:
         _check_instance_tier(checks, data, problems, where)
     if checks.get("reviewed_heads", False) is not False:
@@ -1885,6 +1941,12 @@ def warnings(data, root=None):
             said.append("checks.instances.%s.reviewed_heads without "
                         "labels.armed: only an approval releases a head, "
                         "so its run starts later" % name)
+    if not merge.get("stall_alert"):
+        for one in alive_instances(data):
+            said.append("checks.instances.%s.alive without "
+                        "merge.stall_alert: nobody is told when the first "
+                        "host's build check, which watches the instance, "
+                        "stops itself (designs/0078)" % one["name"])
     return said
 
 
@@ -1983,6 +2045,8 @@ def _check_instances(instances, data, problems):
                 problems.append("%s: missing %r" % (where, key))
         if "host" in block and not isinstance(block["host"], str):
             problems.append("%s.host must be a string" % where)
+        if isinstance(block.get("alive"), dict):
+            _check_alive(block, data, problems, where)
         own = {k: v for k, v in block.items()
                if k in INSTANCE_OWN + INSTANCE_INHERITED + INSTANCE_BLOCK_ONLY
                + INSTANCE_ONLY and k != "host"}
@@ -2014,6 +2078,32 @@ def gated_instances(data):
         got.append((name, block.get("context"),
                     block.get("poster", checks.get("poster")),
                     block.get("pull_requests")))
+    return got
+
+
+def alive_instances(data):
+    """The instances whose block sets `alive` (designs/0078), by name:
+    {name, context (its signs'), host, poster, tell, every, quiet,
+    retell}, the last three in minutes, defaults filled in."""
+    checks = data.get("checks") or {}
+    got = []
+    for name, block in sorted((checks.get("instances") or {}).items()):
+        alive = block.get("alive") if isinstance(block, dict) else None
+        if not isinstance(alive, dict):
+            continue
+        got.append({
+            "name": name,
+            "context": "%s%s" % (block.get("context"), ALIVE_SUFFIX),
+            "host": block.get("host", data.get("host", "")),
+            "poster": block.get("poster", checks.get("poster", (
+                data.get("merge") or {}).get("merger", "Merger"))),
+            "tell": tuple(alive.get("tell") or ()),
+            "every": alive.get("every_minutes",
+                               DEFAULT_ALIVE_EVERY_MINUTES),
+            "quiet": alive.get("quiet_minutes",
+                               DEFAULT_ALIVE_QUIET_MINUTES),
+            "retell": alive.get("retell_minutes",
+                                DEFAULT_ALIVE_RETELL_MINUTES)})
     return got
 
 

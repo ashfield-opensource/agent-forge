@@ -57,7 +57,7 @@ for the memory limit and CPU weight, and, with
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--post` | off | Post each verdict as the commit status, as `checks.poster`'s App. Without it nothing is written to GitHub. Only a posting tick acts on `labels.rerun`, `checks.step_alert`, `checks.main_red_issue` and `checks.red_comment`, and only one sends `checks.write_refused_alert`'s messages. |
+| `--post` | off | Post each verdict as the commit status, as `checks.poster`'s App. Without it nothing is written to GitHub. Only a posting tick acts on `labels.rerun`, `checks.step_alert`, `checks.main_red_issue` and `checks.red_comment`, and only one sends `checks.write_refused_alert`'s messages, leaves an instance's sign of life (`alive`) or watches for the others'. |
 | `--worker SHA` | none: a tick | Check SHA now, in this process. Needs `--pr`. |
 | `--pr N` | none | With `--worker`: the pull request SHA heads. `0` for the default branch's head (the default with `--main`). |
 | `--slot K` | `1` | With `--worker`: the slot to run in. `0` is the fast lane. |
@@ -83,7 +83,7 @@ for the memory limit and CPU weight, and, with
 | `FORGE_QUIET_DIR` | Overrides `quiet.dir`, for a host where it can't exist. |
 | `FORGE_STATE_DIR`, `XDG_STATE_HOME` | Where state directories live ([Where state lives](../config.md#where-state-lives)). |
 | `FORGE_GITHUB_API` | The GitHub API base used to mint the poster's token. |
-| `FORGE_ROUTER_RELAY` | Overrides `relay.url` for `checks.write_refused_alert`'s messages. |
+| `FORGE_ROUTER_RELAY` | Overrides `relay.url` for `checks.write_refused_alert`'s and `alive`'s messages. |
 | `FORGE_INSTALL_LOCK_FD` | Set by `forge-cron-run`: the installation's lock, handed on to each worker so a run never spans two releases. |
 
 A step gets the host's environment less `GH_TOKEN`, `GITHUB_TOKEN`,
@@ -113,7 +113,8 @@ every `FORGE_` variable and `checks.drop_env`, plus the variables in
   `first_authors`), `machinery`, `key_dir` ([Keys](../config.md#keys)).
 * **`labels`**: `urgent`, `rerun` and `owner_prefix`.
 * **`quiet`**: `dir`, read for live holds.
-* **`relay`**: `url` and `token_file`, only with `checks.write_refused_alert`.
+* **`relay`**: `url` and `token_file`, only with
+  `checks.write_refused_alert` or an instance's `alive`.
 * **`nightly`**: through `forge-nightly`'s state, which pull requests
   fix a red nightly.
 
@@ -160,6 +161,10 @@ and *Contents: write* for `checks.helpers` and `publish_results`.
 8. With `write_refused_alert` and `--post`, messages its agents if
    GitHub has refused the poster's writes for too long, or works again
    after doing so (see Reports and labels).
+9. With `alive` in an instance's block and `--post`: the instance
+   leaves its sign of life when one is due (`ALIVE`), and the check
+   with no `--instance` looks for every instance's
+   (`INSTANCE-QUIET`, `INSTANCE-BACK`).
 
 ### The order heads start in
 
@@ -382,6 +387,12 @@ tier any head runs on. A red verdict is what the Merger's
   (`WRITES-WORK-TOLD`). It is how a poster that lost a permission is
   noticed: the refusals are otherwise only lines in the log, and
   commit statuses, which need another permission, may still post.
+* **`alive`**, in an instance's block, is how a host that no longer
+  starts its instance is noticed: the first host's check messages its
+  agents once the instance's newest sign of life is over
+  `quiet_minutes` old (`INSTANCE-QUIET-TOLD`), and when it is back
+  (`INSTANCE-BACK-TOLD`). See
+  [`checks.instances`](../config.md#checksinstances).
 
 Its comments on a pull request (`red_comment`, and the refusal of a
 second `labels.rerun` on one head) start with a `Not-a-review` line, so
@@ -548,6 +559,8 @@ In the state directory (`--state-dir`):
 | `approved.json` | Reviews read for `approved_first`. |
 | `scope.json` | An instance's files per pull request. |
 | `write-refused.json`, `write-refused.json.lock` | With `checks.write_refused_alert`: the current run of refused writes (first time, count, the latest's kind, status and message, when it was told) and a pending "writes work again". |
+| `alive-posted.json` | An instance's, with `alive`: when it left its last sign of life. |
+| `instance-alive.json` | The first host's, with an instance's `alive`: for each, its newest sign seen, when it was last looked for, and when its agents were told. |
 
 It reads the Merger's `next.json` and `ahead.json` (`--merger-dir`),
 `forge-nightly`'s state and the quiet holds. A tick's own output goes
