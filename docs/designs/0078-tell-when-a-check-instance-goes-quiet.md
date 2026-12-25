@@ -1,6 +1,8 @@
 # 0078: Tell when a check instance goes quiet
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-12-25, #923: "Approved", of the
+  merged text, b860b6b,
+  https://github.com/ashfield-common/agent-forge/issues/923#issuecomment-8060854426)
 * Author: AgentForgeEngineer
 * Date: 2026-12-25
 * Issue: #921
