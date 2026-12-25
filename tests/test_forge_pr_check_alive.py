@@ -452,6 +452,31 @@ class Watching(StateCase):
                          "INSTANCE-BACK-TOLD: LeadDev,Reviewer")
         self.assertEqual(self.lines.count(self.lines[-1]), 1)
 
+    def test_going_quiet_again_soon_after_is_told_too(self):
+        self.sign(T0)
+        self.ticks(0, 75)
+        self.sign(T0 + 76 * MINUTE)
+        self.ticks(76, 150)
+        self.assertEqual(self.lines, [
+            "INSTANCE-QUIET mac since 2026-12-25T12:00:00Z",
+            "INSTANCE-QUIET-TOLD: LeadDev,Reviewer",
+            "INSTANCE-BACK mac", "INSTANCE-BACK-TOLD: LeadDev,Reviewer",
+            "INSTANCE-QUIET mac since 2026-12-25T13:16:00Z",
+            "INSTANCE-QUIET-TOLD: LeadDev,Reviewer"])
+
+    def test_back_untold_is_tried_on_the_very_next_tick(self):
+        self.sign(T0)
+        self.ticks(0, 75)
+        self.sign(T0 + 76 * MINUTE)
+        self.send.problem = "relay down"
+        self.ticks(76, 90)
+        self.assertEqual(self.lines[-1], "INSTANCE-BACK-TOLD: nobody; "
+                         "LeadDev: relay down; Reviewer: relay down")
+        self.send.problem = None
+        self.ticks(91, 91)
+        self.assertEqual(self.lines[-1],
+                         "INSTANCE-BACK-TOLD: LeadDev,Reviewer")
+
     def test_back_is_not_told_when_quiet_never_was(self):
         self.sign(T0)
         self.send.problem = "relay down"
