@@ -44,6 +44,15 @@ own name:
     * * * * * FORGE_CRON_CHECKOUT=$HOME/widget-cron \
         $HOME/.local/bin/forge-cron-run forge-pr-check --post --instance mac
 
+On macOS, start it by the clock: from cron as above, or from launchd
+with `StartCalendarInterval`, rather than with `StartInterval`. This is
+a recommendation from one case, not a known fault of macOS: on one Mac
+a job with a `StartInterval` missed starts, for a reason nobody has
+found, and missed none in the first six hours after it was changed to
+start by the clock. If a job of your own there calls a system tool,
+give that call a time limit: on the same Mac one hung, and held up two
+rounds of the job.
+
 By hand, to check one head without posting:
 
     forge-pr-check --checkout ~/widget-cron --worker <sha> --pr 7
