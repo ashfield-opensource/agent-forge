@@ -54,6 +54,7 @@ class PinDecision(unittest.TestCase):
         self.answers = [answer(777)]
         self.reviews = [review(1, REVIEWER, self.head, body="Read 777.")]
         self.fail, self.tokens, self.minted = None, {}, "ghs_reader"
+        self.role = {"role": "admin", "state": "active"}
         self.data = example()
         self.data["machinery"]["Decider"] = {"app_id": 106,
                                              "installation_id": 206}
@@ -107,6 +108,8 @@ class PinDecision(unittest.TestCase):
             ours + "/pulls/5/reviews": (200, self.reviews),
             theirs: (200, {"owner": {"login": "decider",
                                      "type": "Organization"}}),
+            "/orgs/decider/memberships/" + OWNER: (
+                200 if self.role else 403, self.role or {}),
             theirs + "/issues/12": (200, self.issue),
             theirs + "/issues/12/comments": (200, self.answers),
             "/graphql": (200, {"data": {"repository": {
@@ -134,9 +137,19 @@ class PinDecision(unittest.TestCase):
         self.assertEqual(self.run_tool(), 0, self.err)
         self.assertIn("decision 12, comment 777, read by Reviewer",
                       self.out[0])
+        self.assertNotIn(";", self.out[0])
         for path, token in self.tokens.items():
             self.assertEqual(token, "ghs_merger" if "widget" in path
                              else "ghs_reader", path)
+
+    def test_it_passes_on_what_forge_decision_says_beside_it(self):
+        self.role = None
+        self.assertEqual(self.run_tool(), 0, self.err)
+        self.assertIn("; UNVERIFIED-ORG-ROLE: could not read whether "
+                      "example-owner is an admin of their organization",
+                      self.out[0])
+        self.role = {"role": "member", "state": "active"}
+        self.refused("is not an active admin")
 
     def test_a_pull_request_that_leaves_the_pin_alone_asks_nothing(self):
         self.git(self.repo, "checkout", "-q", "main")
@@ -255,7 +268,9 @@ class PinDecision(unittest.TestCase):
         self.head = self.pin(self.side + "\n")
         self.issue["body"] = "May %s go in?" % self.side
         self.reviews[0]["commit_id"] = self.head
-        self.refused("isn't on the default branch")
+        self.refused("isn't on the default branch of agent-forge's "
+                     "repository")
+        self.assertNotIn(self.forge, self.err[0])
         self.git(self.repo, "checkout", "-q", "main")
         self.base = self.pin(self.new + "\n")
         self.git(self.repo, "checkout", "-q", "-b", "back")
@@ -263,6 +278,9 @@ class PinDecision(unittest.TestCase):
         self.issue["body"] = "May %s go in?" % self.old
         self.reviews[0]["commit_id"] = self.head
         self.refused("NOT-NEWER")
+        self.assertNotIn("--allow-older", self.err[0])
+        self.assertIn("needs example-owner's approval on this pull request",
+                      self.err[0])
         # The installation itself was only read.
         self.assertEqual(self.git(self.install, "rev-parse", "HEAD"),
                          self.old)

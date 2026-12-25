@@ -1225,6 +1225,10 @@ It is refused without the tool in `merge.gate`:
 }
 ```
 
+An App whose name on GitHub isn't its name here, lower case, followed by
+`naming.app_slug_suffix` needs its `slug` as well. Without it no token
+can be minted: `forge-config check` can't tell, and the tool only exits 3.
+
 `merge.code_owners` and GitHub's own rules come first: while
 `CODEOWNERS` gives the pin an owner, their approval is needed whatever
 this says.

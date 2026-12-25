@@ -78,10 +78,24 @@ merge of the default branch needs no new one.
 
 **Other files keep their own rules:** the tool looks only at the pin.
 
-**What it prints never names the repository of decisions or a path on
-the host**, since the Merger may post it on the pull request. When it
+**What it prints never names the repository of decisions, the `url`
+agent-forge is fetched from, or a path on the host**, since the Merger
+may post it on the pull request. When it
 says no token could be minted, `forge-app-token --token <app>`, run on
 that host with its output thrown away, says why.
+
+**When the pin may merge,** the line it prints also carries what
+forge-decision says beside its answer: `UNVERIFIED-ORG-ROLE` when the
+App can't read whether the owner is an admin of the organization, and
+`BEFORE-THE-ASK-WAS-EDITED` when an older answer was left out.
+
+## What it doesn't do
+
+* **It doesn't notice a deleted comment.** If the owner deletes their
+  newest comment on the decision, the one before it is the newest again,
+  and an approval that quotes it counts again.
+* **It doesn't judge the words.** Whether the owner's comment is a yes is
+  the reviewer's to read.
 
 ## Exit status
 

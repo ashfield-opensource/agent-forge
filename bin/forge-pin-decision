@@ -36,7 +36,8 @@ branch into the pull request thus costs nobody a second look.
 so a pull request can't change the rule it is judged by.
 
 The Merger may post what this prints on the pull request, so it never
-names the repository of decisions or a path on the host.
+names the repository of decisions, `merge.pin_decisions.url` or a path
+on the host.
 
 Exit 0 the pin may merge; 1 it may not, with what is missing; 2 the
 arguments or the configuration can't be used; 3 it can't tell for now
@@ -170,9 +171,10 @@ def check_decision(project, setting, pull, reviews, pins, args, old, new,
     if not re.search(r"(?<![0-9a-f])%s(?![0-9a-f])" % new,
                      (issue.get("body") or "").lower()):
         raise No("decision %d doesn't name %s in full" % (number, new))
+    notes = []
     try:
         found = decision.decisions(repo, number, "body", token, call,
-                                   project.owner)
+                                   project.owner, notes)
     except decision.Unreadable as err:
         raise Unknown(err) from None
     except decision.DecisionError as err:
@@ -197,17 +199,24 @@ def check_decision(project, setting, pull, reviews, pins, args, old, new,
         install.try_move(ROOT, setting.get("url", install.DEFAULT_URL), new,
                          old)
     except install.Refused as err:
-        raise No(err) from None
+        # Without its remedy, a run by hand on the host: here the way
+        # past it is the owner's approval, which main says.
+        raise No(err.why) from None
     except install.Failed:
         # As above: git's words can name a path too.
         raise Unknown("agent-forge's default branch can't be fetched and "
                       "compared") from None
-    return "decision %d, comment %d, read by %s" % (
-        number, answer, ", ".join(sorted(readers)))
+    return "; ".join(["decision %d, comment %d, read by %s" % (
+        number, answer, ", ".join(sorted(readers)))] + notes)
 
 
 def hidden(text, setting):
-    """`text` without the repository of decisions, or whose it is."""
+    """`text` without the repository of decisions, or whose it is, or the
+    `url` agent-forge is fetched from, which is set only when it isn't
+    the public one."""
+    url = (setting or {}).get("url")
+    if url:
+        text = text.replace(url, "agent-forge's repository")
     repo = (setting or {}).get("repo")
     if not repo:
         return text
@@ -271,8 +280,8 @@ def main(argv=None, out=print, err=None, call=github.api_call,
         return 2
     setting = project.section("merge").get("pin_decisions")
     try:
-        out("%s: %s" % (PROG, judge(args, project, Pins(run, cwd), call,
-                                    sign, environ)))
+        out("%s: %s" % (PROG, hidden(judge(
+            args, project, Pins(run, cwd), call, sign, environ), setting)))
         return 0
     except No as why:
         err("%s: the pin needs %s's approval on this pull request, or a "

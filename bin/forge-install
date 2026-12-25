@@ -120,6 +120,12 @@ SAID = []
 class Refused(Exception):
     """Exit 2: something here isn't what this tool may change."""
 
+    def __init__(self, why, remedy=None):
+        """`remedy`: what to do on the host, left out by a caller whose
+        reader can't, as forge-pin-decision's."""
+        super().__init__("; ".join(filter(None, (why, remedy))))
+        self.why = why
+
 
 class Failed(Exception):
     """Exit 1: a step failed or timed out, and nothing was changed."""
@@ -243,9 +249,9 @@ def check_move(install, url, pin, was, run=git, older=False):
     else:
         why = ("%s is installed, which isn't on the default branch of %s, "
                "so the two can't be compared" % (was[:12], url))
-    raise Refused("NOT-NEWER: the pin is %s, but %s; to install it all the "
-                  "same, run this once by hand with --allow-older"
-                  % (pin[:12], why))
+    raise Refused("NOT-NEWER: the pin is %s, but %s" % (pin[:12], why),
+                  "to install it all the same, run this once by hand with "
+                  "--allow-older")
 
 
 def try_move(install, url, pin, was, run=git, older=False):
