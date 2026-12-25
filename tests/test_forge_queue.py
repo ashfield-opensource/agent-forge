@@ -254,6 +254,23 @@ class Running(QueueTest):
         self.assertTrue(os.path.isdir(fq.job_file(self.sd, ticket,
                                                   "worktree")))
 
+    def test_a_job_does_not_get_the_submitters_github_login(self):
+        env = fq.github.git_login(dict(
+            self.env, GITHUB_TOKEN="ghs_other", KEPT="yes",
+            GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.abbrev",
+            GIT_CONFIG_VALUE_0="12"), "ghs_login")
+        ticket = self.submit(
+            "gate", "sh", "-c", 'echo "[$GH_TOKEN$GITHUB_TOKEN] $KEPT"; '
+            "git config --get-regexp 'core.abbrev|credential'", env=env)
+        # Names only: a failure must not print the environment.
+        kept = self.job(ticket)["env"]
+        self.assertEqual([k for k, v in kept.items() if k in (
+            "GH_TOKEN", "GITHUB_TOKEN") or "ghs_" in v
+            or "credential." in v], [])
+        self.run_ticket(ticket, real_time=True)
+        self.assertIn("[] yes\ncore.abbrev 12\n", self.log(ticket))
+        self.assertNotIn("credential.https://github.com", self.log(ticket))
+
     def test_environment_summary_and_red(self):
         ticket = self.submit("gate", "sh", "-c",
                              'echo "$FORGE_QUEUE_TICKET $FORGE_AGENT"; '

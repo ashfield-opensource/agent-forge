@@ -78,7 +78,11 @@ that directory exists.
 | `FORGE_ROUTER_RELAY` | The relay's base URL for the end-of-job message, overriding `relay.url`. Taken from the submitter's environment. |
 | `XDG_RUNTIME_DIR` | Where `systemd-run --user` finds the user's bus; see Usage. |
 
-A job runs with the submitter's environment, plus:
+A job runs with the submitter's environment, without its GitHub login:
+`GH_TOKEN`, `GITHUB_TOKEN` and the git settings `forge-cron-run` adds
+for `$FORGE_CRON_APP`. A job that needs a login mints its own token when
+it runs (`forge-app-token`); without one, `gh` and git use whatever
+login the host has. The job also gets:
 
 | Variable | What it is |
 | --- | --- |
@@ -120,7 +124,7 @@ once:
 The ticket is `<queue>-<UTC time>-<4 hex>`. The job is written to
 `<state_dir>/<queue>/<ticket>.json`, mode 0600: agent, sessions,
 command, directory, commit, submit time, the queue's settings and the
-submitter's environment. It is started as
+submitter's environment, without its GitHub login. It is started as
 `systemd-run --user --unit forge-queue-<ticket> --collect`, running
 `forge-queue run <ticket>`.
 

@@ -30,7 +30,10 @@ freezes what the job works on and returns its ticket at once:
 The ticket is `<queue>-<UTC time>-<4 hex>`, and the job is written to
 `<state_dir>/<queue>/<ticket>.json`: agent, session names, command,
 directory, commit, submit time, the queue's settings and the
-submitter's environment (the file is the agent's own, mode 0600). It
+submitter's environment, less its GitHub login (`GH_TOKEN`,
+`GITHUB_TOKEN` and the git settings forge-cron-run adds with them): a
+job that needs one mints its own (the file is the agent's own, mode
+0600). It
 is started as `systemd-run --user --unit forge-queue-<ticket>
 --collect` running `forge-queue run <ticket>`. The agent is `--agent`,
 else $FORGE_AGENT, else the worktree's stamped identity (`git config
@@ -116,7 +119,7 @@ import time
 
 BIN = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.dirname(BIN))
-from agent_forge import config, locks, proc, state  # noqa: E402
+from agent_forge import config, github, locks, proc, state  # noqa: E402
 
 PROG = "forge-queue"
 DEFAULTS = {"slots": 1, "nice": 10, "timeout_minutes": 120,
@@ -145,7 +148,8 @@ TICKET_RE = re.compile(r"^([a-z0-9][a-z0-9-]*)-(\d{8}T\d{6}Z)-([0-9a-f]{4})$")
 WAITING = ("queued", "waiting")
 ENDED = ("done", "timed-out", "cancelled", "lost", "failed")
 # Not handed on to a job: they describe the submitting process.
-DROP_ENV = ("FORGE_INSTALL_LOCK_FD", "FORGE_CRON_GEN_LOCK_FD", "OLDPWD", "PWD", "FORGE_UNTIMED_SCOPE")
+DROP_ENV = ("FORGE_INSTALL_LOCK_FD", "FORGE_CRON_GEN_LOCK_FD", "OLDPWD",
+            "PWD", "FORGE_UNTIMED_SCOPE", "GH_TOKEN", "GITHUB_TOKEN")
 
 
 def now_utc():
@@ -276,6 +280,14 @@ def job_argv(job, untimed=None):
     if untimed and os.access(untimed, os.X_OK):
         argv = [untimed, "--name", job["ticket"], "--"] + argv
     return ["nice", "-n", str(job["settings"]["nice"])] + argv
+
+
+def kept_env(environ):
+    """What a job is given of the submitter's environment: all but
+    DROP_ENV and the submitter's GitHub login, which is the submitter's,
+    and would have run out by the time a job that waited starts."""
+    return {k: v for k, v in github.without_git_login(environ).items()
+            if k not in DROP_ENV}
 
 
 def job_env(sd, job):
@@ -771,8 +783,7 @@ def submit(args, project, sd, environ, run, out, clock, cwd):
                "submitted": stamp(when), "config": project.path,
                "settings": settings,
                "remind_s": relay.get("remind_seconds", DEFAULT_REMIND_S),
-               "env": {k: v for k, v in environ.items()
-                       if k not in DROP_ENV}}
+               "env": kept_env(environ)}
         path = ticket_path(sd, ticket)
         state.save(path, job)
         os.chmod(path, 0o600)
