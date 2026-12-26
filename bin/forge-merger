@@ -1201,6 +1201,8 @@ KEEP_LABEL = None
 # check instance on another host knows it too. None: off.
 MERGER_NEXT_LABEL = None
 KEEP_FILE = "keep.json"
+# How many entries `save_newest` leaves in a file.
+KEEP_NEWEST = 300
 # labels.keep_trains (agent-forge #677): the default branch's tip while
 # the trains are kept on their own chain, or None. The chain and the
 # tip often have the same tree but not the same history, and a head
@@ -3016,7 +3018,7 @@ def find_unreviewed(state_dir, repo, candidates, approvals, main_tip,
     saved = saved if isinstance(saved, dict) else {}
     # Kept for pull requests not judged this tick too (held for a
     # while), so an ask isn't said twice for one head.
-    found, kept = {}, dict(list(saved.items())[-300:])
+    found, kept = {}, dict(saved)
     main_ref = "refs/remotes/origin/" + MAIN
     for pr in candidates:
         approval = approvals.get(pr["number"]) or {}
@@ -3044,8 +3046,8 @@ def find_unreviewed(state_dir, repo, candidates, approvals, main_tip,
         kept[str(pr["number"])] = entry
         if entry.get("hunks"):
             found[pr["number"]] = entry
-    if kept != saved:
-        save_json(path, kept)
+    if list(kept.items()) != list(saved.items()):
+        save_newest(path, kept)
     return found
 
 
@@ -3076,7 +3078,7 @@ def ask_resolution_reviews(state_dir, github, found, approvals, live, out,
             if ok:
                 saved.setdefault(str(number), dict(entry))["asked"] = \
                     entry["head"]
-                save_json(path, saved)
+                save_newest(path, saved)
         said.append(item)
         out("RESOLUTION-REVIEW #%d: %s resolves a conflict with %s in %d "
             "hunk%s; it boards as its train's last member, and %s %s for "
@@ -4370,10 +4372,19 @@ def load_json(path, default):
         return default
 
 
-def save_json(path, value):
+def save_json(path, value, sort_keys=True):
     with open(path + ".tmp", "w") as handle:
-        json.dump(value, handle, sort_keys=True)
+        json.dump(value, handle, sort_keys=sort_keys)
     os.replace(path + ".tmp", path)
+
+
+def save_newest(path, entries):
+    """The dict `entries` cut to its last KEEP_NEWEST and saved in its
+    own order, the newest last. Saved sorted by name, as `save_json`
+    does, the next cut dropped whichever came first by name, however new
+    (agent-forge #951)."""
+    save_json(path, dict(list(entries.items())[-KEEP_NEWEST:]),
+              sort_keys=False)
 
 
 def stalled_for(state_dir, waiting, when, check_state=None, repo=None,
@@ -7235,8 +7246,10 @@ def carried_base(repo, state_dir, last, main_tip, github, run=sh,
     `main_tip` cleanly: their runs go on, and a green train merges its
     tested chain with one more merge, of the default branch, on top
     (`train_merge`). Anything else moving it cuts them all again, as
-    before."""
-    last = trains_before(last)
+    before. When a merge that isn't one of those ends a base kept until
+    now, or moves the default branch under a search, a TRAIN-KEEP line
+    names it, once."""
+    ahead, last = last if isinstance(last, dict) else {}, trains_before(last)
     base = (last or {}).get("base")
     if not KEEP_LABEL or not last_trains(last) or not isinstance(base, str) \
             or base == main_tip or len(base) != 40:
@@ -7256,16 +7269,17 @@ def carried_base(repo, state_dir, last, main_tip, github, run=sh,
     path = os.path.join(state_dir, KEEP_FILE)
     cache = load_json(path, {})
     cache = cache if isinstance(cache, dict) else {}
-    before = dict(cache)
+    before = list(cache.items())
     entries = [e for e in (last or {}).get("entries") or ()
                if isinstance(e, dict)]
-    by = []
+    by, read, strange = [], [], []
     for sha in reversed(shas):
         # A kept train's own merge (`train_onto`): the trains behind it
         # were predicted on its chain, which is their base now.
         second = git(repo, "rev-parse", "-q", "--verify", sha + "^2",
                      run=run)
         second = second.stdout.strip() if second.returncode == 0 else ""
+        read += ["train:" + second, "kept:" + second, sha]
         chain = cache.get("train:" + second) if second else None
         if isinstance(chain, str):
             at = next((k for k, e in enumerate(entries)
@@ -7284,10 +7298,29 @@ def carried_base(repo, state_dir, last, main_tip, github, run=sh,
         kept = cache.get("kept:" + second) if second else None
         by.append(kept if isinstance(kept, int) and kept
                   else kept_by_label(sha, github, cache))
-    if cache != before:
-        # The newest few hundred answers are plenty.
-        save_json(path, dict(list(cache.items())[-300:]))
+        if not by[-1]:
+            strange.append(sha)
+    # Those this walk read count as the newest: a search walks the same
+    # commits every tick, and mustn't lose one to later answers.
+    for key in read:
+        if key in cache:
+            cache[key] = cache.pop(key)
+    if list(cache.items()) != before:
+        save_newest(path, cache)
     if not all(by):
+        # Said in the tick that gives the base up: the one before kept it
+        # (`kept_base`), perhaps on this very tip, or the default branch
+        # has moved under a search since. `base` and `main` alone don't
+        # say it: a bypass train's merge leaves them apart too
+        # (`search_base`), tick after tick.
+        if strange and (ahead.get("kept_base") or ahead.get("kept_trains")
+                        and main_tip not in (ahead.get("main"),
+                                             ahead.get("base"))):
+            out("TRAIN-KEEP: %s moved by %s, which is no kept train's merge "
+                "and has no pull request known to carry %s; the label no "
+                "longer keeps the trains on their base" % (
+                    MAIN, ", ".join(sha[:10] for sha in strange),
+                    KEEP_LABEL))
         return main_tip
     if not by:
         # Only the kept trains' own merges moved it, and the trains
@@ -9987,7 +10020,7 @@ def train_merge(repo, state_dir, entries, queue, main_tip, check_state,
             # own pull request doesn't: `carried_base` reads it here
             # (agent-forge #452).
             cache["kept:" + top] = numbers[0]
-        save_json(path, dict(list(cache.items())[-300:]))
+        save_newest(path, cache)
     if note is not None:
         note["top"] = top
     branch = "%s%d-%d" % (TRAIN_BRANCH, numbers[0], numbers[-1])
@@ -13803,6 +13836,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             said_ahead = {"at": record["at"], "base": main_tip,
                           "repo": git_store(repo),
                           "entries": entries}
+            if train_base != main_tip:
+                # For the next tick's `carried_base`, to say if it ends.
+                said_ahead["kept_base"] = train_base
             if sizes is not None and train_base != main_tip:
                 # Kept on it by labels.keep_trains (`carried_base`).
                 said_ahead.update(base=train_base, main=main_tip)

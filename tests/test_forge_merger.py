@@ -5889,6 +5889,51 @@ class TickAhead(RepoCase):
         self.assertEqual(self.shas(), before)
         self.assertFalse(any(l.startswith("SEARCH-KEPT") for l in lines))
 
+    def keep_lines(self, red, minutes):
+        """The TRAIN-KEEP lines of a tick at each of `minutes`."""
+        return [[l for l in self.tick(
+            self.prs, conclusions=(None,), live=True, minutes=k,
+            check_state=red)[1] if l.startswith("TRAIN-KEEP")]
+            for k in minutes]
+
+    def test_a_search_lost_a_tick_later_is_said_once(self):
+        # agent-forge #951: kept in one tick, lost in the next, with the
+        # default branch on the same commit.
+        red = self.searching()
+        before = self.shas()
+        self.advance_main("pin.txt", "pin\n")
+        tip = self.repo.main_tip()
+        self.labelled[tip] = 11009
+        self.assertEqual(self.keep_lines(red, (3, 4)), [[], []])
+        self.assertEqual(self.shas(), before)
+        self.labelled.clear()
+        first, *others = self.keep_lines(red, (5, 6, 7))
+        self.assertNotEqual(self.shas(), before)
+        self.assertEqual(len(first), 1)
+        self.assertIn("moved by %s, which" % tip[:10], first[0])
+        self.assertEqual(others, [[], []])
+
+    def test_a_bypassed_searchs_old_base_isnt_said_every_tick(self):
+        # merge.test_ahead.bypass_search keeps the search on its base
+        # when the label no longer does: said once all the same.
+        red = self.searching()
+        patch = mock.patch.object(m, "BYPASS_SEARCH", True)
+        patch.start()
+        self.addCleanup(patch.stop)
+        base = self.ahead_json()["base"]
+        self.advance_main("pin.txt", "pin\n")
+        tip = self.repo.main_tip()
+        self.labelled[tip] = 11009
+        self.assertEqual(self.keep_lines(red, (3,)), [[]])
+        path = os.path.join(self.state, m.SUSPECTS_FILE)
+        m.save_json(path, dict(m.load_json(path, {}),
+                               bypass_tops=["c" * 40]))
+        self.labelled.clear()
+        said = self.keep_lines(red, (4, 5, 6))
+        self.assertEqual((self.ahead_json()["base"],
+                          self.ahead_json()["main"]), (base, tip))
+        self.assertEqual([len(lines) for lines in said], [1, 0, 0])
+
     def test_a_kept_searchs_green_merges_with_main_on_top(self):
         # Its green members go in as a kept train does: the tested
         # chain on the search's base, the default branch merged on top.
@@ -10039,6 +10084,36 @@ class ResolutionHunks(RepoCase):
                 state, self.repo.path, [item], approvals,
                 self.repo.main_tip()), {})
 
+    def test_a_full_file_drops_the_oldest_not_the_first_by_name(self):
+        # agent-forge #951: #1000 sorts before #901.
+        head = self.resolve("1\nfeature and main\n3\n4\n")
+        self.repo.publish_pr(1000, head)
+        item = pr(1000, head=head, reviews=[review(REVIEWER,
+                                                   oid=self.approved)])
+        approvals = {1000: item["reviews"][0]}
+        with tempfile.TemporaryDirectory() as state:
+            path = os.path.join(state, m.REVIEW_FILE)
+            m.save_json(path, {str(n): {"head": "a"} for n in range(
+                601, 601 + m.KEEP_NEWEST)})
+
+            def find(candidates):
+                return m.find_unreviewed(state, self.repo.path, candidates,
+                                         approvals, self.repo.main_tip())
+            found = find([item])
+            self.assertEqual(sorted(found), [1000])
+            m.ask_resolution_reviews(state, FakeGitHub({}), found, approvals,
+                                     True, [].append)
+            # Held for some ticks, while others come and go.
+            for n in range(5):
+                saved = m.load_json(path, {})
+                saved[str(2000 + n)] = {"head": "b"}
+                m.save_newest(path, saved)
+                self.assertEqual(find([]), {})
+            saved = m.load_json(path, {})
+            self.assertEqual(len(saved), m.KEEP_NEWEST)
+            self.assertEqual(saved["1000"]["asked"], head)
+            self.assertNotIn("601", saved)
+
     def test_decide_skips_it_and_checked_ahead_lets_it_board(self):
         head = self.resolve("1\nfeature and main\n3\n4\n")
         self.repo.publish_pr(7, head)
@@ -13079,6 +13154,83 @@ class KeepTrains(TrainSetup):
         self.assertEqual(self.carried(dict(last, entries=entries), merge),
                          self.last["entries"][0]["sha"])
         self.assertFalse([l for l in self.lines if "TRAIN-KEEP" in l])
+
+    def test_a_full_file_of_answers_keeps_the_ones_in_use(self):
+        # agent-forge #951: the file keeps the newest 300 answers, but
+        # was saved in the order of its keys, so the next tick to add
+        # one dropped the first by name: a train merged a minute ago.
+        # The tick after that cut a red train's search again.
+        path = os.path.join(self.state, m.KEEP_FILE)
+        old = {"train:" + "f" * 37 + "%03d" % n: "e" * 40
+               for n in range(m.KEEP_NEWEST)}
+        m.save_json(path, old)
+        tip = self.move_main()
+        self.github = FakeGitHub({SLUG + "/pulls/5": {"merged": True}})
+        got = m.train_merge(self.repo.path, self.state, self.entries[:1],
+                            self.queue, self.tip, {"results": {"r": {
+                                "ok": True,
+                                "tree": self.entries[0]["tree"]}}},
+                            self.github, self.git, lambda s: None,
+                            self.lines.append, main=tip)
+        self.assertEqual(got, ([5], []))
+        top = self.github.writes[0][1].rsplit("/", 1)[1]
+        merge = run_git(self.repo.path, "commit-tree", top + "^{tree}",
+                        "-p", tip, "-p", top, "-m", "Merge train")
+        asked = []
+
+        def labelled(sha, github, cache):
+            if sha not in cache:
+                asked.append(sha)
+                cache[sha] = 11009 if sha == tip else 0
+            return cache[sha] or None
+        chain = self.last["entries"][0]["sha"]
+        with mock.patch.object(m, "kept_by_label", labelled):
+            for _ in range(3):
+                self.assertEqual(m.carried_base(
+                    self.repo.path, self.state, self.last, merge, None,
+                    out=self.lines.append), chain)
+            # Later answers push out the old ones, not those in use.
+            for n in range(m.KEEP_NEWEST + 5):
+                cache = m.load_json(path, {})
+                cache["%040d" % n] = 0
+                m.save_newest(path, cache)
+                if n % 100 == 0:
+                    self.assertEqual(m.carried_base(
+                        self.repo.path, self.state, self.last, merge, None,
+                        out=self.lines.append), chain)
+        self.assertEqual(asked, [tip])
+        cache = m.load_json(path, {})
+        self.assertEqual(len(cache), m.KEEP_NEWEST)
+        self.assertEqual(cache["train:" + top], chain)
+        self.assertFalse(set(old) & set(cache))
+
+    def test_a_merge_it_does_not_know_is_named_once(self):
+        # agent-forge #951: a search's base was given up without a word.
+        tip = self.move_main()
+        kept = {"base": self.tip, "entries": [], "kept_trains": self.last}
+        self.assertEqual(self.carried(kept, tip), tip)
+        self.assertEqual(len(self.lines), 1)
+        self.assertIn("TRAIN-KEEP: main moved by %s, which" % tip[:10],
+                      self.lines[0])
+        # The next tick wrote its predictions on that tip.
+        self.assertEqual(self.carried(dict(kept, base=tip), tip), tip)
+        self.assertEqual(len(self.lines), 1)
+        # Trains that weren't kept are cut again as ever, quietly.
+        self.assertEqual(self.carried(tip=tip), tip)
+        self.assertEqual(len(self.lines), 1)
+
+    def test_the_same_walk_writes_the_answers_once(self):
+        tip = self.move_main()
+        path = os.path.join(self.state, m.KEEP_FILE)
+        m.save_json(path, {tip: 11009, "f" * 40: 0})
+        with mock.patch.object(m, "save_newest",
+                               side_effect=m.save_newest) as save:
+            for _ in range(3):
+                self.assertEqual(m.carried_base(
+                    self.repo.path, self.state, self.last, tip, None,
+                    out=self.lines.append), self.tip)
+        self.assertEqual(save.call_count, 1)
+        self.assertEqual(list(m.load_json(path, {})), ["f" * 40, tip])
 
     def test_a_labelled_train_outside_the_kept_ones_keeps_them(self):
         # agent-forge #452: an urgent train cut in front of a red train's
