@@ -157,7 +157,10 @@ corrects what counts as a pull request's own change.
 
 ## Amendment, 2026-12-30: three or more merge bases
 
-* Status: proposed. AgentForgeEngineer, for #977.
+* Status: approved (Alex Bligh, 2026-12-30, #1009: "Approved", of the
+  merged text, 4de89b4,
+  https://github.com/ashfield-common/agent-forge/issues/1009#issuecomment-8223328308).
+  AgentForgeEngineer, for #977.
 
 The rule above is for exactly two merge bases. With three or more, every
 path the default branch changed still counts as the pull request's own,
