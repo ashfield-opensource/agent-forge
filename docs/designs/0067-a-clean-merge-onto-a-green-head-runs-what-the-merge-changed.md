@@ -239,3 +239,66 @@ escapes, and a project that sees it climb adds steps to
 
 `docs/tools/forge-pr-check.md`, and the `own_green` and
 `merge_only_from` docstrings.
+
+## Amendment, 2026-12-30: such a head's tests may be left to the trains
+
+* Status: proposed. AgentForgeEngineer, for #974.
+
+"Why" reads as if the tests a merge reaches should always run on such a
+head. This amendment says that a project may decide otherwise. The tool
+needs no change for it.
+
+### Change
+
+A project may leave some or all tests of a merge-only head to its
+trains, in one of two ways:
+
+- `checks.merge_only.steps` doesn't name the step that runs them;
+- the step's own runner leaves them out when `CHECK_MERGE_ONLY` is set.
+  That is for a project whose check is one step.
+
+At least one step still runs, so a head that no longer merges or no
+longer compiles can be found before it boards. "No skip of any kind"
+stays.
+
+### What it costs
+
+A fault that only those tests find is found by the train. The train is
+cut, and a pull request goes back to its author. The other members wait
+for another run meanwhile. The default branch doesn't go red by it.
+
+One project reported its figures: 350 merge-only runs since 2026-12-14,
+10 of them red, 2 on a test. By the table under "Why", 2 of 12 reds
+there were on tests too. So it is worth it where a test run on each
+such head costs more than a train cut now and then.
+
+### What must stay
+
+The full run on trains and on the default branch: they are what finds
+the fault. The configuration sees to the first: `checks.merge_only`
+needs `checks.quick`, and that needs `merge.test_ahead`.
+
+A step whose runner looks at `CHECK_MERGE_ONLY` must not say
+`"reads_base": false`. With that, `checks.reuse` and `checks.fresh` take
+its result as one that holds whatever the base is. The green of a
+shortened run could then stand for the step in a train, and the tests
+left out might not run before the merge. Without it, the step's result
+is tied to the `CHECK_BASE` it was given, here the first parent, and no
+record is kept of it. A project that leaves the tests out by
+`checks.merge_only.steps` isn't affected: a step that didn't run has no
+result to reuse.
+
+The reason given on 2026-12-14 still holds. A layer's own commits had a
+run with every test: a merge-only green needs a green first parent, and
+a commit that isn't a clean merge never runs merge-only.
+
+### Watching it
+
+`merge_only_escapes`, when built, counts the trains that such a head
+turned red. Until then a project counts them from its log: a red train,
+one of whose members had `merge-only` in its last green.
+
+### Docs
+
+Once this is approved, "A merge-only head" in `docs/config.md` says the
+same in short, the condition on `"reads_base"` included.
