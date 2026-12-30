@@ -132,6 +132,22 @@ class Select(Fixture):
         self.commit("move")
         self.assertEqual(self.select()[1], ["tools/test_a.py"])
 
+    def test_a_stacks_upper_layer_runs_what_main_changed_too(self):
+        # Two merge bases: units count by both, though an instance's
+        # scope doesn't (designs/0080).
+        self.git("checkout", "-q", "-b", "upper")
+        self.change({"docs/lower.md": "x"})
+        self.git("branch", "lower")
+        self.git("checkout", "-q", "base")
+        self.change({"tools/a.py": "x"})
+        theirs = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("merge", "-q", "--no-ff", "-m", "lower", "lower")
+        self.git("checkout", "-q", "upper")
+        self.git("merge", "-q", "--no-ff", "-m", "main", theirs)
+        self.change({"tools/b1.py": "x"})
+        self.assertEqual(self.select()[1],
+                         ["tools/test_a.py", "tools/test_b.py"])
+
     def test_the_heads_table_is_read(self):
         self.change({"tools/units.txt": TABLE.replace(
             "tools/test_c.py -", "tools/test_c.py docs/other.md"),

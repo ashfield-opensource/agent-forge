@@ -3133,7 +3133,7 @@ def ensure_head(pr, sha, checkout, run=sh):
 def git_changed_paths(pr, sha, checkout, run=sh):
     """agent-forge #598: (paths, bases): the paths head sha of pull
     request pr changes since it left the default branch, as the
-    Merger's `changed_files` reads them (agent_forge.paths.since, so a
+    Merger's `scope_files` reads them (agent_forge.paths.scope, so a
     rename counts by both names), and the merge bases they were read
     from, in the cron `checkout`, fetching the head first if it doesn't
     have it. (None, None) when git can't say. Unlike GitHub's files
@@ -3142,7 +3142,7 @@ def git_changed_paths(pr, sha, checkout, run=sh):
     if not checkout or not ensure_head(pr, sha, checkout, run):
         return None, None
     bases = git_bases(sha, checkout, run)
-    paths = git_paths.since(git_in(checkout, run), bases, sha)
+    paths = git_paths.scope(git_in(checkout, run), bases, sha)
     return (None, None) if paths is None else (paths, bases)
 
 
@@ -3201,7 +3201,7 @@ def scope_of(wt, sha, run=sh, labels=(), since=None, names=None):
         return {}
     scoped = {name: scope for name, scope in SCOPED.items()
               if names is None or name in names}
-    paths = tree_changes(wt, sha, run, since)
+    paths = tree_changes(wt, sha, run, since, git_paths.scope)
     chosen = {}
     for name, (globs, label) in scoped.items():
         hit = next((path for path in paths or () if touches([path], globs)),
@@ -8152,12 +8152,13 @@ def untouched_crash(results, wt, sha, run=sh, since=None):
     return None
 
 
-def tree_changes(wt, sha, run=sh, since=None):
+def tree_changes(wt, sha, run=sh, since=None, listing=git_paths.since):
     """The paths the tree at sha changes since `since`, by default its
     merge bases with the default branch's remote ref, in checkout wt; a
-    rename counts by both names. None when git can't say."""
-    return git_paths.since(git_in(wt, run), [since] if since
-                           else git_bases(sha, wt, run), sha)
+    rename counts by both names. None when git can't say. `listing` is
+    agent_forge.paths' `since`, or `scope` for a step's scope."""
+    return listing(git_in(wt, run), [since] if since
+                   else git_bases(sha, wt, run), sha)
 
 
 def copied_files(root, globs_, dest):

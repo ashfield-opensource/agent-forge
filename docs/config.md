@@ -1787,7 +1787,7 @@ state directory, records each agent's lists told and today's count.
 | `main_cpu_weight` | none: off | The `CPUWeight` of every step's scope in the default branch's runs (not the fast lane's), so a busy host doesn't starve the run that says whether the default branch is green: with `merger_cpu_weight` alone they keep `cpu_weight`, and timing-sensitive steps such as browser tests can time out under load (agent-forge #438). At least `cpu_weight` and at most 10000; the same as `merger_cpu_weight` is the intended value. Needs `memory_max`. The verdict says `main_weight`. |
 | `docker_slices` | none: off | `{"front": "<name>.slice", "other": "<name>.slice"}`, two slices the host has made: each step gets `CHECK_DOCKER_SLICE`, `front` in the run the next merge waits on (as `merger_cpu_weight` decides) and `other` in the rest, for its containers' `docker run --cgroup-parent`. A step that starts no containers ignores it. |
 | `step_timeout_minutes` | `30` | When a step is stopped. A step's own `timeout_minutes` (in `steps`, at least 1) overrides it for that step, for one whose wall time follows the host's load; its red line says `timed out after <its seconds>s`. |
-| `steps[].pull_requests` | none | `{"paths": [glob, ...], "label": name}`, either left out but not both: a scoped step, which runs on a pull request's head only when the head changes a path a glob matches (since its merge base, `*` crossing `/`) or the pull request carries the label, whatever `depends` would choose; `reuse` still applies. Scoped steps run after every other step, only once those are green, and the verdict's `scoped` says, for each, `ran: <why>`, `skipped: out of scope`, `skipped: an earlier step failed` or `red: over the scoped budget`. A Merger's prediction runs one when its changes match or a pull request it contains carries the label; a default-branch head, with `main` `every` or `newest`, when its changes since the last default-branch head checked here match, and never with `needed`. The fast lane never takes a head that would run one, and a head is matched or covered only by a verdict that ran every scoped step it would. For the nightly's slow steps, on the pull requests that can break them. Refused in an instance's steps, whose `pull_requests` scopes the whole instance, and a step that isn't scoped can't name one in `after`. designs/0048. |
+| `steps[].pull_requests` | none | `{"paths": [glob, ...], "label": name}`, either left out but not both: a scoped step, which runs on a pull request's head only when the head changes a path a glob matches (read as an instance's are, `*` crossing `/`) or the pull request carries the label, whatever `depends` would choose; `reuse` still applies. Scoped steps run after every other step, only once those are green, and the verdict's `scoped` says, for each, `ran: <why>`, `skipped: out of scope`, `skipped: an earlier step failed` or `red: over the scoped budget`. A Merger's prediction runs one when its changes match or a pull request it contains carries the label; a default-branch head, with `main` `every` or `newest`, when its changes since the last default-branch head checked here match, and never with `needed`. The fast lane never takes a head that would run one, and a head is matched or covered only by a verdict that ran every scoped step it would. For the nightly's slow steps, on the pull requests that can break them. Refused in an instance's steps, whose `pull_requests` scopes the whole instance, and a step that isn't scoped can't name one in `after`. designs/0048. |
 | `steps[].tier` | `"both"` | Which runs run the step, with `quick` ([designs/0055](designs/0055-a-quick-check-on-heads-the-full-check-on-trains.md)): `"head"`, only the quick check on pull requests' heads; `"train"`, only the full check (the Merger's predictions and the default branch); `"both"`, both. `pull_requests` and `depends` then narrow each run's steps as ever. Left out of the step's input digest. Anything but `"both"` is refused without `quick`, and in an instance's steps. |
 | `steps[].env_file` | none | A file on the check host, absolute or starting `~`, of `KEY=VALUE` lines (blank lines and `#` comments allowed; a value runs to the line's end) added to that step's environment only: secrets a step needs, such as a test account's tokens, which the check can't take from CI's own secrets. The file must be owned by the check's user and readable by nobody else (mode 0600); if not, or it can't be read or parsed, the step isn't run and is red, its tail saying why without naming a value. A missing file is logged and the step runs without it, so the step's own skip-if-unset applies. Values are never written to a log, comment, state or the step's digest; the path is in the digest. Any head that runs the step can read the values, so scope it with `pull_requests` to the code that needs them. |
 | `scoped_minutes` | `60` | How long a head's scoped steps may run together (`steps[].pull_requests`). One still running then is stopped, and one not yet started isn't run; either is red, `over the scoped budget`. Each also keeps `step_timeout_minutes`. The verdict keeps their time as `scoped_seconds`. Not in an instance block. designs/0048. |
@@ -2052,29 +2052,34 @@ this pull request changes no path this check runs`, see `pull_requests`
 below) is no verdict, on a head or on a train's top: a pull request that
 needs the instance waits as if it weren't there. Without `gate` nothing changes.
 
-**`pull_requests`: which heads an instance runs** (designs/0034). A
-pull request's head is run only when the pull request carries
-`label`, or changes a path one of `paths` matches; any other head gets
-no status from this instance at all. The paths are those in which the
-head differs from any of its merge bases with the default branch, a
-rename under both names, read by git in the cron checkout as the
-Merger reads them (agent_forge/paths.py), so the two never judge a head
-differently; when git can't say, GitHub's list of the pull request's
-files. They are read once a head and kept in `scope.json` in the
-instance's state directory; a head left out is judged again if its
-merge bases change. A glob is matched by `fnmatchcase` on the path from
-the repository's top, as a reviewer's `reviews` globs are, so `*`
-crosses `/` too: `desktop/mac/*` is everything under `desktop/mac`. A
-pull request GitHub lists 3,000 or more files for is run. One whose
-files can't be read waits until they can (`SCOPE-UNKNOWN`). A head
-left out says so once in `verdicts.log` (`OUT-OF-SCOPE`); if it had
-been queued here, while labelled or before `pull_requests` was set,
-its pending status is ended with a green `not run: this pull request
-changes no path this check runs`. A label put on later queues the
-head on the next tick. Each judgment keeps a digest of the `paths` it
-was made under: when they change, every open head is judged again,
-so one a widening now matches is queued, and one still left out isn't
-said again. Without `pull_requests` every head is run, as
+**`pull_requests`: which heads an instance runs** (designs/0034). A pull
+request's head is run only when the pull request carries `label`, or
+changes a path one of `paths` matches; any other head gets no status
+from this instance at all. The paths are those in which the head differs
+from its merge base with the default branch, a rename under both names.
+A head can have two merge bases, as in a stack whose lower layer has
+merged. It is then compared with the two merged together, so that what
+only the default branch changed doesn't count
+([designs/0080](designs/0080-count-a-heads-paths-from-its-merge-bases-together.md)
+has the exact rule); where that can't be told, a path counts when the
+head differs in it from any of its merge bases. git reads the paths in
+the cron checkout as the Merger reads them (agent_forge/paths.py), so
+the two never judge a head differently; when git can't say, GitHub's
+list of the pull request's files. They are read once a head and kept in
+`scope.json` in the instance's state directory; a head left out is
+judged again if its merge bases change. A glob is matched by
+`fnmatchcase` on the path from the repository's top, as a reviewer's
+`reviews` globs are, so `*` crosses `/` too: `desktop/mac/*` is
+everything under `desktop/mac`. A pull request GitHub lists 3,000 or
+more files for is run. One whose files can't be read waits until they
+can (`SCOPE-UNKNOWN`). A head left out says so once in `verdicts.log`
+(`OUT-OF-SCOPE`); if it had been queued here, while labelled or before
+`pull_requests` was set, its pending status is ended with a green `not
+run: this pull request changes no path this check runs`. A label put on
+later queues the head on the next tick. Each judgment keeps a digest of
+the `paths` it was made under: when they change, every open head is
+judged again, so one a widening now matches is queued, and one still
+left out isn't said again. Without `pull_requests` every head is run, as
 before.
 
 **`reviewed_heads`: an instance runs only reviewed heads**

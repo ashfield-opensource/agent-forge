@@ -6288,14 +6288,14 @@ def in_scope(repo, pr, main_tip, cache, globs, label, run=sh):
     """Whether an instance whose `pull_requests` are `globs` and `label`
     (both None: no `pull_requests`, every pull request) applies to `pr`:
     it carries the label, or changes a path a glob matches since it left
-    the default branch (`changed_files`, kept in `cache`); one whose
+    the default branch (`scope_files`, kept in `cache`); one whose
     paths git can't list applies."""
     if globs is None and label is None:
         return True
     if label and label in label_names(pr):
         return True
     if globs:
-        paths = changed_files(repo, main_tip, pr, cache, run)
+        paths = scope_files(repo, main_tip, pr, cache, run)
         return paths is None or any(fnmatch.fnmatchcase(path, glob)
                                     for path in paths for glob in globs)
     return False
@@ -7155,20 +7155,27 @@ def write_ahead_refs(repo, entries, run=sh, prefix=AHEAD_REF):
         git(repo, "update-ref", "-d", ref, run=run)
 
 
-def changed_files(repo, base, pr, cache, run=sh):
+def changed_files(repo, base, pr, cache, run=sh, listing=git_paths.since):
     """designs/0047: the files `pr`'s head changes since it left `base`
     (agent_forge.paths.since, of every merge base), as a frozenset, or
-    None when git can't say. forge-pr-check's `git_changed_paths` lists
-    them the same way. Kept in `cache` by head."""
+    None when git can't say. Kept in `cache` by head and `listing`."""
     head = pr["headRefOid"]
-    if head not in cache:
+    key = head, listing.__name__
+    if key not in cache:
         have_head(repo, pr, run)
 
         def ask(*args):
             return git(repo, *args, run=run)
-        got = git_paths.since(ask, git_paths.bases(ask, base, head), head)
-        cache[head] = None if got is None else frozenset(got)
-    return cache[head]
+        got = listing(ask, git_paths.bases(ask, base, head), head)
+        cache[key] = None if got is None else frozenset(got)
+    return cache[key]
+
+
+def scope_files(repo, base, pr, cache, run=sh):
+    """designs/0080: those of `changed_files` that `pr` itself changes
+    (agent_forge.paths.scope), for whether an instance applies to it.
+    forge-pr-check's `git_changed_paths` lists them the same way."""
+    return changed_files(repo, base, pr, cache, run, git_paths.scope)
 
 
 def train_carriages(queue, layers_of=None):

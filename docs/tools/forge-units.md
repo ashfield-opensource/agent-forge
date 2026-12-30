@@ -41,10 +41,14 @@ unit tools/test_version.py -
 ## `select`
 
 Takes the paths in which the head (`--head`, default `HEAD`) differs
-from any of its merge bases with `--base`, as the Merger lists them
-(agent_forge/paths.py), so a renamed or deleted path counts by its old
-name as well as its new one. It reads the table and the units from the
-head's tree, and prints on stdout, one a line and nothing else:
+from any of its merge bases with `--base` (`since` in
+agent_forge/paths.py), so a renamed or deleted path counts by its old
+name as well as its new one. With two merge bases that can be more than
+an instance's `pull_requests.paths` are matched with, which leave out
+what only the default branch changed
+([designs/0080](../designs/0080-count-a-heads-paths-from-its-merge-bases-together.md)).
+It reads the table and the units from the head's tree, and prints on
+stdout, one a line and nothing else:
 
 * one line `ALL <why>` when a changed path matches an `everything`
   glob, or lies in no `placed` directory (a unit's own file excepted);

@@ -20,9 +20,9 @@ each one reads (designs/0065), names it in its configuration under
 * `everything GLOB`: a path whose change selects every unit.
 
 **`select`** takes the paths in which the head differs from any of its
-merge bases with `--base`, as the Merger lists them
-(agent_forge/paths.py, so a renamed path counts by its old name and its
-new one), and prints the units they
+merge bases with `--base` (`since` in agent_forge/paths.py, so a renamed
+path counts by its old name and its new one; an instance's scope can
+list fewer, designs/0080), and prints the units they
 reach, one a line and nothing else. It fails closed: one line
 `ALL <why>` when a changed path matches an `everything` glob, lies
 outside every `placed` directory, or no merge base can be found, or the
