@@ -283,9 +283,11 @@ the lane, a quick slot or a helper, which runs what it takes from the
 published queue on the quick tier (`reruns.<sha>.full`; designs/0044,
 second amendment; agent-forge #803): only a full green releases a
 suspect, and its verdict
-answers the quick context too. On a head given up on (failures
-to prepare it, or host faults: neither its own) the label clears those
-counts, so the head is tried again in its old place; the tick logs
+answers the quick context too. While such a head still waits for its
+own quick run, or runs it, the label stays on (`RERUN-WAITS`), and the
+full run is queued once that verdict is in. On a head given up on
+(failures to prepare it, or host faults: neither its own) the label
+clears those counts, so the head is tried again in its old place; the tick logs
 `RERUN ... given up after ...`, posts pending and takes the label off.
 That is not its one run again, and it can be done as often as needed.
 The default branch's red head has no pull request: the label on the
@@ -3760,7 +3762,11 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
     it already had (agent-forge #627), and it can make that merge
     itself in the same tick, so the head labelled is then not the one
     recorded (agent-forge #845: a quick rerun that could release
-    nothing, and three hours out of the queue).
+    nothing, and three hours out of the queue). While a suspect's head
+    has no verdict yet, waiting or running, the label stays on, and a
+    tick after the verdict queues the full run: taken off, it asked for
+    a run that never came, and the quick green that landed instead
+    released nothing.
 
     `carried` ({sha: base}, from `carried_heads`): a head carried by an
     earlier head's green (`updated_from`) and never run here has its
@@ -3785,7 +3791,15 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
             # An instance's green is no batch's suspect: the check
             # itself runs its own green again.
             continue
+        suspect = QUICK_CONTEXT is not None and (
+            sha in suspects or pr in suspect_prs)
         if kind == "nothing":
+            if suspect and not draft and repo in (None, REPO_SLUG) \
+                    and sha not in state["results"]:
+                out("RERUN-WAITS #%d %s: a red suspect, no verdict yet; %s "
+                    "stays on until it has one, then it runs on the full "
+                    "tier" % (pr, sha[:10], RERUN_LABEL))
+                continue
             todo.append((pr, sha, "drop", None))
             continue
         if sha not in labellers:
@@ -3838,9 +3852,7 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
             # Its tree is green here, and its steps' verdicts are too:
             # a match or a reuse would only post that green again.
             reruns[sha]["force"] = True
-        full = QUICK_CONTEXT is not None and (
-            sha in suspects or pr in suspect_prs)
-        if full:
+        if suspect:
             # A quick green releases no suspect: its run is a full one,
             # forced, so no quick verdict or reuse stands for it.
             reruns[sha]["force"] = reruns[sha]["full"] = True
@@ -3853,7 +3865,7 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
                                      "main": True, "rerun": True}
         log(state_dir, "RERUN #%d %s: was %s; queued by %s%s"
             % (pr, sha[:10], verdict_word(verdict), login,
-               "; on the full tier, a red suspect" if full else ""),
+               "; on the full tier, a red suspect" if suspect else ""),
             when, out)
         todo.append((pr, sha, "rerun" if kind == "red" else "green", login))
     if not reruns:

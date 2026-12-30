@@ -411,6 +411,50 @@ class RerunSuspectFullTier(base.StateCase):
         logged = pathlib.Path(self.state_dir, "verdicts.log").read_text()
         self.assertIn("on the full tier, a red suspect", logged)
 
+    def test_a_suspect_with_no_verdict_yet_keeps_the_label(self):
+        # The Merger labels a suspect while the quick run of the head it
+        # has just updated is still going: the label waits for it.
+        for sha in (SHA_A, SHA_B):  # as recorded, and updated since
+            for entry in ({}, {"started": pc.iso(T0)}):
+                with self.subTest(sha=sha, entry=entry):
+                    self.suspect(sha=sha)
+                    self.write_state({"results": {}, "waiting": {SHA_A: dict(
+                        {"pr": 7, "since": pc.iso(T0)}, **entry)}})
+                    self.assertEqual(self.tick(), 0)
+                    self.assertFalse([c for c in self.run.calls
+                                      if is_unlabel(c["args"])])
+                    self.assertNotIn("reruns", self.state())
+                    self.assertTrue([line for line in self.lines if
+                                     line.startswith("RERUN-WAITS #7 ")])
+                    del self.lines[:]
+
+    def test_its_full_run_is_queued_once_the_quick_verdict_is_in(self):
+        self.suspect()
+        self.write_state({"results": {}, "waiting": {SHA_A: {
+            "pr": 7, "since": pc.iso(T0), "started": pc.iso(T0)}}})
+        self.tick()
+        self.assertEqual(self.spawned, [])
+        self.write_state({"results": {SHA_A: dict(green(), tier="quick")}})
+        self.tick()
+        self.assertTrue(pc.full_rerun(self.state(), SHA_A))
+        self.assertEqual(self.spawned, [((SHA_A, 7, True, 1), {})])
+        self.assertTrue([c for c in self.run.calls if is_unlabel(c["args"])])
+
+    def test_any_other_head_with_no_verdict_loses_the_label(self):
+        self.suspect(sha=SHA_B, pr=8)
+        self.write_state({"results": {}, "waiting": {SHA_A: {
+            "pr": 7, "since": pc.iso(T0), "started": pc.iso(T0)}}})
+        self.tick()
+        self.assertTrue([c for c in self.run.calls if is_unlabel(c["args"])])
+
+    def test_a_draft_suspect_loses_the_label(self):
+        self.write_state({"results": {}, "waiting": {}})
+        for draft, repo in ((True, pc.REPO_SLUG), (False, "other/fork")):
+            todo = pc.take_reruns(
+                self.state(), [(7, SHA_A, draft, repo)], {}, T0,
+                self.state_dir, suspects={SHA_A})
+            self.assertEqual(todo, [(7, SHA_A, "drop", None)])
+
     def test_any_other_labelled_head_runs_quick(self):
         self.suspect(sha=SHA_B, pr=8)
         self.write_state({"results": {SHA_A: dict(red(), tier="quick")}})

@@ -377,7 +377,9 @@ tier any head runs on. A red verdict is what the Merger's
 
 * **[`labels.rerun`](../config.md#keys)** runs a head once more: a red
   head, a green one (forced, matching and reusing nothing), or one
-  given up on (`RERUN`). The label comes off.
+  given up on (`RERUN`). The label comes off. With `checks.quick`, on
+  one of the Merger's red suspects that has no verdict yet it stays on
+  (`RERUN-WAITS`) until it has one; then the head runs on the full tier.
 * **`main_red_issue`** keeps one issue open while the default branch is
   red, comments on each further red head, closes it on the first green
   head, and reopens it when closed too early (`MAIN-RED-REOPENED`). Its
