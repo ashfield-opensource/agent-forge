@@ -3,6 +3,8 @@ for agent-forge, a project checkout with a pin, and an installation."""
 import fcntl
 import os
 import subprocess
+import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -256,7 +258,8 @@ class Install(unittest.TestCase):
         with open(locks.install_lock_path(self.install), "a") as job:
             fcntl.flock(job, fcntl.LOCK_SH)
             self.assertEqual(self.main(), 1)
-            self.assertIn("still hold", self.err[0])
+            self.assertRegex(self.err[0], "^forge-install: WAITING: .*a job still "
+                             "runs on the release installed now")
             self.assertEqual(self.head(), self.v1)
             # forge-cron-run starts nothing new meanwhile.
             self.assertTrue(locks.install_wanted(self.install))
@@ -559,6 +562,69 @@ class Versions(Install):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Holders(unittest.TestCase):
+    """agent-forge #1011: a wait names the jobs it is for."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir, self.lock = tmp.name, os.path.join(tmp.name, "x.lock")
+        open(self.lock, "w").close()
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc")
+    def test_a_real_process(self):
+        path = os.path.join(self.dir, "forge-nap")
+        with open(path, "w") as handle:
+            handle.write("print(flush=True)\nimport time\ntime.sleep(60)\n")
+        self.assertEqual(tool.holders(self.lock), [])
+        with open(self.lock) as held:
+            job = subprocess.Popen([sys.executable, path, "--worker", "abc"],
+                                   pass_fds=(held.fileno(),),
+                                   stdout=subprocess.PIPE)
+        try:
+            job.stdout.readline()
+            self.assertEqual(tool.holders(self.lock),
+                             ["forge-nap --worker abc"])
+        finally:
+            job.kill()
+            job.communicate()
+
+    def named(self, commands, pids="11\n12\n", **more):
+        self.asked = []
+
+        def call(args, **kw):
+            self.asked.append(args)
+            return subprocess.CompletedProcess(
+                args, 0, pids if args[0] == "lsof" else commands, "")
+        return tool.holders(self.lock, call, find=lambda path: None, **more)
+
+    def test_by_lsof_where_there_is_no_proc(self):
+        self.assertEqual(self.named(
+            "python3 /x/bin/forge-cron-run forge-pr-check --tick\n"
+            "python3 /x/bin/forge-pr-check --worker abc --pr 7\n"
+            "sh -c something\n"),
+            ["forge-pr-check --tick", "forge-pr-check --worker abc --pr 7"])
+        self.assertEqual(self.asked[1][-1], "11,12")
+
+    def test_many_and_long_ones_are_cut(self):
+        got = self.named("".join("/b/forge-x --n %d %s\n" % (n, "y" * 200)
+                                 for n in range(5)))
+        self.assertEqual(len(got), 4)
+        self.assertEqual(got[-1], "and 2 more")
+        self.assertEqual(len(got[0]), 100)
+
+    def test_nobody_can_say(self):
+        def broken(args, **kw):
+            raise FileNotFoundError(args[0])
+        self.assertEqual(tool.holders(self.lock, broken,
+                                      find=lambda path: None), [])
+        self.assertEqual(self.named("", pids=""), [])
+        with self.subTest("the message then"), \
+                unittest.mock.patch.object(tool, "holders", lambda lock: []):
+            self.assertTrue(str(tool.Waiting("/x/af", 240)).startswith(
+                "a job still runs on the release installed now, after 240s"))
 
 
 class LinkNewTools(unittest.TestCase):

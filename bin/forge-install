@@ -32,8 +32,9 @@ takes it exclusively to move the installation. First it leaves a marker
 (`<install>.install-wanted`) that stops forge-cron-run starting
 anything new (`INSTALL-PENDING`), so running jobs drain even on a host
 whose checks never all stop at once. It waits up to `--wait` seconds
-(default 240); if they haven't drained, it exits 1, leaving the marker,
-and the next run waits again. The marker is removed once the
+(default 240); if they haven't drained, it says which job it waits for
+(`WAITING`) and exits 1, leaving the marker, and the next run waits
+again. The marker is removed once the
 installation is moved, and one older than an hour (an installer that
 died) is ignored.
 
@@ -129,6 +130,64 @@ class Refused(Exception):
 
 class Failed(Exception):
     """Exit 1: a step failed or timed out, and nothing was changed."""
+
+
+class Waiting(Failed):
+    """Exit 1: jobs still run on the installed release; nothing failed."""
+
+    def __init__(self, install, wait):
+        lock = locks.install_lock_path(install)
+        super().__init__(
+            "%s still runs on the release installed now, after %gs; no new "
+            "job starts until it is over, and the next run waits again (its "
+            "lock: %s)" % (", ".join(holders(lock)) or "a job", wait, lock))
+
+
+# How many of the jobs a wait names.
+HOLDERS = 3
+
+
+def open_in(path, proc="/proc"):
+    """The processes of ours that have the file `path` open, by Linux's
+    /proc; None on a host without it."""
+    if not os.path.isdir(os.path.join(proc, "self", "fd")):
+        return None
+    found = set()
+    for pid in filter(str.isdigit, os.listdir(proc)):
+        fds = os.path.join(proc, pid, "fd")
+        try:
+            if any(os.readlink(os.path.join(fds, fd)) == path
+                   for fd in os.listdir(fds)):
+                found.add(pid)
+        except OSError:             # it ended, or isn't ours
+            continue
+    return found
+
+
+def holders(lock, call=subprocess.run, find=open_in):
+    """The tools that hold the file `lock` open, each as its command line
+    from the tool's name on; [] where neither /proc nor lsof and ps can
+    say."""
+    def lines(*args):
+        try:
+            got = call(args, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        return got.stdout.splitlines()
+    pids = find(os.path.realpath(lock))
+    if pids is None:
+        pids = {p.strip() for p in lines("lsof", "-t", "--", lock)
+                if p.strip().isdigit()}
+    pids = sorted(pids, key=int)
+    if not pids:
+        return []
+    named = []
+    for line in lines("ps", "-ww", "-o", "command=", "-p", ",".join(pids)):
+        tool = re.search(r"(?:^|[/\s])(forge-(?!cron-run\b)[\w-]+.*)", line)
+        if tool and tool.group(1)[:100] not in named:
+            named.append(tool.group(1)[:100])
+    return named[:HOLDERS] + (["and %d more" % (len(named) - HOLDERS)]
+                              if len(named) > HOLDERS else [])
 
 
 def git(args, cwd=None):
@@ -354,9 +413,7 @@ def install_pin(install, url, pin, wait, run=git, dry_run=False,
     check_move(install, url, pin, was, run, older)
     held = drained(install, wait, clock, nap)
     if held is None:
-        raise Failed("jobs still hold %s after %gs (new ones are held off; "
-                     "the next run waits again)"
-                     % (locks.install_lock_path(install), wait))
+        raise Waiting(install, wait)
     with held:
         checkout(install, pin, run)
         os.unlink(locks.install_wanted_path(install))
@@ -486,9 +543,7 @@ def move_into_versions(install, url, wait, run=git, clock=time.monotonic,
         raise Failed("%s has no commit to name its release by" % install)
     held = drained(install, wait, clock, nap)
     if held is None:
-        raise Failed("jobs still hold %s after %gs (new ones are held off; "
-                     "the next run waits again)"
-                     % (locks.install_lock_path(install), wait))
+        raise Waiting(install, wait)
     with held:
         if os.path.islink(install) or not os.path.isdir(install):
             # Moved meanwhile, by another run: nothing left to move.
@@ -663,7 +718,9 @@ def main(argv=None, run=git, out=print, err=None, environ=None,
         err("forge-install: %s" % why)
         return 2
     except Failed as why:
-        err("forge-install: FAILED: %s; %s is unchanged" % (why, install))
+        err("forge-install: %s: %s; %s is unchanged" % (
+            "WAITING" if isinstance(why, Waiting) else "FAILED", why,
+            install))
         return 1
 
 

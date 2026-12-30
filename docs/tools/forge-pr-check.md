@@ -495,8 +495,9 @@ Otherwise `CLAIM-LOST #<pr> <sha> to <host>`: the head stays waiting,
 marked `claimed`, and no slot here takes it until that lease lapses. A
 claim that can't be posted or read is `CLAIM-FAILED`, and the head
 waits for the next tick. Each tick renews a running head's claim once
-it is `renew_minutes` old (`RENEWED`); a run another host's claim now
-beats is stopped (`STOPPED-CLAIM`).
+it is `renew_minutes` old (`RENEWED`), and the run does so itself up to
+two minutes later when no tick has, as while `forge-install` waits for
+it. A run another host's claim now beats is stopped (`STOPPED-CLAIM`).
 
 **Roles.** With the block, a host works out its role from its name
 (`$FORGE_PR_CHECK_HOST`, else its hostname): the home host (the

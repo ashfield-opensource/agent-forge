@@ -5428,18 +5428,57 @@ def claimed_elsewhere(state, when):
     return got
 
 
-def renew_claim(state_dir, claims, got, when, stop, out=print):
+# How often a worker looks whether its claim is due.
+RENEW_LOOK_S = 30
+
+
+def renew_late():
+    """How much later than a tick a worker renews its own claim: two
+    minutes, or half of what the lease leaves after renew_minutes."""
+    lease, renew = config.helper_lease(HELPERS)
+    return datetime.timedelta(minutes=min(2, (lease - renew) / 2))
+
+
+class Renewer:
+    """Renews a running worker's claim when no tick does (agent-forge
+    #1011): a new release that waits for this very run holds every tick
+    off, and the lease would lapse under it. `renew()` does it when due
+    and says whether the run was stopped; asked every RENEW_LOOK_S."""
+
+    def __init__(self, renew, out=print):
+        self.renew, self.out = renew, out
+        self.over = threading.Event()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+
+    def watch(self):
+        while not self.over.wait(RENEW_LOOK_S):
+            try:
+                if self.renew():
+                    return
+            except Exception as err:
+                self.out("CLAIM-FAILED: its renewal: %s: %s"
+                         % (type(err).__name__, err))
+
+    def end(self):
+        """No renewal is under way or starts after this returns."""
+        self.over.set()
+        self.thread.join()
+
+
+def renew_claim(state_dir, claims, got, when, stop, out=print,
+                late=datetime.timedelta(0)):
     """designs/0066: post the claim of the head a slot runs again once
-    its newest is checks.helpers.renew_minutes old, and judge it as a
-    new claim is judged. A run whose claim another host's now beats is
-    stopped (`STOPPED-CLAIM`), its head left waiting, marked claimed.
-    Returns whether it was stopped."""
+    its newest is checks.helpers.renew_minutes (and `late`) old, and
+    judge it as a new claim is judged. A run whose claim another host's
+    now beats is stopped (`STOPPED-CLAIM`), its head left waiting,
+    marked claimed. Returns whether it was stopped."""
     pr, sha, since, pid, _ = got
     with state_lock(state_dir):
         entry = load(state_dir)["waiting"].get(sha) or {}
     mark = entry.get("claim")
     try:
-        due = mark and when - parse(mark["posted"]) >= renew_every()
+        due = mark and when - parse(mark["posted"]) >= renew_every() + late
     except (KeyError, TypeError, ValueError):
         due = False
     if not due:
@@ -12329,7 +12368,7 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
         # A prediction is no pull request's head: it gets no status.
         post = None
     name = who(pr, main)
-    claim = None
+    claim = renewer = None
     # agent-forge #623: a pull request's head's run says it is running,
     # so a tick can tell a run a container restart cut short.
     stamped = not (ahead or main or warm)
@@ -12360,6 +12399,15 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                     pr, sha[:10], claim["winner"]), started, out)
                 settled = True
                 return 0
+            renewer = Renewer(lambda: renew_claim(
+                state_dir, claims, (pr, sha, iso(started), os.getpid(), None),
+                now_utc(), stop_worker, out, renew_late()), out)
+            claimed_post = post
+
+            def post(*args, **kwargs):
+                # A renewal, a pending status, never lands after these.
+                renewer.end()
+                return claimed_post(*args, **kwargs)
         if ahead or main:
             status, detail = prepare_ahead(repo, wt, sha, run)
         else:
@@ -13169,6 +13217,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
         # SIG_IGN, which the chained tick would inherit.
         signal.signal(signal.SIGTERM, lambda signum, frame: None)
         mark_ending(held)
+        if renewer is not None:
+            renewer.end()
         if stamped:
             try:
                 clear_running(state_dir, sha)

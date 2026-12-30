@@ -4,8 +4,12 @@ digest every verdict carries, and the rule that takes another host's
 verdict only when its step and toolchain digests are this host's."""
 
 import datetime
+import signal
 import socket
+import threading
+import time
 import unittest
+from unittest import mock
 
 from agent_forge import config
 from tests.helpers import example
@@ -380,6 +384,127 @@ class WorkerClaims(StateCase):
         self.assertIn("STOPPED #7 aaaaaaaaaa after 600s: its claim was lost "
                       "to build-2; no verdict here", pathlib.Path(
                           self.state_dir, "verdicts.log").read_text())
+
+    def renewing(self, age, *answers, seconds=0.3):
+        """The worker's result and posts, and its claimer, with a claim
+        `age` minutes old while its step runs for up to `seconds`."""
+        self.queue()
+        os.makedirs(os.path.join(self.state_dir, "wt", ".git"),
+                    exist_ok=True)
+        claimer = FakeClaimer(won(), *answers)
+
+        def slow(args):
+            state = self.state()
+            state["waiting"][SHA_A]["claim"]["posted"] = pc.iso(
+                pc.now_utc() - datetime.timedelta(minutes=age))
+            self.write_state(state)
+            until = time.monotonic() + seconds
+            while time.monotonic() < until and (
+                    not answers or len(claimer.calls) < 2):
+                time.sleep(0.01)
+            time.sleep(0.05)
+            return done(args)
+        run = self.run_for()
+        run.rules.insert(0, (lambda a: a == ["make", "test"], slow))
+        posts = []
+        with mock.patch.object(pc, "RENEW_LOOK_S", 0.01), \
+                mock.patch.object(pc, "stop_worker", lambda pid: os.kill(
+                    pid, signal.SIGTERM) or True):
+            rc = pc.worker("/repo", self.state_dir, SHA_A, 7, run,
+                           self.lines.append, pc.now_utc,
+                           lambda *a, **k: posts.append(
+                               a + (len(claimer.calls),)) or True,
+                           claims=claimer)
+        self.assertEqual([t for t in threading.enumerate()
+                          if t is not threading.main_thread()], [])
+        return rc, posts, claimer
+
+    def test_a_run_renews_its_own_claim_when_no_tick_does(self):
+        rc, posts, claimer = self.renewing(10.1, won(), seconds=10)
+        self.assertEqual(rc, 0)
+        self.assertEqual(claimer.calls, [(SHA_A, "vm/build-and-test")] * 2)
+        self.assertEqual([p[1] for p in posts], ["success"])
+        self.assertIn("RENEWED #7 aaaaaaaaaa: its claim, lease 20 minutes",
+                      self.lines)
+
+    def test_no_renewal_lands_after_the_verdict(self):
+        self.queue()
+        os.makedirs(os.path.join(self.state_dir, "wt", ".git"),
+                    exist_ok=True)
+        under_way, order = threading.Event(), []
+
+        class Slow(FakeClaimer):
+            def claim(self, sha, context):
+                if self.calls:
+                    under_way.set()
+                    time.sleep(0.2)
+                    order.append("renewal")
+                return super().claim(sha, context)
+
+        def step(args):
+            state = self.state()
+            state["waiting"][SHA_A]["claim"]["posted"] = pc.iso(
+                pc.now_utc() - datetime.timedelta(minutes=11))
+            self.write_state(state)
+            under_way.wait(10)
+            return done(args)
+        run = self.run_for()
+        run.rules.insert(0, (lambda a: a == ["make", "test"], step))
+        with mock.patch.object(pc, "RENEW_LOOK_S", 0.01):
+            pc.worker("/repo", self.state_dir, SHA_A, 7, run,
+                      self.lines.append, pc.now_utc,
+                      lambda sha, state, *a, **k: order.append(state) or True,
+                      claims=Slow(won(), won()))
+        self.assertEqual(order, ["renewal", "success"])
+
+    def test_a_tick_comes_first(self):
+        # Due for a tick from 8 minutes on, for the run from 10.
+        rc, posts, claimer = self.renewing(9.9)
+        self.assertEqual((rc, len(claimer.calls)), (0, 1))
+
+    def test_a_run_whose_renewal_loses_stops(self):
+        self.addCleanup(signal.signal, signal.SIGTERM,
+                        signal.getsignal(signal.SIGTERM))
+        rc, posts, claimer = self.renewing(12, lost(at=pc.now_utc()),
+                                           seconds=10)
+        self.assertEqual((rc, posts), (3, []))
+        self.assertEqual(
+            self.state()["waiting"][SHA_A]["claimed"]["host"], "build-2")
+
+    def test_a_renewal_that_fails_is_tried_again(self):
+        def boom(*args, **kwargs):
+            raise RuntimeError("no")
+        calls = []
+        got = pc.Renewer.__new__(pc.Renewer)
+        with mock.patch.object(pc, "RENEW_LOOK_S", 0.001):
+            got.__init__(lambda: calls.append(1) or (
+                boom() if len(calls) == 1 else True), self.lines.append)
+            got.thread.join(5)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("CLAIM-FAILED: its renewal: RuntimeError: no",
+                      self.lines)
+
+    def test_the_verdict_waits_for_a_renewal_under_way(self):
+        begun, order = threading.Event(), []
+
+        def slow():
+            begun.set()
+            time.sleep(0.1)
+            order.append("renewed")
+        with mock.patch.object(pc, "RENEW_LOOK_S", 0.001):
+            got = pc.Renewer(slow)
+            begun.wait(5)
+            got.end()
+        order.append("verdict")
+        time.sleep(0.05)
+        self.assertEqual(order, ["renewed", "verdict"])
+
+    def test_how_much_later(self):
+        for lease, renew, late in (20, 8, 2), (10, 8, 1), (9, 8, 0.5):
+            with mock.patch.object(pc, "HELPERS", {
+                    "lease_minutes": lease, "renew_minutes": renew}):
+                self.assertEqual(pc.renew_late(),
+                                 datetime.timedelta(minutes=late))
 
     def test_without_claims_the_running_pending_is_posted(self):
         self.queue()

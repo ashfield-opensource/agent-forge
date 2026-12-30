@@ -150,8 +150,12 @@ pins are compared as usual.
   hands it on to what it starts, such as a build-check worker. So the
   exclusive lock means every job has finished. It then checks out the
   pin and removes the marker.
-* **Jobs don't finish within `--wait` seconds**: it exits 1 and leaves
-  the marker, so new jobs stay held off and the next run waits again.
+* **Jobs don't finish within `--wait` seconds**: it says which job it
+  waits for (`WAITING: forge-pr-check --worker … still runs on the
+  release installed now`), exits 1 and leaves the marker, so new jobs
+  stay held off and the next run waits again. Nothing has failed. A host
+  whose jobs run for long is better off with `--versions`, where nothing
+  waits.
   A marker more than an hour old was left by an installer that died,
   and `forge-cron-run` ignores it.
 
