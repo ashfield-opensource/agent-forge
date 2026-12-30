@@ -3,6 +3,8 @@ forge-pr-check both ask here whether a pull request is in an instance's
 scope: were they to differ, the Merger would wait for a check that
 never runs."""
 
+import tempfile
+
 # The green forge-pr-check ends a head's pending status with when the
 # head has left an instance's scope. Nothing ran, so forge-merger
 # doesn't count it as the instance's verdict (agent-forge #947).
@@ -68,14 +70,13 @@ def scope(git, commits, head):
     lists, sorted: what a check's `pull_requests.paths` are matched
     with. None when git can't say.
 
-    With two merge bases, `since` also lists what the default branch
+    With several merge bases, `since` also lists what the default branch
     alone changed, as in a stack whose lower layer has merged. Here a
-    path of those counts only when `head` differs in it from the two
-    bases merged, or when one base no longer has it (`own`). Where that
-    can't be told, and with any other number of bases, all of `since`'s
-    count."""
+    path of those counts only when `head` differs in it from the bases
+    merged, or when it went away on the way there (`own`). Where that
+    can't be told, all of `since`'s count."""
     paths = since(git, commits, head)
-    if not paths or len(commits) != 2:
+    if not paths or len(commits) < 2:
         return paths
     mine = own(git, commits, head)
     return paths if mine is None else [p for p in paths if p in mine]
@@ -83,26 +84,50 @@ def scope(git, commits, head):
 
 def own(git, commits, head):
     """designs/0080: the paths in which `head` differs from the tree git
-    makes by merging the two `commits`, and those of their common
-    ancestor that one of them no longer has, which may have been renamed
-    there. None when they conflict, have no single common ancestor, or
+    makes by merging `commits` one after another, in the order of their
+    ids, and those which a side of one of these merges no longer has and
+    their common ancestor had: they may have been renamed there. None
+    when a merge conflicts, its sides have no single common ancestor, or
     git can't say. merge.directoryRenames is git's own for merging
     bases: with another value the tree could have a file elsewhere."""
-    ancestor = bases(git, *commits)
-    if ancestor is None or len(ancestor) != 1:
-        return None
-    merged = git("-c", "merge.directoryRenames=false", "merge-tree",
-                 "--write-tree", "--no-messages", *commits)
-    if merged.returncode != 0:
-        return None
-    paths = between(git, (merged.stdout or "").strip(), head)
-    if paths is None:
-        return None
-    mine = set(paths)
-    for commit in commits:
-        gone = git("diff", "--name-only", "--no-renames", "--diff-filter=D",
-                   ancestor[0], commit)
-        if gone.returncode != 0:
+    first, *others = sorted(commits)
+    merged, tree, mine = first, None, set()
+    for other in others:
+        if tree is not None:
+            merged = joined(git, tree, merged, before)
+        ancestor = bases(git, merged, other) if merged else None
+        if ancestor is None or len(ancestor) != 1:
             return None
-        mine.update(listed(gone.stdout or ""))
-    return mine
+        got = git("-c", "merge.directoryRenames=false", "merge-tree",
+                  "--write-tree", "--no-messages", merged, other)
+        if got.returncode != 0:
+            return None
+        tree, before = (got.stdout or "").strip(), other
+        for side in (merged, other):
+            gone = git("diff", "--name-only", "--no-renames",
+                       "--diff-filter=D", ancestor[0], side)
+            if gone.returncode != 0:
+                return None
+            mine.update(listed(gone.stdout or ""))
+    paths = between(git, tree, head)
+    return None if paths is None else mine.union(paths)
+
+
+def joined(git, tree, *parents):
+    """The commit of `tree` with `parents`, which no branch points to,
+    so that git can find its common ancestor with the next merge base;
+    None when it can't be written. Everything in it is given, whatever
+    the host's git is set to, so the same bases always make the same
+    commit, and asking again adds none."""
+    who = "agent-forge <agent-forge@localhost> 0 +0000"
+    text = "tree %s\n%sauthor %s\ncommitter %s\n\nMerge bases, merged " \
+        "(designs/0080)\n" % (
+            tree, "".join("parent %s\n" % p for p in parents), who, who)
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".commit") as handle:
+            handle.write(text)
+            handle.flush()
+            got = git("hash-object", "-t", "commit", "-w", handle.name)
+    except OSError:                     # no room for the file, say
+        return None
+    return (got.stdout or "").strip() if got.returncode == 0 else None

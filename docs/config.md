@@ -2132,9 +2132,9 @@ request's head is run only when the pull request carries `label`, or
 changes a path one of `paths` matches; any other head gets no status
 from this instance at all. The paths are those in which the head differs
 from its merge base with the default branch, a rename under both names.
-A head can have two merge bases, as in a stack whose lower layer has
-merged. It is then compared with the two merged together, so that what
-only the default branch changed doesn't count
+A head can have several merge bases, as in a stack whose lower layers
+have merged. It is then compared with all of them merged together, so
+that what only the default branch changed doesn't count
 ([designs/0080](designs/0080-count-a-heads-paths-from-its-merge-bases-together.md)
 has the exact rule); where that can't be told, a path counts when the
 head differs in it from any of its merge bases. git reads the paths in

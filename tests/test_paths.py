@@ -1,6 +1,8 @@
 """agent_forge.paths: a pull request's paths, read the same way by
 forge-merger and forge-pr-check."""
+import errno
 import json
+import itertools
 import os
 import random
 import subprocess
@@ -185,6 +187,39 @@ class BothTools(tfm.RepoCase):
             self.assertEqual(pc.scope_of(self.repo.path, head),
                              {"own": "changes upper.txt"})
 
+    def test_a_second_layer_merging_leaves_it_out_still(self):
+        """agent-forge #977: two layers merge one after the other, and
+        the head left out with two bases is judged again with three."""
+        self.start("one")
+        one = self.repo.commit("one.txt", "1\n", "one")
+        self.start("main")
+        self.repo.commit("mac/x.txt", "x\n", "on main")
+        self.repo.push("main")
+        self.start("two")
+        two = self.repo.commit("two.txt", "2\n", "two")
+        self.start("main")
+        theirs = self.repo.commit("mac/y.txt", "y\n", "on main again")
+        self.repo.push("main")
+        self.start("upper", one)
+        self.repo.merge(two)
+        self.repo.merge(theirs)
+        head = self.repo.commit("upper.txt", "upper\n", "upper")
+        for count, layer, others in ((2, two, ["one.txt"]), (3, one, [])):
+            run_git(self.repo.path, "checkout", "-q", "main")
+            self.repo.commit("mac/z.txt", "%d\n" % count, "on main")
+            self.repo.merge(layer)
+            self.repo.push("main")
+            self.assertEqual(len(pc.git_bases(head, self.repo.path)), count)
+            self.assertEqual(self.both(head), others + ["upper.txt"])
+            self.assertFalse(m.in_scope(
+                self.repo.path, tfm.pr(6, tfm.T1, head=head),
+                self.repo.main_tip(), {}, ("mac/*",), None))
+            with mock.patch.object(pc, "SCOPED",
+                                   {"device": (("mac/*",), None)}):
+                self.assertEqual(pc.scope_of(self.repo.path, head), {})
+        # Without the rule it would count what main changed.
+        self.assertIn("mac/y.txt", pc.tree_changes(self.repo.path, head))
+
     def test_what_else_lists_paths_lists_as_before(self):
         head = self.upper_layer()
         every = ["lower.txt", "mac/x.txt", "upper.txt"]
@@ -215,6 +250,12 @@ class Scope(unittest.TestCase):
         run_git(tmp.name, "config", "user.name", "t")
         run_git(tmp.name, "config", "user.email", "t@example.com")
         self.path, self.git, self.blobs = tmp.name, git_at(tmp.name), {}
+        # The same commits, so the same order of their ids, every time.
+        dates = mock.patch.dict("os.environ", {
+            "GIT_AUTHOR_DATE": "1700000000 +0000",
+            "GIT_COMMITTER_DATE": "1700000000 +0000"})
+        dates.start()
+        self.addCleanup(dates.stop)
 
     def blob(self, text):
         if text not in self.blobs:
@@ -224,7 +265,7 @@ class Scope(unittest.TestCase):
                 check=True).stdout.strip()
         return self.blobs[text]
 
-    def commit(self, files, *parents):
+    def commit(self, files, *parents, message="c"):
         """A commit of `files`, {path: text}."""
         run_git(self.path, "read-tree", "--empty")
         if files:
@@ -236,19 +277,21 @@ class Scope(unittest.TestCase):
                 text=True, check=True)
         args = [a for p in parents for a in ("-p", p)]
         return run_git(self.path, "commit-tree", run_git(
-            self.path, "write-tree"), *args, "-m", "c")
+            self.path, "write-tree"), *args, "-m", message)
 
-    def crossed(self, root, one, two, head, git=None):
-        """(since, scope) of a head whose two merge bases, `one` and
-        `two`, were each made from `root`, whichever comes first."""
+    def crossed(self, root, *bases, git=None):
+        """(since, scope) of a head, the last of `bases`, whose merge
+        bases, the others, were each made from `root`, in any order."""
+        *bases, head = bases
         top = self.commit(root)
-        found = [self.commit(one, top), self.commit(two, top)]
+        found = [self.commit(files, top) for files in bases]
         head = self.commit(head, *found)
         git = git or self.git
-        got, swapped = ((paths.since(git, order, head),
+        got, *others = [(paths.since(git, order, head),
                          paths.scope(git, order, head))
-                        for order in (found, found[::-1]))
-        self.assertEqual(got, swapped)
+                        for order in itertools.permutations(found)]
+        for other in others:
+            self.assertEqual(got, other)
         return got
 
     def test_what_only_one_base_changed_doesnt_count(self):
@@ -290,17 +333,14 @@ class Scope(unittest.TestCase):
             ask = git_at(self.path, "-c", "merge.directoryRenames=" + value)
             _, scope = self.crossed(
                 old, moved, dict(old, **{"old/more": "more\n"}),
-                dict(moved, **{"new/more": "more\n"}), ask)
+                dict(moved, **{"new/more": "more\n"}), git=ask)
             self.assertIn("old/more", scope, value)
 
-    def test_other_numbers_of_bases_count_as_before(self):
-        root = {"a": "0", "b": "0", "c": "0"}
-        top = self.commit(root)
-        found = [self.commit(dict(root, **{n: "1"}), top) for n in root]
-        head = self.commit({"a": "1", "b": "1", "c": "1"}, *found)
-        for some in (found, found[:1]):
-            self.assertEqual(paths.scope(self.git, some, head),
-                             paths.since(self.git, some, head))
+    def test_one_base_or_none(self):
+        root = {"a": "0", "b": "0"}
+        base = self.commit(root)
+        head = self.commit(dict(root, a="1"), base)
+        self.assertEqual(paths.scope(self.git, [base], head), ["a"])
         self.assertIsNone(paths.scope(self.git, None, head))
 
     def test_bases_without_one_common_ancestor_count_as_before(self):
@@ -329,7 +369,8 @@ class Scope(unittest.TestCase):
                 return got
             self.assertEqual(self.crossed(
                 root, dict(root, a="1"), dict(root, b="1"),
-                {"a": "1", "b": "1"}, ask)[1], ["a", "b"], (fails, code))
+                {"a": "1", "b": "1"}, git=ask)[1], ["a", "b"],
+                (fails, code))
 
     def test_as_before_when_the_merged_tree_cant_be_compared(self):
         def ask(*args):
@@ -339,20 +380,131 @@ class Scope(unittest.TestCase):
         root = {"a": "0", "b": "0"}
         self.assertEqual(self.crossed(
             root, dict(root, a="1"), dict(root, b="1"),
-            {"a": "1", "b": "1"}, ask)[1], ["a", "b"])
+            {"a": "1", "b": "1"}, git=ask)[1], ["a", "b"])
+
+    def test_three_bases_count_only_the_heads_own_change(self):
+        root = {"a": "0", "b": "0", "c": "0", "d": "0"}
+        three = [dict(root, **{n: "1"}) for n in "abc"]
+        self.assertEqual(self.crossed(
+            root, *three, {n: "1" for n in "abcd"}),
+            (["a", "b", "c", "d"], ["d"]))
+        # A head that takes back what one base changed, whichever it is.
+        for back in "abc":
+            head = dict({n: "1" for n in "abc"}, d="0", **{back: "0"})
+            self.assertEqual(self.crossed(root, *three, head)[1], [back])
+
+    def test_a_path_gone_from_any_of_three_bases_counts(self):
+        root = {"a": "0", "b": "0", "c": "0"}
+        self.assertEqual(self.crossed(
+            root, {"b": "0", "c": "0"}, dict(root, b="1"),
+            dict(root, c="1"), {"b": "1", "c": "1"}),
+            (["a", "b", "c"], ["a"]))
+
+    def test_gone_from_the_base_with_the_lowest_or_the_highest_id(self):
+        # The merge bases are merged by their ids, so each side of a
+        # merge has to be looked at.
+        root = {"a": "0", "b": "0", "c": "0"}
+        top = self.commit(root)
+        others = [self.commit(dict(root, **{n: "1"}), top) for n in "bc"]
+        for place in (0, 2):
+            gone = next(c for c in (self.commit(
+                {"b": "0", "c": "0"}, top, message=str(n))
+                for n in itertools.count()) if sorted(
+                    [c, *others]).index(c) == place)
+            found = [gone, *others]
+            head = self.commit({"b": "1", "c": "1"}, *found)
+            self.assertEqual(paths.scope(self.git, found, head), ["a"], place)
+
+    def test_three_bases_of_which_two_conflict_count_as_before(self):
+        root = {"a": "0", "b": "0", "c": "0"}
+        every, scope = self.crossed(
+            root, dict(root, a="1"), dict(root, b="1"),
+            dict(root, a="2", c="1"), {"a": "1", "b": "1", "c": "1"})
+        self.assertEqual((every, scope), (["a", "b", "c"],) * 2)
+
+    def test_three_bases_without_one_common_ancestor(self):
+        """Two bases merged and a third that holds a commit of each:
+        git finds two common ancestors, once the third comes last."""
+        root = {n: "0" for n in "abcde"}
+        top = self.commit(root)
+        one = self.commit(dict(root, a="1"), top)
+        two = self.commit(dict(root, b="1"), top)
+        found = [self.commit(dict(root, a="1", c="1"), one),
+                 self.commit(dict(root, b="1", d="1"), two)]
+        third = (self.commit(dict(root, a="1", b="1", e=str(n)), one, two)
+                 for n in itertools.count(1))
+        found.append(next(c for c in third if c > max(found)))
+        head = self.commit(dict({n: "1" for n in "abcd"}, e="0"), *found)
+        self.assertEqual(paths.scope(self.git, found, head),
+                         paths.since(self.git, found, head))
+
+    def test_the_commit_in_between_is_always_the_same(self):
+        root = {"a": "0", "b": "0", "c": "0"}
+        top = self.commit(root)
+        found = [self.commit(dict(root, **{n: "1"}), top) for n in root]
+        head = self.commit({"a": "1", "b": "1", "c": "1"}, *found)
+
+        def objects():
+            return self.git("cat-file", "--batch-all-objects",
+                            "--batch-check").stdout
+        before = objects()
+        self.assertEqual(paths.scope(self.git, found, head), [])
+        once = objects()
+        self.assertEqual(once.count(" commit "),
+                         before.count(" commit ") + 1)
+        other = git_at(self.path, "-c", "user.name=other",
+                       "-c", "core.autocrlf=true")
+        with mock.patch.dict("os.environ", GIT_AUTHOR_NAME="other",
+                             GIT_COMMITTER_DATE="1700000000 +0100"):
+            self.assertEqual(paths.scope(other, found[::-1], head), [])
+        self.assertEqual(objects(), once)
+
+    def test_three_bases_as_before_when_git_cant_write(self):
+        def ask(*args):
+            if "hash-object" in args:
+                return subprocess.CompletedProcess(args, 128, "", "full")
+            return self.git(*args)
+        root = {"a": "0", "b": "0", "c": "0"}
+        self.assertEqual(self.crossed(
+            root, *(dict(root, **{n: "1"}) for n in "abc"),
+            {"a": "1", "b": "1", "c": "1"}, git=ask)[1], ["a", "b", "c"])
+
+    def test_three_bases_as_before_when_the_temporary_folder_is_full(self):
+        root = {"a": "0", "b": "0", "c": "0"}
+        full = OSError(errno.ENOSPC, "No space left on device")
+        for fails in ("write", "open"):
+            handle = mock.MagicMock()
+            handle.__enter__.return_value.write.side_effect = full
+            # As a real file's: it lets the error through.
+            handle.__exit__.return_value = False
+            with mock.patch.object(
+                    paths.tempfile, "NamedTemporaryFile",
+                    return_value=handle,
+                    side_effect=full if fails == "open" else None):
+                self.assertEqual(self.crossed(
+                    root, *(dict(root, **{n: "1"}) for n in "abc"),
+                    {"a": "1", "b": "1", "c": "1"})[1], ["a", "b", "c"])
 
     def test_random_histories_miss_nothing_since_finds(self):
         """The design's comparison: whatever a real, clean merge of the
         head changes and `since` lists, `scope` lists too."""
-        rand, fewer, merged = random.Random(RANDOM_SEED), 0, 0
-        names = ["f%d" % i for i in range(5)]
+        for count, cases in (2, RANDOM_CASES), (3, 25), (4, 25):
+            with self.subTest(bases=count):
+                self.random_histories(count, cases)
+
+    def random_histories(self, count, cases):
+        rand, fewer, merged = random.Random(RANDOM_SEED + count), 0, 0
+        names = ["old/f0", "old/f1", "f2", "f3", "f4"]
         shared = "".join("line %d\n" % i for i in range(12))
 
         def edit(files, most):
             files = dict(files)
             for _ in range(rand.randint(0, most)):
                 name, what = rand.choice(names), rand.random()
-                if what < .2:
+                if what < .1:       # a whole directory moves
+                    files = {n.replace("old/", "new/"): text
+                             for n, text in files.items()}
+                elif what < .25:
                     files.pop(name, None)
                 elif what < .45 and files:
                     files[name] = files.pop(rand.choice(sorted(files)))
@@ -361,23 +513,23 @@ class Scope(unittest.TestCase):
                                                 rand.randint(0, 3))
             return files
 
-        def mix(one, two):
-            """Any merge of the two, also a wrong one."""
+        def mix(sides):
+            """Any merge of them, also a wrong one."""
             files = {}
-            for name in sorted(set(one) | set(two)):
-                text = rand.choice((one, two)).get(name)
+            for name in sorted(set().union(*sides)):
+                text = rand.choice(sides).get(name)
                 if text is not None:
                     files[name] = text
             return edit(files, 1)
-        for case in range(RANDOM_CASES):
+        for case in range(cases):
             root = {n: "%s%s0\n" % (n, shared) for n in names[:4]}
             top = self.commit(root)
-            one, two = edit(root, 2), edit(root, 2)
-            found = [self.commit(dict(one, one="1"), top),
-                     self.commit(dict(two, two="2"), top)]
-            both = {"one": "1", "two": "2"}
-            main = self.commit(dict(mix(one, two), **both), *found)
-            head = self.commit(dict(mix(one, two), **both), *found[::-1])
+            sides = [edit(root, 2) for _ in range(count)]
+            marks = {"mark%d" % i: str(i) for i in range(count)}
+            found = [self.commit(dict(side, **{mark: marks[mark]}), top)
+                     for side, mark in zip(sides, marks)]
+            main = self.commit(dict(mix(sides), **marks), *found)
+            head = self.commit(dict(mix(sides), **marks), *found[::-1])
             self.assertEqual(paths.bases(self.git, main, head),
                              sorted(found))
             every = set(paths.since(self.git, found, head))
@@ -390,8 +542,8 @@ class Scope(unittest.TestCase):
                 merged += 1
                 real = set(paths.between(self.git, main, got.stdout.strip()))
                 self.assertEqual(real & every - scope, set(), case)
-        self.assertGreater(fewer, RANDOM_CASES // 2)
-        self.assertGreater(merged, RANDOM_CASES // 4)
+        self.assertGreater(fewer, cases // 2)
+        self.assertGreater(merged, cases // 4)
 
 
 if __name__ == "__main__":
