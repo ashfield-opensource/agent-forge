@@ -293,10 +293,10 @@ logs `FLAKE`.
   is tried on cron's next tick.
 * **A stale cache.** A red matching `cache_fault_text` clears the
   slot's `incremental` directories and those crates' `.fingerprint`
-  directories, and runs the head again at once (`CACHE-FAULT`); a
-  second match stands. The failing crates' sessions are moved to
-  `cache-fault/` in the state directory, for comparison; the newest
-  three are kept.
+  directories (from cargo 1.100 on, their units in `build`), and runs
+  the head again at once (`CACHE-FAULT`); a second match stands. The
+  failing crates' sessions are moved to `cache-fault/` in the state
+  directory, for comparison; the newest three are kept.
 * **A crash in a crate the tree leaves alone** (`cache_fault_crash`,
   agent-forge #688). A failed step whose unit died by one of its
   `signals`, in a crate that neither the tree nor any member of a

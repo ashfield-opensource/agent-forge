@@ -138,7 +138,9 @@ slot's lock is still held, every directory directly in an
 each of those crates' `.fingerprint/<crate>-*` directories: without
 them, cargo takes the crates' last build as fresh and links its objects
 again, so a fault in a library rather than its incremental state
-faulted the rerun too. The sessions of the crates the tail names as
+faulted the rerun too. From cargo 1.100 on, whose units have a
+directory each (`build/<package>/<hash>`), those crates' units go
+(agent-forge #975). The sessions of the crates the tail names as
 failing (`could not compile `<crate>``) are moved, not removed, to
 `cache-fault/<time>-<sha>-<slot>/` in the state directory, so that a
 faulty cache can be compared with a good one later; the newest three
@@ -1097,7 +1099,8 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from agent_forge import (ahead as ahead_tries, check_refs,  # noqa: E402
+from agent_forge import (ahead as ahead_tries, cargo,  # noqa: E402
+                         check_refs,
                          claims as claiming,
                          config, github, locks, markers, nightly,
                          paths as git_paths, quiet, trace, untimed)
@@ -8262,16 +8265,26 @@ def moved_fingerprints(root, incremental, crate, dest):
     """Move the `.fingerprint/<crate>-<hash>` directories beside the
     `incremental` directory `incremental` (in its profile, under the
     cache `root`) into `dest`, as quarantine_sessions moves sessions.
-    Only what resolves inside `root` moves."""
-    prints = os.path.join(os.path.dirname(incremental), ".fingerprint")
+    Only what resolves inside `root` moves. In cargo's new layout
+    (agent_forge/cargo.py) the `fingerprint` of each unit of the
+    package's moves, and the rest of the unit goes where cargo makes it
+    again."""
+    profile = os.path.dirname(incremental)
+    prints = os.path.join(profile, ".fingerprint")
     try:
         names = os.listdir(prints)
     except OSError:
-        return
-    for name in names:
-        path = os.path.join(prints, name)
-        if os.path.islink(path) or not os.path.isdir(path) \
-                or unit_crate(name) != crate:
+        names = []
+    paths = [os.path.join(prints, name) for name in names
+             if unit_crate(name) == crate]
+    rest = {}
+    for unit in crate_units(os.path.join(profile, "build"), {crate}):
+        path = os.path.join(unit, "fingerprint")
+        paths.append(path)
+        if cargo.rebuilt_when_missing(unit):
+            rest[path] = unit
+    for path in paths:
+        if os.path.islink(path) or not os.path.isdir(path):
             continue
         real = os.path.realpath(path)
         if not real.startswith(root + os.sep):
@@ -8283,6 +8296,21 @@ def moved_fingerprints(root, incremental, crate, dest):
             os.rename(real, target)
         except OSError:
             continue
+        if path in rest:
+            shutil.rmtree(rest[path], ignore_errors=True)
+
+
+def crate_units(build, crates):
+    """The units of `crates` in `build`, a profile's `build` directory,
+    in cargo's new layout: one directory a package, with its name."""
+    try:
+        dirs = os.listdir(build)
+    except OSError:
+        return []
+    return [unit for package, units in cargo.take_packages(
+                build, dirs).items()
+            if os.path.basename(package).replace("-", "_") in crates
+            for unit in units]
 
 
 # checks.cache_fault_keep (agent-forge #814): ((texts, paths, files)):
@@ -8310,7 +8338,8 @@ def clear_fingerprints(state_dir, slot, crates):
     cache fault that lives in a library, not in its incremental state,
     would then fault the rerun too (two heads in one slot on
     2026-11-15). With them gone, cargo builds those crates, and what
-    depends on them, again. Same safety rules as clear_incremental."""
+    depends on them, again. In cargo's new layout (agent_forge/cargo.py)
+    the crates' units go. Same safety rules as clear_incremental."""
     if not crates:
         return 0
     roots = slot_cache_roots(state_dir, slot)
@@ -8322,6 +8351,10 @@ def clear_fingerprints(state_dir, slot, crates):
                 # may hold millions of files.
                 dirs[:] = [d for d in dirs
                            if d not in ("deps", "incremental")]
+                gone += sum(
+                    cargo.forget(unit) for unit in crate_units(top, crates)
+                    if os.path.realpath(unit).startswith(root + os.sep))
+                cargo.take_packages(top, dirs)
                 continue
             for d in dirs:
                 path = os.path.join(top, d)
@@ -10484,6 +10517,10 @@ def prune_caches(roots, limit, now, main_since=None, main_until=None):
        it is kept for a disk that would otherwise fill. Between the
        limit and the ceiling, what is over is returned as `over`.
 
+    In cargo's new layout (agent_forge/cargo.py) pass 1 goes by unit
+    (`prune_unit`), and a package's directory is never taken for a `deps`
+    or an `incremental` one, whatever its name.
+
     `now`, `main_since` and `main_until` are epoch seconds. A root that
     is a link, or isn't there, is left alone."""
     gone = {"executables": 0, "dwo": 0, "objects": 0, "incremental": 0,
@@ -10528,6 +10565,11 @@ def prune_caches(roots, limit, now, main_since=None, main_until=None):
                     dirs.remove(entry)
                     gone["incremental"] += 1
                     gone["freed"] += size
+            for package, units in cargo.take_packages(top, dirs).items():
+                for unit in units:
+                    gone["entries"] = max(gone["entries"], prune_unit(
+                        unit, stale, mains, remove, gone))
+                total += sum(st.st_size for _, st in files_under(package))
             for entry in files:
                 try:
                     st = os.lstat(os.path.join(top, entry))
@@ -10555,6 +10597,41 @@ def prune_caches(roots, limit, now, main_since=None, main_until=None):
         gone["over"] = max(0, total - limit)
     gone["left"] = total
     return gone
+
+
+def prune_unit(unit, stale, mains, remove, gone):
+    """Pass 1 of prune_caches in one unit of cargo's new layout: a stale
+    program's unit goes whole, by the same test as an executable in
+    `deps`, since cargo makes it again only if its fingerprint goes too;
+    any other's split debug info is pruned as in `deps`. A build
+    script's unit, or one that can't be told, is left alone. Counts in
+    `gone`; returns how many entries are left in the unit's `out`."""
+    out = os.path.join(unit, "out")
+    if os.path.islink(out) or not cargo.rebuilt_when_missing(unit):
+        return 0
+    try:
+        files = [e.name for e in os.scandir(out)
+                 if not e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return 0
+    for entry in files:
+        if "." in entry:
+            continue
+        try:
+            st = os.lstat(os.path.join(out, entry))
+        except OSError:
+            continue
+        if not (stat.S_ISREG(st.st_mode) and st.st_mode & 0o111
+                and st.st_mtime < stale and not mains(st.st_mtime)):
+            continue
+        size = sum(st.st_size for _, st in files_under(unit))
+        if cargo.forget(unit) and not os.path.exists(unit):
+            gone["executables"] += 1
+            gone["dwo"] += sum(f.endswith(".dwo") for f in files)
+            gone["objects"] += sum(f.endswith(".o") for f in files)
+            gone["freed"] += size
+        return 0
+    return prune_deps(out, files, stale, mains, remove)
 
 
 def prune_deps(top, files, stale, mains, remove):
@@ -10675,6 +10752,7 @@ def incremental_sessions(roots):
     found = []
     for root in roots:
         for top, dirs, files in os.walk(root):
+            cargo.take_packages(top, dirs)
             if os.path.basename(top) == "incremental":
                 found += [os.path.join(top, d) for d in dirs
                           if not os.path.islink(os.path.join(top, d))]

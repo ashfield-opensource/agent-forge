@@ -6,7 +6,7 @@ Agents work in a git worktree per task, and each builds its own cache
 ends. This deletes such caches, and only them: a directory is a
 candidate only if it carries a valid CACHEDIR.TAG, which Cargo writes
 into every `target/` it creates, or is a Cargo profile directory
-(`debug/` or `release/` holding `.fingerprint/` or `.cargo-lock`) in an
+(`debug/` or `release/` holding `.fingerprint/` or a Cargo lock) in an
 untagged directory (designs/0041, second amendment). Cargo doesn't tag
 a `target/` that something else created first, such as a nested
 build's CARGO_TARGET_DIR=target/vet-wasm, and then only the nested one
@@ -168,7 +168,7 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from agent_forge import config, github, proc  # noqa: E402
+from agent_forge import cargo, config, github, proc  # noqa: E402
 
 PROG = "forge-prune-builds"
 
@@ -233,13 +233,13 @@ def is_cargo_home(path):
 
 def is_cargo_profile(path):
     """True if `path` is a Cargo profile directory: named `debug` or
-    `release`, holding a `.fingerprint` directory or a `.cargo-lock`.
+    `release`, holding a `.fingerprint` directory or one of CARGO_LOCKS.
     Links are not followed."""
     if os.path.basename(path) not in CARGO_PROFILES or os.path.islink(path):
         return False
     return (os.path.isdir(os.path.join(path, ".fingerprint"))
             and not os.path.islink(os.path.join(path, ".fingerprint"))) \
-        or os.path.isfile(os.path.join(path, ".cargo-lock"))
+        or any(os.path.isfile(os.path.join(path, n)) for n in CARGO_LOCKS)
 
 
 def untagged_profiles(path, names):
@@ -1004,7 +1004,9 @@ def stale_outputs(cache, cutoff, open_paths):
     from `cache`: the files under its `deps` directories and the sessions
     under its `incremental` ones (<crate>/<session>, taken whole, since
     rustc treats a session as one thing) with nothing read or written
-    since `cutoff`, and nothing open. Links are never followed."""
+    since `cutoff`, and nothing open. In cargo's new layout, whole units
+    (agent_forge/cargo.py) by the same test, but never a build script's.
+    Links are never followed."""
     found = []
     for dirpath, dirs, names in os.walk(cache, followlinks=False):
         leaf = os.path.basename(dirpath)
@@ -1027,6 +1029,12 @@ def stale_outputs(cache, cutoff, open_paths):
                             session, open_paths):
                         continue
                     found.append((session, size_kib(session), True))
+        for units in cargo.take_packages(dirpath, dirs).values():
+            for unit in units:
+                if cargo.rebuilt_when_missing(unit) \
+                        and newest_file_time(unit) < cutoff \
+                        and not is_busy(unit, open_paths):
+                    found.append((unit, size_kib(unit), True))
     return found
 
 

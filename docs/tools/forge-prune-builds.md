@@ -7,7 +7,7 @@ when the task ends, so a host's disk fills. This deletes such caches,
 and only them: a directory is a candidate only if it carries a valid
 `CACHEDIR.TAG`, which Cargo writes into every `target/` it creates, or
 is a Cargo profile directory (`debug/` or `release/` holding
-`.fingerprint/` or `.cargo-lock`) in an untagged one. Source, git data
+`.fingerprint/` or a Cargo lock) in an untagged one. Source, git data
 and anything written by hand are never touched, so a wrong decision
 costs one rebuild. Optional passes clear more while the disk
 is too full, clear shared target directories, age out untagged
@@ -104,7 +104,7 @@ For each worktree under each `--root`, it finds the tagged caches,
 down to three levels below the worktree (`target/`,
 `desktop/target/`, `crates/x/target/`). It doesn't look inside a cache
 for more, and skips `.git`. In an untagged directory, a `debug/` or
-`release/` holding `.fingerprint/` or `.cargo-lock` is Cargo's and is a
+`release/` holding `.fingerprint/` or a Cargo lock is Cargo's and is a
 cache of its own. Cargo tags only a target directory it creates
 itself: if a nested build (`CARGO_TARGET_DIR=target/vet-wasm`) or a
 tool creates `target/` first, only the nested one is tagged, and the
@@ -200,7 +200,9 @@ a live session, which is exactly when it grows: each re-link leaves
 another copy of a test binary. So this takes only what a build no
 longer needs: under each `deps` directory, the files, and under each
 `incremental` directory, whole sessions (`<crate>/<session>`), neither
-read nor written for `H` hours and not open. The caches the pressure
+read nor written for `H` hours and not open. From cargo 1.100 on, whose
+units have a directory each (`build/<package>/<hash>`), it takes whole
+units by the same test, but never a build script's. The caches the pressure
 floor kept, which nothing is using, are trimmed the same way. Rule 2
 still holds, and the locks are held while it trims, so a running build
 is never touched.
@@ -214,7 +216,7 @@ no `--root` or `--shared` reaches. Outside a worktree the test is
 narrower:
 
 * a Cargo profile directory (`debug/` or `release/` holding
-  `.fingerprint/` or `.cargo-lock`), or
+  `.fingerprint/` or a Cargo lock), or
 * a target directory whose `CACHEDIR.TAG` Cargo wrote (its comment says
   "created by cargo") and which holds a `.rustc_info.json` or a profile
   directory.
