@@ -37,7 +37,7 @@ says, then `--check` to prove that every key and id agrees with GitHub.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--token NAME` | none | Mint and print an installation token for `NAME`, an agent or a machinery App in the configuration. |
-| `--check` | off | For every agent and machinery App, check that the key signs for the App the configuration names and that its installation exists. Prints one line each. |
+| `--check` | off | For every agent and machinery App, check that the key signs for the App the configuration names and that its installation exists. Prints one line each, and one on the repository's number (`repo_id`). |
 | `--list` | off | Print every agent and machinery App with its ids and key path. No network. |
 | `--installations NAME` | off | Count the installations of `NAME`'s App, and say whether every one is on `--org`'s account. |
 | `--org ORG` | none | The one account `--installations` expects. Required with it, and only with it. |
@@ -115,6 +115,20 @@ refused, rather than letting one agent act as another. Then it asks for
 an installation token with `POST /app/installations/<id>/access_tokens`
 and prints the token alone. A token lasts an hour.
 
+**When the installation isn't there** (GitHub answers 404 to that) and
+the configuration has [`repo_id`](../config.md#keys), the repository may
+have moved to another owner, where each App has a new installation id.
+The tool then asks `GET /repositories/<repo_id>/installation`, with the
+same JWT, and tries once with the id it gets. The token it asks for is
+limited to this one repository, since nobody has reviewed that
+installation yet: for another repository it gets a 404. It says so on
+stderr, each time, until the configuration has the new id:
+
+    STALE-INSTALLATION LeadDev: the configuration says 201, GitHub 301
+
+Without `repo_id`, or when that finds nothing either, it fails as it
+does for any other refusal. Every tool that mints does the same.
+
 Each request has a 30-second timeout. A timeout or a network failure
 counts as "could not reach GitHub" (exit 5).
 
@@ -126,7 +140,15 @@ line per App, either:
 
 or the reason it failed, such as `LeadDev's App is not made yet:
 app_id and installation_id is null in ...` or `installation 201
-refused (404)`. It checks every App even after a failure.
+refused (404)`, also when `repo_id` would find a new one. It checks
+every App even after a failure. A last line gives the repository's own
+number, read as the first App that can, for the configuration's
+`repo_id`:
+
+    repo_id           example/widget is number 123456789; repo_id is not set
+
+It fails when `repo_id` is set and isn't that number, or when no App
+could read it.
 
 **`--list`** prints, for every agent then every machinery App:
 
@@ -157,7 +179,7 @@ when any installation is on another account.
 | 1 | No agent or machinery App by that name. |
 | 2 | The configuration or a key could not be read (including no `key_dir`, a missing key file, or `openssl` failing), or a usage error. |
 | 3 | GitHub refused the App or its installation token, or the key belongs to another App. |
-| 4 | `--check` found an App that disagrees with GitHub or isn't made. |
+| 4 | `--check` found an App or a `repo_id` that disagrees with GitHub, or an App that isn't made. |
 | 5 | GitHub could not be reached. |
 | 6 | The App isn't made yet: `app_id` or `installation_id` is null. |
 | 7 | `--installations` found an installation on another account. |

@@ -41,6 +41,7 @@ starts with `_` is a comment, at any level.
 | --- | --- | --- |
 | `project` | yes | A short name, lower case letters, digits and hyphens. It names the state directory. |
 | `repo` | yes | `owner/name` on GitHub. |
+| `repo_id` | no | The repository's own number at GitHub, which stays the same when the repository moves to another owner. With it, a tool that GitHub answers 404 for an App's `installation_id` asks for the App's installation on that number and uses it, for this repository alone ([designs/0082](designs/0082-find-an-apps-installation-by-the-repositorys-number.md)). So a host goes on by itself after a move, under the new owner; leave it out if a person should come in between. `forge-app-token --check` prints the number, and fails when `repo_id` isn't it. |
 | `owner` | yes | The human's GitHub login: who approves designs and decisions. The owner's approving review alone doesn't merge a pull request: the Merger wants one by an agent of `kind` `reviewer`. |
 | `agents` | yes | Each agent, by name; see below. |
 | `default_branch` | no | Default `main`. |

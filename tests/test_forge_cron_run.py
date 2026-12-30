@@ -1,6 +1,7 @@
 """Tests for bin/forge-cron-run, with real git: an origin, a cron
 checkout of it, and tools that report what they saw."""
 import fcntl
+import json
 import os
 import socket
 import sys
@@ -617,6 +618,55 @@ if flock -n -x "$LOCK" true; then echo lock=free; else echo lock=held; fi
                                        mint=mint), 0)
         self.assertIn("FETCH-UNAUTHENTICATED: no token for M", self.log())
         self.assertIn("token=ghs_M\n", self.log())
+
+    def test_a_checkout_from_before_a_move_goes_on_by_itself(self):
+        # designs/0082: the new installation id is in the very commit
+        # the checkout can't fetch without a token.
+        def configured(number):
+            data = {"project": "widget", "repo": "example/widget",
+                    "repo_id": 77, "owner": "o", "default_branch": "trunk",
+                    "key_dir": self.r.dir, "agents": {"A": {
+                        "app_id": 1, "installation_id": number,
+                        "slug": "a"}}}
+            with open(os.path.join(self.work, ".agent-forge",
+                                   "config.json"), "w") as handle:
+                json.dump(data, handle)
+        open(os.path.join(self.r.dir, "A.pem"), "w").close()
+        configured(201)
+        self.push("before the move")
+        self.r.git(self.cron, "pull", "-q")
+        configured(301)
+        head, asked, real = self.push("after it"), [], github.token
+
+        def call(url, token, scheme="Bearer", method="GET", body=None):
+            path = url.split(".com", 1)[1]
+            asked.append(path)
+            return {"/app": (200, {"slug": "a"}),
+                    "/repositories/77/installation": (200, {"id": 301}),
+                    "/app/installations/301/access_tokens":
+                        (201, {"token": "ghs_A"})}.get(path, (404, {}))
+
+        def token(project, name, say):
+            return real(project, name, call, lambda key, text: b"s", say)
+
+        def run():
+            del asked[:]
+            with mock.patch.object(tool.github, "token", token):
+                self.assertEqual(tool.main(
+                    ["report"], dict(self.env, FORGE_CRON_APP="A"),
+                    err=self.err.append,
+                    install=os.path.join(self.r.dir, "install")), 0)
+            return self.log()
+        said = "STALE-INSTALLATION A: the configuration says 201, GitHub 301"
+        log = run()
+        self.assertEqual(log.count(said), 1)
+        self.assertNotIn("FETCH-UNAUTHENTICATED", log)
+        self.assertIn("at %s\n" % head, log)
+        self.assertIn("token=ghs_A\n", log)
+        self.assertIn("/repositories/77/installation", asked)
+        # The next run mints from the configuration it fetched.
+        self.assertEqual(run().count(said), 1)
+        self.assertNotIn("/repositories/77/installation", asked)
 
     def test_the_fetch_helper_answers_with_the_token_and_nothing_else(self):
         env = dict(self.r.env, GIT_CONFIG_COUNT="1",

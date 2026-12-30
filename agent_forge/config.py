@@ -35,6 +35,7 @@ AGENT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
 TOP = {
     "project": (str, True),
     "repo": (str, True),
+    "repo_id": (int, False),
     "owner": (str, True),
     "agents": (dict, True),
     "default_branch": (str, False),
@@ -941,6 +942,9 @@ def check(data):
                         "hyphens" % data["project"])
     if not REPO_RE.match(data["repo"]):
         problems.append("repo %r must be owner/name" % data["repo"])
+    if data.get("repo_id", 1) < 1:
+        problems.append("repo_id %d must be positive: GitHub's own number "
+                        "for the repository" % data["repo_id"])
     _fields("naming", data.get("naming", {}), NAMING, problems)
     _fields("identity", data.get("identity", {}), IDENTITY, problems)
     _check_identity(data.get("identity", {}), problems)
@@ -2851,6 +2855,7 @@ class Project:
         self.path = path
         self.name = data["project"]
         self.repo = data["repo"]
+        self.repo_id = data.get("repo_id")
         self.owner = data["owner"]
         self.default_branch = data.get("default_branch", "main")
         self.host = data.get("host", "")

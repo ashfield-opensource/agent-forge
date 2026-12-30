@@ -119,7 +119,11 @@ Each run, in order:
    secret, after an empty helper that clears any other login. Nothing
    is written to disk, and a remote over SSH goes on using its key. If
    that mint fails, the run logs `FETCH-UNAUTHENTICATED: …` and fetches
-   without the token; the mint in step 10 still stops the job.
+   without the token; the mint in step 10 still stops the job. An
+   installation id that GitHub no longer knows, as after the repository
+   moved to another owner, logs `STALE-INSTALLATION …` instead, when the
+   configuration has [`repo_id`](../config.md#keys): the run then goes
+   on with the App's installation there.
    A transfer over HTTPS that brings nothing for 60 seconds is given up
    (`GIT_HTTP_LOW_SPEED_LIMIT` and `GIT_HTTP_LOW_SPEED_TIME`, 1 and 60
    unless the crontab sets them, whatever `http.lowSpeedTime` git's

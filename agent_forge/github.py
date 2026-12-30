@@ -25,6 +25,7 @@ import base64
 import json
 import os
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -160,13 +161,46 @@ def assertion_for(project, name, call=api_call, sign=openssl_sign):
     return assertion, app
 
 
-def mint(project, name, call=api_call, sign=openssl_sign):
+def to_stderr(line):
+    print(line, file=sys.stderr)
+
+
+def moved_token(project, name, assertion, call, say):
+    """designs/0082: the token object for `name` when GitHub doesn't know
+    the configured installation, as after the repository moved to another
+    owner; None when there is none. The App's installation is asked for
+    by the repository's own number, `repo_id`, which stays the same in a
+    move. Nobody has reviewed that installation, which may cover other
+    repositories too, so the token is limited to this one."""
+    if project.repo_id is None:
+        return None
+    status, found = call("%s/repositories/%d/installation"
+                         % (api_base(), project.repo_id), assertion)
+    new, old = found.get("id"), project.app(name)["installation_id"]
+    if status != 200 or not isinstance(new, int) or new == old:
+        return None
+    status, tok = call("%s/app/installations/%d/access_tokens"
+                       % (api_base(), new), assertion, method="POST",
+                       body={"repository_ids": [project.repo_id]})
+    if status != 201 or "token" not in tok:
+        return None
+    say("STALE-INSTALLATION %s: the configuration says %d, GitHub %d"
+        % (name, old, new))
+    return tok
+
+
+def mint(project, name, call=api_call, sign=openssl_sign, say=to_stderr):
     """The installation token object for `name` (with `token` and
-    `expires_at`), or MintError."""
+    `expires_at`), or MintError. `say` gets the line that tells of an
+    installation id GitHub no longer knows (`moved_token`)."""
     assertion, _ = assertion_for(project, name, call, sign)
     status, tok = call("%s/app/installations/%d/access_tokens"
                        % (api_base(), project.app(name)["installation_id"]),
                        assertion, method="POST")
+    if status == 404:
+        moved = moved_token(project, name, assertion, call, say)
+        if moved is not None:
+            return moved
     if status == 0:
         raise MintError(UNREACHABLE, "could not reach GitHub to mint %s's "
                         "token" % name)
@@ -176,9 +210,33 @@ def mint(project, name, call=api_call, sign=openssl_sign):
     return tok
 
 
-def token(project, name, call=api_call, sign=openssl_sign):
+def token(project, name, call=api_call, sign=openssl_sign, say=to_stderr):
     """Just the token string; see mint()."""
-    return mint(project, name, call, sign)["token"]
+    return mint(project, name, call, sign, say)["token"]
+
+
+def check_repo_id(project, names, call=api_call, sign=openssl_sign):
+    """One line on the number GitHub has for the project's `repo`, and
+    whether `repo_id`, when it is set, is that number. Asked as the first
+    of `names` whose App gets a token that sees the repository."""
+    for name in names:
+        try:
+            tok = token(project, name, call, sign, say=lambda line: None)
+        except MintError:
+            continue
+        status, found = rest(tok, "GET", "/repos/" + project.repo, call=call)
+        number = found.get("id") if status == 200 else None
+        if not isinstance(number, int):
+            continue
+        if project.repo_id is None:
+            return ("%s is number %d; repo_id is not set"
+                    % (project.repo, number)), True
+        if project.repo_id == number:
+            return "%d is %s" % (number, project.repo), True
+        return ("%d is wrong: %s is number %d"
+                % (project.repo_id, project.repo, number)), False
+    return ("no App could read the number of %s" % project.repo,
+            project.repo_id is None)
 
 
 def check(project, name, call=api_call, sign=openssl_sign):

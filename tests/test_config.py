@@ -58,6 +58,16 @@ class Check(unittest.TestCase):
         data["merge"].update(merge)
         return config.check(data)
 
+    def test_repo_id_is_a_positive_whole_number(self):
+        self.assertEqual(self.problems(repo_id=77), [])
+        for bad in (0, -1):
+            self.assertEqual(self.problems(repo_id=bad), [
+                "repo_id %d must be positive: GitHub's own number for the "
+                "repository" % bad])
+        for bad in ("77", 7.0, True):
+            self.assertEqual(self.problems(repo_id=bad),
+                             ["'repo_id' must be an integer"], bad)
+
     def test_test_ahead_later_first_is_not_negative(self):
         data = example()
         data.setdefault("merge", {})["test_ahead"] = {"later_first": 1}

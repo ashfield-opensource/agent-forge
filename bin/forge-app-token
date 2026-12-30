@@ -2,7 +2,8 @@
 """Mint an installation token for one agent's GitHub App.
 
     forge-app-token --token NAME   the token, on stdout only
-    forge-app-token --check        check every App against GitHub
+    forge-app-token --check        check every App, and repo_id, against
+                                   GitHub
     forge-app-token --list         the Apps, without the network
     forge-app-token --installations NAME --org ORG
                                    whether NAME's App is installed on
@@ -15,11 +16,12 @@ contains a token.
 
 Exit status, so a caller can tell a missing agent from a broken key:
 
-    0   minted, or every App checked good
+    0   minted, or everything checked good
     1   no agent or machinery App by that name
     2   the configuration or a key could not be read
     3   GitHub refused the App, or the key belongs to another App
-    4   --check found an App that disagrees with GitHub or isn't made
+    4   --check found an App or a repo_id that disagrees with GitHub, or
+        an App that isn't made
     5   GitHub could not be reached
     6   the App isn't made yet: its ids are null
     7   --installations found an installation on another account
@@ -71,7 +73,9 @@ def main(argv=None, out=print, err=None, call=github.api_call,
             line, good = github.check(project, name, call, sign)
             out("  %-17s %s" % (name, line))
             ok = ok and good
-        return 0 if ok else 4
+        line, good = github.check_repo_id(project, names, call, sign)
+        out("  %-17s %s" % ("repo_id", line))
+        return 0 if ok and good else 4
     if args.installations:
         try:
             count, all_on = github.installations(

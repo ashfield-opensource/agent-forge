@@ -1,11 +1,13 @@
 """Tests for agent_forge.github. GitHub is faked through `call`; signing
 uses a key generated for the test, never one kept in the tree."""
 import base64
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from agent_forge import config, github
 from tests.helpers import example
@@ -46,6 +48,126 @@ class Case(unittest.TestCase):
         for name in ("LeadDev", "Helper"):
             with open(self.project.key_path(name), "w") as handle:
                 handle.write("not a key\n")
+
+
+class MovedGitHub(FakeGitHub):
+    """GitHub after the repository moved: LeadDev's installation 201 is
+    gone, `found` answers for the repository's number, and installation
+    301 gives a token (`second`)."""
+
+    def __init__(self, first=404, found=(200, {"id": 301}), second=201,
+                 number=77):
+        super().__init__()
+        self.first, self.found, self.second = first, found, second
+        self.number = number
+
+    def __call__(self, url, token, scheme="Bearer", method="GET", body=None):
+        plain = super().__call__(url, token, scheme, method, body)
+        if url.endswith("/201/access_tokens"):
+            return (201, {"token": "ghs_old"}) if self.first == 201 \
+                else (self.first, {})
+        if url.endswith("/301/access_tokens"):
+            return self.second, ({"token": "ghs_new"}
+                                 if self.second == 201 else {})
+        if url.endswith("/installation"):
+            return self.found
+        if url.endswith("/app/installations/201"):
+            return (200 if self.first == 201 else 404), {}
+        if "/repos/" in url:
+            return 200, {"id": self.number}
+        return plain
+
+
+class Moved(Case):
+    """designs/0082: an installation id GitHub no longer knows."""
+
+    def setUp(self):
+        super().setUp()
+        self.project.repo_id = 77
+        self.said = []
+
+    def mint(self, gh):
+        return github.mint(self.project, "LeadDev", gh, fake_sign,
+                           self.said.append)
+
+    def refused(self, gh, calls, status=github.REFUSED, why="(404)"):
+        with self.assertRaises(github.MintError) as caught:
+            self.mint(gh)
+        self.assertEqual(caught.exception.status, status)
+        self.assertIn(why, str(caught.exception))
+        self.assertEqual(len(gh.calls), calls)
+        self.assertEqual(self.said, [])
+
+    def test_the_apps_installation_on_the_repositorys_number(self):
+        gh = MovedGitHub()
+        self.assertEqual(self.mint(gh)["token"], "ghs_new")
+        self.assertEqual([(m, u.split(".com")[1], b)
+                          for m, u, _, b in gh.calls], [
+            ("GET", "/app", None),
+            ("POST", "/app/installations/201/access_tokens", None),
+            ("GET", "/repositories/77/installation", None),
+            ("POST", "/app/installations/301/access_tokens",
+             {"repository_ids": [77]})])
+        self.assertEqual({scheme for _, _, scheme, _ in gh.calls},
+                         {"Bearer"})
+        self.assertEqual(self.said, [
+            "STALE-INSTALLATION LeadDev: the configuration says 201, "
+            "GitHub 301"])
+
+    def test_an_ordinary_token_is_asked_for_as_before(self):
+        gh = MovedGitHub(first=201)
+        self.assertEqual(self.mint(gh)["token"], "ghs_old")
+        self.assertEqual(gh.calls[-1][3], None)
+        self.assertEqual((len(gh.calls), self.said), (2, []))
+
+    def test_without_repo_id_it_fails_as_before(self):
+        self.project.repo_id = None
+        self.refused(MovedGitHub(), 2)
+
+    def test_only_a_404_says_the_installation_isnt_there(self):
+        for status in (401, 403, 422, 500):
+            self.refused(MovedGitHub(first=status), 2, why="(%d)" % status)
+        self.refused(MovedGitHub(first=0), 2, github.UNREACHABLE,
+                     "could not reach")
+
+    def test_no_other_installation(self):
+        for found in ((404, {}), (0, {}), (200, {"id": 201}), (200, {}),
+                      (403, {"id": 301})):
+            self.refused(MovedGitHub(found=found), 3)
+
+    def test_a_refusal_there_is_todays_failure(self):
+        for status in (403, 404, 0):
+            self.refused(MovedGitHub(second=status), 4)
+
+    def test_the_line_goes_to_stderr(self):
+        with mock.patch.object(github.sys, "stderr", io.StringIO()) as err:
+            self.assertEqual(github.token(
+                self.project, "LeadDev", MovedGitHub(), fake_sign),
+                "ghs_new")
+        self.assertIn("STALE-INSTALLATION LeadDev", err.getvalue())
+        self.assertNotIn("ghs_", err.getvalue())
+
+    def test_check_still_fails_on_the_stale_id(self):
+        self.assertEqual(github.check(
+            self.project, "LeadDev", MovedGitHub(), fake_sign),
+            ("installation 201 refused (404)", False))
+
+    def test_check_of_the_number(self):
+        def line(repo_id, gh, names=("UIReviewer", "LeadDev")):
+            self.project.repo_id = repo_id
+            return github.check_repo_id(self.project, names, gh, fake_sign)
+        there = MovedGitHub(first=201)
+        self.assertEqual(line(77, there), ("77 is example/widget", True))
+        self.assertEqual(line(78, there), (
+            "78 is wrong: example/widget is number 77", False))
+        self.assertEqual(line(None, there), (
+            "example/widget is number 77; repo_id is not set", True))
+        self.assertEqual(line(77, MovedGitHub()),
+                         ("77 is example/widget", True))
+        for repo_id in (77, None):      # no App with a token
+            self.assertEqual(line(repo_id, there, ["UIReviewer"]), (
+                "no App could read the number of example/widget",
+                repo_id is None))
 
 
 class Jwt(unittest.TestCase):

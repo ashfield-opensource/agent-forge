@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from tests.helpers import ROOT, example
-from tests.test_github import FakeGitHub, fake_sign
+from tests.test_github import FakeGitHub, MovedGitHub, fake_sign
 
 _loader = importlib.machinery.SourceFileLoader(
     "forge_app_token", str(ROOT / "bin" / "forge-app-token"))
@@ -61,6 +61,23 @@ class AppToken(unittest.TestCase):
         self.assertEqual(self.run_tool("--check"), 4)
         good = [l for l in self.out if l.split()[0] == "LeadDev"]
         self.assertIn("slug leaddevwidgetagent", good[0])
+
+    def test_check_of_the_repositorys_number(self):
+        data = {key: example()[key]
+                for key in ("project", "repo", "owner", "naming")}
+        data.update(key_dir=self.tmp.name, agents={
+            "LeadDev": example()["agents"]["LeadDev"]})
+        for repo_id, status, said in (
+                (None, 0, "example/widget is number 77; repo_id is not set"),
+                (77, 0, "77 is example/widget"),
+                (78, 4, "78 is wrong: example/widget is number 77")):
+            if repo_id is not None:
+                data["repo_id"] = repo_id
+            with open(self.cfg, "w") as handle:
+                json.dump(data, handle)
+            self.assertEqual(self.run_tool(
+                "--check", gh=MovedGitHub(first=201)), status)
+            self.assertEqual(self.out[-1].split(None, 1), ["repo_id", said])
 
     def installed_on(self, *logins):
         gh = FakeGitHub()
