@@ -295,6 +295,9 @@ full run is queued once that verdict is in. On a head given up on
 clears those counts, so the head is tried again in its old place; the tick logs
 `RERUN ... given up after ...`, posts pending and takes the label off.
 That is not its one run again, and it can be done as often as needed.
+On a red suspect's under `checks.quick` the label stays on then too, for
+the full run after it, until the head is given up on again
+(`RERUN-ENDED`; agent-forge #983).
 The default branch's red head has no pull request: the label on the
 open `checks.main_red_issue` issue runs it again instead, once, the
 same way, and the label comes off the issue.
@@ -3962,7 +3965,9 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
     has no verdict yet, waiting or running, the label stays on, and a
     tick after the verdict queues the full run: taken off, it asked for
     a run that never came, and the quick green that landed instead
-    released nothing.
+    released nothing. So it does on a suspect's head given up on, tried
+    again once for each labelling: given up on again, it loses the
+    label (agent-forge #983).
 
     `carried` ({sha: base}, from `carried_heads`): a head carried by an
     earlier head's green (`updated_from`) and never run here has its
@@ -4018,6 +4023,13 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
             continue
         if kind == "stuck":
             entry = state["waiting"][sha]
+            if suspect and entry.get("retried") == at:
+                # The label was left on for the full run, and the head
+                # has been given up on again: once for each labelling.
+                out("RERUN-ENDED #%d %s: given up on again; %s comes off"
+                    % (pr, sha[:10], RERUN_LABEL))
+                todo.append((pr, sha, "drop", None))
+                continue
             why = ("%d host faults" % entry["faults"]
                    if entry.get("faults", 0) >= MAX_ERRORS
                    else "%d failures to prepare it" % entry["errors"])
@@ -4029,6 +4041,13 @@ def take_reruns(state, labelled, labellers, when, state_dir, out=print,
                 entry["rerun"] = True
             log(state_dir, "RERUN #%d %s: given up after %s; queued again "
                 "by %s" % (pr, sha[:10], why, login), when, out)
+            if suspect and not full_rerun(state, sha):
+                # Its label stays on (the True): what runs now is its
+                # quick run, and the full one follows that verdict. Not
+                # when it was the full one that was given up on.
+                entry["retried"] = at
+                todo.append((pr, sha, "stuck", login, True))
+                continue
             todo.append((pr, sha, "stuck", login))
             continue
         if kind == "again":

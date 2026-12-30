@@ -390,6 +390,8 @@ tier any head runs on. A red verdict is what the Merger's
   given up on (`RERUN`). The label comes off. With `checks.quick`, on
   one of the Merger's red suspects that has no verdict yet it stays on
   (`RERUN-WAITS`) until it has one; then the head runs on the full tier.
+  So it does on one given up on, which is tried again once; given up on
+  again, it loses the label (`RERUN-ENDED`).
 * **`main_red_issue`** keeps one issue open while the default branch is
   red, comments on each further red head, closes it on the first green
   head, and reopens it when closed too early (`MAIN-RED-REOPENED`). Its

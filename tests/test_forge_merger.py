@@ -6953,6 +6953,32 @@ class TickAhead(RepoCase):
         self.assertEqual(m.load_json(os.path.join(
             self.state, m.SUSPECT_RERUNS_FILE), {}), {"green": 1})
 
+    def test_a_quick_red_is_not_the_rerun_s(self):
+        # agent-forge #983: the head's own quick run ended after the
+        # Merger asked; the full run it asked for follows.
+        prs, _, _, red = self.red_alone(rerun_label="Rerun")
+        self.rerun(red, "2026-10-07T12:02:30Z", ok=False)
+        red["results"][self.head]["tier"] = "quick"
+        record, lines = self.tick(prs, conclusions=(None,), live=True,
+                                  minutes=3, check_state=red)
+        self.assertFalse([l for l in lines if "SUSPECT-RED" in l])
+        self.assertNotIn("HAND-BACK", [
+            d["action"] for d in record["decisions"] if d["pr"] == 5])
+        # Its limit still ends the wait.
+        _, lines = self.tick(prs, conclusions=(None,), live=True,
+                             minutes=1 + 3 * 60 + 1, check_state=red)
+        self.assertTrue([l for l in lines if l.startswith("SUSPECT-RED #5")
+                         and "not run again within 3 hours" in l])
+
+    def test_a_full_red_is_the_rerun_s(self):
+        prs, _, _, red = self.red_alone(rerun_label="Rerun")
+        self.rerun(red, "2026-10-07T12:02:30Z", ok=False)
+        red["results"][self.head]["tier"] = "full"
+        _, lines = self.tick(prs, conclusions=(None,), live=True,
+                             minutes=3, check_state=red)
+        self.assertTrue([l for l in lines if "red again when run once more"
+                         in l])
+
     def test_a_rerun_that_never_comes_is_handed_back(self):
         prs, _, _, red = self.red_alone(rerun_label="Rerun")
         record, lines = self.tick(prs, conclusions=(None,), live=True,

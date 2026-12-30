@@ -11023,7 +11023,9 @@ def ask_suspect_rerun(github, number, live):
 def suspect_rerun_outcome(entry, head, check_state, when):
     """For a red suspect `entry` run once more (agent-forge #684): None
     while that run is still to come, "red" when the build check's
-    verdict on `head` is red and finished after the rerun was asked,
+    verdict on `head` is red and finished after the rerun was asked (not
+    a quick tier's, which is the head's own run ending: the rerun is a
+    full one and follows it, agent-forge #983),
     "late" when SUSPECT_RERUN_WAIT has passed without one. A green one
     is clear_red_suspects's to release."""
     asked = (entry.get("rerun") or {}).get("asked")
@@ -11033,7 +11035,7 @@ def suspect_rerun_outcome(entry, head, check_state, when):
         return "late"
     r = ((check_state or {}).get("results") or {}).get(head)
     if isinstance(r, dict) and r.get("ok") is False \
-            and not r.get("covered"):
+            and not r.get("covered") and r.get("tier") != "quick":
         try:
             if parse_time(r.get("finished")) > since:
                 return "red"
