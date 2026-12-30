@@ -157,9 +157,19 @@ def edited_item(repo, issue, token, call, query):
             or {}).get("issueOrPullRequest")
     if status != 200 or doc.get("errors") or not item \
             or "lastEditedAt" not in item:
-        raise Unreadable("cannot read whether the body of %s#%d was "
-                         "edited (%s)" % (repo, issue, status))
+        raise Unreadable("cannot read whether the text of %s#%d was "
+                         "edited (%s)" % (repo, issue,
+                                          refusal(doc) or status))
     return item
+
+
+def refusal(doc):
+    """What GitHub says is wrong with a query, on one line; "" when it
+    says nothing. It answers 200 all the same."""
+    errors = doc.get("errors")
+    said = [e.get("message") for e in errors if isinstance(e, dict)] \
+        if isinstance(errors, list) else []
+    return " ".join("; ".join(filter(None, said)).split())[:200]
 
 
 def text_is_final(project, repo):

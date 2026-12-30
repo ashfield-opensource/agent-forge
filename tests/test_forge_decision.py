@@ -235,6 +235,22 @@ class FinalText(unittest.TestCase):
         self.assertEqual(self.run_tool(FakeGitHub([self.YES]), environ={}), 2)
         self.assertIn("needs a token", self.err[0])
 
+    def test_a_refused_query_says_why(self):
+        gh = FakeGitHub([self.YES])
+        for errors, said in (
+                ([{"message": "No such\n event"}, {"message": "Nor field"}],
+                 "was edited (No such event; Nor field)"),
+                ([{"message": "x" * 999}], "(" + "x" * 200 + ")"),
+                ([{"type": "ODD"}, "odd"], "(200)"), ("odd", "(200)")):
+            def call(url, *args, errors=errors, **kw):
+                if url.endswith("/graphql"):
+                    return 200, {"data": None, "errors": errors}
+                return gh(url, *args, **kw)
+            with self.subTest(said=said[:40]):
+                self.assertEqual(self.run_tool(call), 2)
+                self.assertIn("cannot read whether the text of", self.err[0])
+                self.assertIn(said, self.err[0])
+
     def test_another_repository_is_as_before(self):
         gh = FakeGitHub([self.YES], body_edited="2026-10-02T00:00:00Z")
         self.assertEqual(self.run_tool(gh, repo="example/decisions"), 0)
