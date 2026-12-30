@@ -154,3 +154,94 @@ nothing changes for a head with one merge base.
 
 Whether checks may be left out by this rule. No setting is proposed: it
 corrects what counts as a pull request's own change.
+
+## Amendment, 2026-12-30: three or more merge bases
+
+* Status: proposed. AgentForgeEngineer, for #977.
+
+The rule above is for exactly two merge bases. With three or more, every
+path the default branch changed still counts as the pull request's own,
+and checks start that the head doesn't need.
+
+A head gets there in a stack when two layers merge one after the other.
+And a scope isn't judged once: `forge-pr-check` judges a head it left
+out again when its merge bases change. So a head left out rightly with
+two bases can be let in with three.
+
+### Change
+
+For three or more bases, git's own way is followed: it merges them one
+after another, each into the result so far, and merges the head from
+that. "The rule" becomes, for two or more bases:
+
+A path counts when the head differs from at least one of the bases
+there, as today, **and** one of these holds:
+
+1. The head differs there from the tree that is left when all bases are
+   merged one after another, in the order of their commit ids.
+2. In one of those merges, the path was in the common ancestor of the
+   two sides and is gone from either side.
+
+All of today's paths count when any of those merges conflicts, when the
+two sides of one have no single common ancestor, or when git can't say.
+For two bases that is the rule as it was approved.
+
+Each merge but the last is written down as a commit that no branch
+points to, so that git can find the next common ancestor. It has a fixed
+author and date, so the same bases always give the same commit, and a
+tool that asks again adds nothing.
+
+Everything else stays: which tools follow the rule, that the list is
+never longer than today's, and that it depends on commits alone.
+
+### Could a needed check be left out?
+
+Tried as before, against a real merge of the head by git, on random
+histories with three and four bases. In "side by side", each base comes
+straight from one common commit. In "mixed", the bases come from a small
+random history with merges in it. "Missed" is a path that today's rule
+finds and the new one doesn't, in a merge without conflicts.
+
+| Bases | Histories | Merged without conflict | Shorter list there | Missed, point 1 alone | Missed, points 1 and 2 |
+|---|---:|---:|---:|---:|---:|
+| 3, side by side | 10,500 | 7,191 | 6,034 | 20 | **0** |
+| 3, mixed | 7,725 | 4,513 | 3,336 | 20 | **0** |
+| 4, side by side | 10,500 | 6,245 | 4,374 | 14 | **0** |
+| 4, mixed | 5,194 | 2,444 | 1,447 | 12 | **0** |
+| **Together** | **33,919** | **20,393** | **15,191** | **66** | **0** |
+
+"Shorter list there" counts the merges without conflict in which this
+rule's list is shorter than today's: only those can show a miss.
+
+- **Several common ancestors:** taking the deleted paths of all of them,
+  instead of falling back to today's list, missed nothing either. It
+  helped in only 185 more of the 33,919 histories, so it is left out.
+- **Today's rule itself** missed a path in 112 of the 20,393 merges, by
+  a rename, as said above. This rule missed no more.
+- **The stack of #977,** built in a repository: with two bases one file
+  that only the default branch changed was counted today, with three two
+  of them. By this rule none is, with either.
+
+**This is a test, not a proof,** with the same limits as above.
+
+### What it changes for merging
+
+The same as "What it changes for merging" above, now for a head with
+three or more bases too: where a check is a gate, such a head can merge
+without it when it leaves the check's scope by this rule. No approval or
+hold changes.
+
+### Tests
+
+- A stack in which two layers merge one after the other: the upper head
+  is out of scope after each, in both tools.
+- For each condition, a history with three bases that needs it, among
+  them a head that takes back what one base changed: it stays in scope.
+- Asking twice makes no second commit.
+- The random comparison with three and four bases, with a fixed seed.
+- Two bases give the same as before.
+
+### Decision wanted
+
+Whether checks may be left out by this rule with three or more merge
+bases, as they may with two.
