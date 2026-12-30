@@ -172,6 +172,9 @@ class TheOtherKind(Case):
                 self.assertEqual(self.told(node), [30])
                 # A delivery's run after it neither forgets nor repeats.
                 self.assertEqual(self.told(node, only=[30], when=at(1)), [])
+                self.assertNotIn("left to the next", "".join(self.lines))
+                with open(os.path.join(self.dir, "previous.json")) as handle:
+                    self.assertIn("30", json.load(handle)["items"])
                 self.assertEqual(self.told(node, when=at(2)), [])
                 self.assertEqual(self.told(node, when=at(9000)), [])
 
@@ -225,7 +228,9 @@ class NotHers(Case):
                 self.assertEqual(self.run_router(node), [])
 
     def test_a_signature_under_another_login_is_only_text(self):
-        self.assertEqual(self.told(new(body="x\n\n— LeadDev")), [30])
+        # A person's issue still: told in the delivery's own run.
+        self.assertEqual(self.told(new(body="x\n\n— LeadDev"), only=[30]),
+                         [30])
 
     def test_somebody_else_labels_her_issue(self):
         self.assertEqual(self.told(new(author=LEADDEV, kind="Bot",
@@ -334,6 +339,10 @@ class Waits(Case):
             event(name, stamp(1), PERSON),
             event(name, stamp(9), PERSON, on=False)])
         self.assertEqual(self.told(node, when=at(30)), [30])
+
+    def test_an_edit_of_hers_before_the_label(self):
+        node = new(put=LATER, edited="2026-10-09T13:45:00Z", editor=LEADDEV)
+        self.assertEqual(self.told(node), [30])
 
     def test_told_then_a_wait(self):
         name = "Status:waiting-owner"
