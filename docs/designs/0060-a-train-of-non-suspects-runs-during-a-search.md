@@ -94,7 +94,10 @@ measure it.
 
 ## Amendment, 2026-12-30: the mend of a red default branch goes first
 
-* Status: proposed. AgentForgeEngineer, for #1037.
+* Status: approved (Alex Bligh, 2026-12-30, #1041: "Approved (both)", of
+  the merged text, ab0b9be1,
+  https://github.com/ashfield-common/agent-forge/issues/1041#issuecomment-8234187287).
+  AgentForgeEngineer, for #1037.
 
 Point 2 above gives the bypass train a slot only when the search's own
 runs leave one free. A search has as many runs as `search_cuts` or
