@@ -10624,25 +10624,32 @@ def prune_caches(roots, limit, now, main_since=None, main_until=None):
     def mains(mtime):
         return main_since is not None and main_since <= mtime <= main_until
 
-    def remove(path, size, kind):
-        size = caches.freed_by(path)
+    def remove(path, kind, known):
+        """Delete one file, `known` as prune_deps has it. Whether it
+        went."""
+        # Another of its names may have gone since it was looked at.
+        size = known[1] if known[2] == 1 else caches.freed_by(path)
         try:
             os.unlink(path)
         except OSError:
-            return
+            return False
         gone[kind] += 1
         gone["freed"] += size
+        return True
 
-    # A file with several names counts once (designs/0081). The total is taken in the same walk, after each directory's own
-    # pruning, one lstat a file: a second walk to sum the caches cost
-    # minutes in a large workspace (millions of files).
+    # A file with several names counts once (designs/0081). The total is
+    # taken in the same walk, after each directory's own pruning, one
+    # lstat a file: a second walk to sum the caches cost minutes in a
+    # large workspace (millions of files).
     sizes = caches.Sizes()
     for root in roots:
         for top, dirs, files in os.walk(root):
             name = os.path.basename(top)
             if name == "deps":
+                # It adds what it leaves to the total itself.
                 gone["entries"] = max(gone["entries"], prune_deps(
-                    top, files, stale, mains, remove))
+                    top, files, stale, mains, remove, sizes))
+                files = []
             elif name == "incremental":
                 for entry in list(dirs):
                     path = os.path.join(top, entry)
@@ -10725,24 +10732,49 @@ def prune_unit(unit, stale, mains, remove, gone):
     return prune_deps(out, files, stale, mains, remove)
 
 
-def prune_deps(top, files, stale, mains, remove):
+def prune_deps(top, files, stale, mains, remove, sizes=None):
     """Pass 1 of prune_caches in one `deps` directory, `top`, holding
     `files`: stale executables, their `.dwo`, orphaned `.dwo`, and stale
     `.o`; then, while it holds more than DEPS_ENTRIES_MAX entries, `.dwo`
     oldest first, those no incremental session links to before those
     one does. Split debug info is read only by a debugger or for a
-    backtrace's lines; no build reads it back. Returns how many entries
-    are left."""
-    removed = set()
-    own = remove
+    backtrace's lines; no build reads it back. What is left is added to
+    `sizes`. Returns how many entries are left.
 
-    def remove(path, size, kind):
-        own(path, size, kind)
-        if not os.path.exists(path):
-            removed.add(os.path.basename(path))
-
+    Such a directory can hold a million files, so each is looked at
+    once (agent-forge #961)."""
     def unit(entry):
         return entry.split(".", 1)[0]
+
+    def owner(entry):
+        return unit(entry[3:] if entry.startswith("lib") else entry)
+
+    # Each regular file's (mtime, size, links, device, inode): a million
+    # stat_results would hold several times as much memory.
+    seen = {}
+    others = 0
+    programs = []
+    for entry in files:
+        try:
+            st = os.lstat(os.path.join(top, entry))
+        except OSError:
+            others += 1
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            others += 1
+            if sizes is not None and not stat.S_ISLNK(st.st_mode):
+                sizes.add(st)
+            continue
+        seen[entry] = (st.st_mtime, st.st_size, st.st_nlink, st.st_dev,
+                       st.st_ino)
+        if "." not in entry and st.st_mode & 0o111:
+            programs.append(entry)
+
+    def drop(entry, kind):
+        if remove(os.path.join(top, entry), kind, seen[entry]):
+            del seen[entry]
+            return True
+        return False
 
     dwo = {}
     live = set()
@@ -10750,90 +10782,55 @@ def prune_deps(top, files, stale, mains, remove):
         if entry.endswith(".dwo"):
             dwo.setdefault(unit(entry), []).append(entry)
         elif not entry.endswith(".d"):
-            live.add(unit(entry[3:] if entry.startswith("lib") else entry))
-    for entry in files:
-        if not entry.endswith(".o"):
-            continue
-        path = os.path.join(top, entry)
-        try:
-            st = os.lstat(path)
-        except OSError:
-            continue
-        if (not os.path.islink(path) and stat.S_ISREG(st.st_mode)
-                and st.st_mtime < stale and not mains(st.st_mtime)):
-            remove(path, st.st_size, "objects")
-    for entry in files:
-        if "." in entry or entry.endswith(".dwo"):
-            continue
-        path = os.path.join(top, entry)
-        try:
-            st = os.lstat(path)
-        except OSError:
-            continue
-        if (not os.path.islink(path) and stat.S_ISREG(st.st_mode)
-                and st.st_mode & 0o111 and st.st_mtime < stale
-                and not mains(st.st_mtime)):
-            remove(path, st.st_size, "executables")
-            if not os.path.exists(path):
-                live.discard(entry)
+            live.add(owner(entry))
+    for entry in [e for e in seen if e.endswith(".o")]:
+        when = seen[entry][0]
+        if when < stale and not mains(when):
+            drop(entry, "objects")
+    for entry in programs:
+        when = seen[entry][0]
+        if when < stale and not mains(when) and drop(entry, "executables"):
+            live.discard(entry)
     newest = {}
-    for entry in files:
-        if entry.endswith(".dwo") or entry.endswith(".d"):
+    for entry, known in seen.items():
+        if entry.endswith((".dwo", ".d")):
             continue
-        name = unit(entry[3:] if entry.startswith("lib") else entry)
+        name = owner(entry)
         if name in live:
-            try:
-                when = os.lstat(os.path.join(top, entry)).st_mtime
-            except OSError:
-                continue
-            newest[name] = max(newest.get(name, 0), when)
+            newest[name] = max(newest.get(name, 0), known[0])
     for name, entries in dwo.items():
         for entry in entries:
-            path = os.path.join(top, entry)
-            try:
-                st = os.lstat(path)
-            except OSError:
+            if entry not in seen:
                 continue
-            if os.path.islink(path) or st.st_mtime >= stale:
+            when, _, links = seen[entry][:3]
+            if when >= stale:
                 continue
-            if name not in live:
-                remove(path, st.st_size, "dwo")
-            elif st.st_mtime < stale - STALE_DWO_EXTRA or (
-                    st.st_nlink == 1 and st.st_mtime
+            if name not in live or when < stale - STALE_DWO_EXTRA or (
+                    links == 1 and when
                     < newest.get(name, 0) - STALE_EXECUTABLE.total_seconds()):
-                # A live unit's split debug info from an earlier build:
-                # each rebuild of a library writes its codegen units'
-                # `.dwo` under new names, and the old ones stay beside
-                # the library for ever. One no incremental session
-                # links to any more (a reused unit is a hard link), and
-                # a day older than the unit's newest file, or one older
-                # than any incremental session is kept, is no build's.
+                # An orphan, or a live unit's split debug info from an
+                # earlier build: each rebuild of a library writes its
+                # codegen units' `.dwo` under new names, and the old
+                # ones stay beside the library for ever. One no
+                # incremental session links to any more (a reused unit
+                # is a hard link), and a day older than the unit's
+                # newest file, or one older than any incremental session
+                # is kept, is no build's.
                 # On 2026-11-15 one `deps` held 4.7 million of them, and
                 # ext4's directory index was full: every write there
                 # failed with "No space left on device".
-                remove(path, st.st_size, "dwo")
-    left = len(files) - len(removed)
-    if left <= DEPS_ENTRIES_MAX:
-        return left
-    spare = []
-    for entry in files:
-        if not entry.endswith(".dwo") or entry in removed:
-            continue
-        path = os.path.join(top, entry)
-        try:
-            st = os.lstat(path)
-        except OSError:
-            continue
-        if stat.S_ISREG(st.st_mode):
-            spare.append((st.st_nlink > 1, st.st_mtime, path, st.st_size))
-    spare.sort()
-    for _, _, path, size in spare:
-        if left <= DEPS_ENTRIES_MAX:
-            break
-        before = len(removed)
-        remove(path, size, "dwo")
-        left -= len(removed) - before
-    return left
+                drop(entry, "dwo")
+    if len(seen) + others > DEPS_ENTRIES_MAX:
+        for entry in sorted(
+                (e for e in seen if e.endswith(".dwo")),
+                key=lambda e: (seen[e][2] > 1, seen[e][0], e)):
+            if len(seen) + others <= DEPS_ENTRIES_MAX:
+                break
+            drop(entry, "dwo")
+    if sizes is not None:
+        for _, size, links, device, inode in seen.values():
+            sizes.add_file(size, links, device, inode)
+    return len(seen) + others
 
 
 def incremental_sessions(roots):

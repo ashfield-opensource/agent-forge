@@ -337,12 +337,15 @@ class Sizes:
         self.names = {}
 
     def add(self, st):
-        if st.st_nlink > 1:
-            key = (st.st_dev, st.st_ino)
+        self.add_file(st.st_size, st.st_nlink, st.st_dev, st.st_ino)
+
+    def add_file(self, size, links, device, inode):
+        if links > 1:
+            key = (device, inode)
             self.names[key] = self.names.get(key, 0) + 1
             if self.names[key] > 1:
                 return
-        self.total += st.st_size
+        self.total += size
 
     @staticmethod
     def holding(stats):

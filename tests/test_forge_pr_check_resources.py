@@ -332,6 +332,42 @@ class PruneCaches(unittest.TestCase):
     def path(self, *parts):
         return os.path.join(self.root, *parts)
 
+    def test_each_file_in_deps_is_looked_at_once(self):
+        # agent-forge #961: such a directory can hold a million files.
+        for n in range(40):
+            make(os.path.join(self.deps, "libx-1a2b.%d.dwo" % n), 5, n / 100)
+        make(os.path.join(self.deps, "libx-1a2b.rlib"), 7, 0)
+        make(os.path.join(self.deps, "x-1a2b.o"), 7, 0)
+        make(os.path.join(self.deps, "t-3c4d"), 7, 3, executable=True)
+        looked, real = {}, os.lstat
+
+        def lstat(path, *args, **kwargs):
+            if os.path.dirname(str(path)) == self.deps:
+                looked[path] = looked.get(path, 0) + 1
+            return real(path, *args, **kwargs)
+        with mock.patch.object(pc, "DEPS_ENTRIES_MAX", 20), \
+                mock.patch.object(pc.os, "lstat", lstat):
+            gone = pc.prune_caches([self.root], None, NOW)
+        self.assertEqual((gone["entries"], len(os.listdir(self.deps))),
+                         (20, 20))
+        self.assertEqual((len(looked), max(looked.values())), (43, 1))
+        self.assertEqual(gone["left"], sum(
+            st.st_size for _, st in pc.files_under(self.root)))
+
+    def test_one_file_with_two_names_there_is_freed_once(self):
+        path = make(os.path.join(self.deps, "gone-1a2b.a.dwo"), 9, 3)
+        os.link(path, os.path.join(self.deps, "gone-1a2b.b.dwo"))
+        gone = pc.prune_caches([self.root], None, NOW)
+        self.assertEqual((gone["dwo"], gone["freed"], gone["left"]),
+                         (2, 9, 0))
+
+    def test_a_file_that_cannot_be_deleted_stays_counted(self):
+        make(os.path.join(self.deps, "gone-1a2b.a.dwo"), 9, 3)
+        with mock.patch.object(pc.os, "unlink", side_effect=OSError):
+            gone = pc.prune_caches([self.root], None, NOW)
+        self.assertEqual((gone["dwo"], gone["freed"], gone["left"],
+                          gone["entries"]), (0, 0, 9, 1))
+
     def test_what_is_left_is_counted_in_the_one_walk(self):
         # The total comes from the pruning walk itself (no second walk):
         # what pass 1 and 2 removed isn't in it, nor is a link.
