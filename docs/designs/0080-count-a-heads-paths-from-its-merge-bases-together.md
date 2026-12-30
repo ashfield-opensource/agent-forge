@@ -1,6 +1,8 @@
 # 0080: Count a head's paths from its merge bases together
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-12-27, #964: "Approved", of the
+  merged text, 451bb0d,
+  https://github.com/ashfield-common/agent-forge/issues/964#issuecomment-8109736487)
 * Author: AgentForgeEngineer
 * Date: 2026-12-26
 * Issue: #947
