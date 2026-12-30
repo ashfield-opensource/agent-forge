@@ -122,7 +122,8 @@ GitHub when the configuration names the repository):
   * a record's `trains` (a live one, not `trains_dry`) lists each
     train's pull requests. A train that is a subset of what is left of
     one before goes on as that train; any other was cut that tick, and
-    so was every train when `train_events` says `main moved`. A record
+    so was every train when `train_events` says `main moved`, for the
+    reason in `keep_ended` when the record has one. A record
     without `trains` (a red train's search) only settles members by
     its decisions;
   * a member is **merged** by a MERGE decision (`train: true` is the

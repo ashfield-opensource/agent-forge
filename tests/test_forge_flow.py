@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from tests.helpers import example, load_tool
 
@@ -1182,6 +1183,17 @@ class RecentTrains(Base):
             self.assertNotIn('o-red">red</span> cut', html)
             self.assertIn("after #3 left the train", tool.recent_html({
                 "recent_trains": [dict(got, tops=got["tops"][:1])]}))
+
+    def test_why_a_label_no_longer_kept_the_trains_is_said(self):
+        # agent-forge #967: the record's own reason, not the general one.
+        why = "main moved by #7, but it conflicts in <pin.txt>"
+        with mock.patch.object(self, "LEFT_RECORDS", [
+                dict(r, keep_ended=why) if "main moved" in
+                r["train_events"] else r for r in self.LEFT_RECORDS]):
+            got = self.left_flow([]).recent_trains()[-1]
+        self.assertEqual(got["why"], why)
+        self.assertIn("conflicts in &lt;pin.txt&gt;",
+                      tool.recent_html({"recent_trains": [got]}))
 
     def test_a_top_run_a_member_left_during_is_spent(self):
         # #2 leaves the middle of the train while #3's top runs: that

@@ -750,7 +750,9 @@ default branch only where `merge.resolve` or its `union` would resolve
 it can't board as it stands, and train members stay ahead of it, so a
 live tick resolves the first such pull request ahead of its turn, and it
 boards at the next cut. New trains are said as `TRAIN-CUT k: #a #b`; the
-record has `trains` and `train_events`. `"dry-run"` changes nothing: the
+record has `trains` and `train_events`, and `keep_ended`, a TRAIN-KEEP
+line's text, when labels.keep_trains no longer keeps the trains on their
+base. `"dry-run"` changes nothing: the
 batches are cut as without it, and the trains this tick would have, from
 the dry run's own (`trains-dry.json`), are said as `TRAIN-DRY 1: #a #b |
 2: #c` when they change, each change as `TRAIN-DRY LEFT ...`, and kept
@@ -1215,6 +1217,9 @@ KEEP_NEWEST = 300
 # the chain: merged onto it from there, it conflicts, though onto the
 # tip it merges cleanly. Set each tick by `set_main_twin`.
 MAIN_TWIN = None
+# {prediction: its `graph`} of the kept trains that landed (agent-forge
+# #967), set each tick by `set_base_graphs`.
+BASE_GRAPHS = {}
 # At most this many such commits under one set of trains; more, and
 # they are cut again as before.
 KEEP_MOST = 10
@@ -7051,6 +7056,37 @@ def set_main_twin(sha):
     MAIN_TWIN = sha
 
 
+def set_base_graphs(state_dir):
+    """agent-forge #967: read from KEEP_FILE the `graph` of each kept
+    train's top that landed, which the trains behind it are predicted
+    on, for `base_graph`."""
+    global BASE_GRAPHS
+    cache = load_json(os.path.join(state_dir, KEEP_FILE), {})
+    BASE_GRAPHS = {key[len("graph:"):]: value for key, value in
+                   (cache if isinstance(cache, dict) else {}).items()
+                   if key.startswith("graph:") and isinstance(value, str)}
+
+
+def base_graph(repo, base, run=sh):
+    """The `graph` of the kept train that landed as `base`, or None.
+    `base` is a prediction, whose history lacks the landed members'
+    heads, though its tree has their changes."""
+    graph = BASE_GRAPHS.get(base)
+    return graph if same_tree(repo, graph, base, run) else None
+
+
+def same_tree(repo, graph, sha, run=sh):
+    """Whether `graph` and `sha` are commits this checkout has, of one
+    tree. False without a `graph`."""
+    if not graph or not sha:
+        return False
+    got = git(repo, "rev-parse", "-q", "--verify", graph + "^{tree}",
+              run=run)
+    own = git(repo, "rev-parse", "-q", "--verify", sha + "^{tree}", run=run)
+    return got.returncode == 0 == own.returncode \
+        and got.stdout.strip() == own.stdout.strip() != ""
+
+
 def twin_merge(repo, graph, head, run=sh):
     """agent-forge #677: `head` merged onto `graph` from the merge base
     it has with MAIN_TWIN, when `graph`'s tree is MAIN_TWIN's; or None.
@@ -7084,12 +7120,14 @@ def predict_one(repo, parent, pr, restacks=None, run=sh, graph=None):
     the default branch: from there, its copy of the lower layer's
     changes met their predicted copy as a conflict wherever it changed
     those lines again, and the layer was left out of its base's train.
+    Without one, it is `parent`'s own when a kept train landed as it
+    (`base_graph`), so the trains behind it are predicted as before.
     The entry's own commit keeps `parent` as its only parent, so a
     head the Merger updates (same tree) is still the same prediction
     and isn't built again; the entry's "graph" is the next one's."""
     head = pr["headRefOid"]
     have_head(repo, pr, run)
-    graph = graph or parent
+    graph = graph or base_graph(repo, parent, run) or parent
     merged = git(repo, "merge-tree", "--write-tree", "--no-messages",
                  graph, head, run=run)
     if merged.returncode == 1:
@@ -7256,7 +7294,7 @@ def kept_by_label(sha, github, cache):
 
 
 def carried_base(repo, state_dir, last, main_tip, github, run=sh,
-                 out=print):
+                 out=print, note=None):
     """labels.keep_trains (amendment of 2026-11-12, tenth): the commit
     the trains in `last` (ahead.json, `trains_before`) stay predicted
     on, and `main_tip` when they don't. They stay on their base when
@@ -7268,7 +7306,12 @@ def carried_base(repo, state_dir, last, main_tip, github, run=sh,
     (`train_merge`). Anything else moving it cuts them all again, as
     before. When a merge that isn't one of those ends a base kept until
     now, or moves the default branch under a search, a TRAIN-KEEP line
-    names it, once."""
+    names it, once. `note`, a dict, is given what a TRAIN-KEEP line says
+    as `keep_ended`."""
+    def ended(why):
+        out("TRAIN-KEEP: " + why)
+        if note is not None:
+            note["keep_ended"] = why
     ahead, last = last if isinstance(last, dict) else {}, trains_before(last)
     base = (last or {}).get("base")
     if not KEEP_LABEL or not last_trains(last) or not isinstance(base, str) \
@@ -7299,13 +7342,14 @@ def carried_base(repo, state_dir, last, main_tip, github, run=sh,
         second = git(repo, "rev-parse", "-q", "--verify", sha + "^2",
                      run=run)
         second = second.stdout.strip() if second.returncode == 0 else ""
-        read += ["train:" + second, "kept:" + second, sha]
+        read += ["train:" + second, "kept:" + second, sha, "graph:" + base]
         chain = cache.get("train:" + second) if second else None
         if isinstance(chain, str):
             at = next((k for k, e in enumerate(entries)
                        if e.get("sha") == chain), None)
             if at is not None and at + 1 < len(entries):
                 base = chain
+                read.append("graph:" + base)
                 continue
             if at is not None:
                 by.append(None)
@@ -7336,11 +7380,11 @@ def carried_base(repo, state_dir, last, main_tip, github, run=sh,
         if strange and (ahead.get("kept_base") or ahead.get("kept_trains")
                         and main_tip not in (ahead.get("main"),
                                              ahead.get("base"))):
-            out("TRAIN-KEEP: %s moved by %s, which is no kept train's merge "
-                "and has no pull request known to carry %s; the label no "
-                "longer keeps the trains on their base" % (
-                    MAIN, ", ".join(sha[:10] for sha in strange),
-                    KEEP_LABEL))
+            ended("%s moved by %s, which is no kept train's merge "
+                  "and has no pull request known to carry %s; the label no "
+                  "longer keeps the trains on their base" % (
+                      MAIN, ", ".join(sha[:10] for sha in strange),
+                      KEEP_LABEL))
         return main_tip
     if not by:
         # Only the kept trains' own merges moved it, and the trains
@@ -7349,9 +7393,18 @@ def carried_base(repo, state_dir, last, main_tip, github, run=sh,
         # merge, and a nearly finished search with it (agent-forge #526).
         return base
     top = (entries or [{}])[-1].get("sha")
+
     present = bool(top) and git(repo, "cat-file", "-e", top + "^{commit}",
                                 run=run).returncode == 0
-    merged = git(repo, "merge-tree", "--write-tree", "--name-only", top,
+    # Asked of the top with every member's head in its history, as the
+    # landing asks it (`train_onto`). The top itself has only the trains'
+    # base there: a member updated with the default branch between two
+    # kept merges had brought in the first one's lines, which then looked
+    # like the train's own, and conflicted with the second's (agent-forge
+    # #967).
+    graph = (entries or [{}])[-1].get("graph")
+    merged = git(repo, "merge-tree", "--write-tree", "--name-only",
+                 graph if same_tree(repo, graph, top, run) else top,
                  main_tip, run=run) if present else None
     if merged is None or merged.returncode != 0:
         # Say what moved it (a kept train's own merge leaves `by`
@@ -7372,9 +7425,9 @@ def carried_base(repo, state_dir, last, main_tip, github, run=sh,
             why = "git merge-tree exited %d: %s" % (
                 merged.returncode,
                 ((merged.stderr or "").strip().splitlines() or [""])[0])
-        out("TRAIN-KEEP: %s moved by %s, but the trains' last top %s "
-            "doesn't merge with it cleanly (%s); every train is cut again"
-            % (MAIN, movers, (top or "?")[:12], why))
+        ended("%s moved by %s, but the trains' last top %s "
+              "doesn't merge with it cleanly (%s); every train is cut again"
+              % (MAIN, movers, (top or "?")[:12], why))
         return main_tip
     return base
 
@@ -9629,13 +9682,18 @@ def train_commits(repo, main_tip, entries, prs, run=sh):
     return parent
 
 
-def train_onto(repo, top, main, run=sh):
+def train_onto(repo, top, main, run=sh, graph=None):
     """labels.keep_trains: a merge commit of `main` into `top`, a
     train's chain, as the Merger, or None when they don't merge
-    cleanly or git fails."""
+    cleanly or git fails. git finds what they share from `graph`, the
+    last member's, whose tree is `top`'s: once a train ahead has landed,
+    `top`'s history lacks that one's heads, and what the default branch
+    changed in its lines since would conflict (agent-forge #967)."""
     if RESOLVE_IDENTITY is None:
         return None
-    merged = git(repo, "merge-tree", "--write-tree", top, main, run=run)
+    merged = git(repo, "merge-tree", "--write-tree",
+                 graph if same_tree(repo, graph, top, run) else top, main,
+                 run=run)
     tree = (merged.stdout or "").split("\n")[0].strip()
     if merged.returncode != 0 or len(tree) != 40:
         return None
@@ -10053,7 +10111,8 @@ def train_merge(repo, state_dir, entries, queue, main_tip, check_state,
         return fail("git could not make the train's commits")
     onto = bool(main and main != main_tip)
     if onto:
-        top = train_onto(repo, top, main, run)
+        graph = entries[-1].get("graph")
+        top = train_onto(repo, top, main, run, graph)
         if top is None:
             return fail("its chain doesn't merge cleanly with %s at %s"
                         % (MAIN, main[:10]))
@@ -10068,6 +10127,8 @@ def train_merge(repo, state_dir, entries, queue, main_tip, check_state,
             # behind it were predicted on: `carried_base` keeps them on
             # it.
             cache["train:" + top] = entries[-1]["sha"]
+            if graph:
+                cache["graph:" + entries[-1]["sha"]] = graph
         if kept:
             # Every member carries labels.keep_trains, and the train's
             # own pull request doesn't: `carried_base` reads it here
@@ -12886,10 +12947,12 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
     if TRAINS == "live" and KEEP_LABEL and retarget is None:
         train_base = carried_base(
             repo, state_dir, load_json(os.path.join(state_dir, AHEAD_FILE),
-                                       {}), main_tip, github, run, out)
+                                       {}), main_tip, github, run, out,
+            record)
         if train_base != main_tip:
             record["train_base"] = train_base
     set_main_twin(main_tip if train_base != main_tip else None)
+    set_base_graphs(state_dir)
     if TRAIN_MERGE and retarget is None and AHEAD_BATCH > 1:
         last_ahead = load_json(os.path.join(state_dir, AHEAD_FILE), {})
 

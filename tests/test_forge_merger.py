@@ -1253,12 +1253,8 @@ class TrainSetup(RepoCase):
         self.tip = self.repo.main_tip()
         self.queue = [dict(pr(5, head=self.approved), title="five"),
                       dict(pr(6, head=self.other), title="six")]
-        self.entries, parent = [], self.tip
-        for item in self.queue:
-            entry, failed = m.predict_one(self.repo.path, parent, item)
-            self.assertIsNone(failed)
-            self.entries.append(entry)
-            parent = entry["sha"]
+        self.entries = m.predict_ahead(self.repo.path, self.tip, self.queue)
+        self.assertEqual(len(self.entries), 2)
         self.last = {"base": self.tip, "entries": self.entries,
                      "batch": {"size": 2, "trees": [
                          e["tree"] for e in self.entries]}}
@@ -5989,6 +5985,16 @@ class TickAhead(RepoCase):
                           self.ahead_json()["main"]), (base, tip))
         self.assertEqual([len(lines) for lines in said], [1, 0, 0])
 
+    def test_a_tick_reads_the_landed_trains_graphs(self):
+        # agent-forge #967.
+        self.searching()
+        m.save_json(os.path.join(self.state, m.KEEP_FILE), {
+            "graph:" + "a" * 40: "b" * 40, "train:" + "c" * 40: "d" * 40,
+            "e" * 40: 7})
+        self.addCleanup(m.set_base_graphs, "/nonexistent")
+        self.tick(self.prs, conclusions=(None,), live=True, minutes=3)
+        self.assertEqual(m.BASE_GRAPHS, {"a" * 40: "b" * 40})
+
     def test_a_kept_searchs_green_merges_with_main_on_top(self):
         # Its green members go in as a kept train does: the tested
         # chain on the search's base, the default branch merged on top.
@@ -6029,12 +6035,13 @@ class TickAhead(RepoCase):
         self.advance_main("o.txt", "not the other\n")
         tip = self.repo.main_tip()
         self.labelled[tip] = 11009
-        _, lines = self.tick(self.prs, conclusions=(None,), live=True,
-                             minutes=3, check_state=red)
+        record, lines = self.tick(self.prs, conclusions=(None,), live=True,
+                                  minutes=3, check_state=red)
         self.assertNotEqual(self.shas(), before)
         self.assertEqual(self.ahead_json()["base"], tip)
         self.assertTrue(any(l.startswith("TRAIN-KEEP") for l in lines),
                         lines)
+        self.assertIn("conflicts in o.txt", record["keep_ended"])
 
     def test_a_search_with_nothing_to_predict_ends(self):
         # agent-forge #510.
@@ -13135,7 +13142,7 @@ class KeepTrains(TrainSetup):
                              self.entries[0]["tree"]]},
                          later=[{"size": 1, "trees": [
                              self.entries[1]["tree"]]}])
-        self.labelled = {}
+        self.labelled, self.note = {}, {}
 
     def move_main(self, name="pin.txt", text="pin\n"):
         self.advance_main(name, text)
@@ -13147,7 +13154,7 @@ class KeepTrains(TrainSetup):
                                self.labelled.get(sha)):
             return m.carried_base(self.repo.path, self.state,
                                   last or self.last, tip, None,
-                                  out=self.lines.append)
+                                  out=self.lines.append, note=self.note)
 
     def test_a_labelled_merge_keeps_the_trains_on_their_base(self):
         tip = self.move_main()
@@ -13169,6 +13176,167 @@ class KeepTrains(TrainSetup):
         # agent-forge #526: it says who moved main and why it failed.
         self.assertIn("#11009", self.lines[-1])
         self.assertIn("conflicts in g.txt", self.lines[-1])
+        self.assertEqual("TRAIN-KEEP: " + self.note["keep_ended"],
+                         self.lines[-1])
+
+    def updated_after_a_kept_merge(self, text):
+        """agent-forge #967: #6 took in main after the labelled #11009
+        merged, and #11010, labelled too, then gave a file of #11009's
+        `text`. Returns main's tip; `self.last` was kept past #11009."""
+        first = self.move_main("pin.txt", "pin\nmore\n")
+        self.repo.branch("other", "other")
+        head = self.repo.merge(first)
+        self.repo.publish_pr(6, head)
+        self.queue[1] = dict(self.queue[1], headRefOid=head)
+        moved, failed = m.predict_one(
+            self.repo.path, self.entries[0]["sha"], self.queue[1],
+            graph=self.entries[0].get("graph"))
+        self.assertIsNone(failed)
+        self.entries[1] = moved
+        self.last = dict(self.last, entries=self.entries, main=first,
+                         later=[{"size": 1, "trees": [moved["tree"]]}])
+        self.repo.branch("main", "origin/main")
+        tip = self.repo.commit("pin.txt", text, "pin again")
+        self.repo.push("main")
+        self.labelled.update({first: 11009, tip: 11010})
+        return tip
+
+    def test_a_member_updated_between_two_kept_merges_keeps_them(self):
+        tip = self.updated_after_a_kept_merge("pin 2\nmore\n")
+        self.assertEqual(self.carried(tip=tip), self.tip)
+        self.assertEqual(self.lines, [])
+        # The train lands with both kept merges in it.
+        self.github = FakeGitHub({SLUG + "/pulls/%d" % n: {"merged": True}
+                                  for n in (5, 6)})
+        got = m.train_merge(self.repo.path, self.state, self.entries,
+                            self.queue, self.tip, {"results": {"r": {
+                                "ok": True,
+                                "tree": self.entries[1]["tree"]}}},
+                            self.github, self.git, lambda s: None,
+                            self.lines.append, main=tip)
+        self.assertEqual(got, ([5, 6], []))
+        top = self.github.writes[0][1].rsplit("/", 1)[1]
+        self.assertEqual(run_git(self.repo.path, "show", top + ":pin.txt"),
+                         "pin 2\nmore")
+
+    def land(self, entries, base, main):
+        """`entries`, a green train on `base`, merged as the Merger does,
+        and then on GitHub: the default branch's new tip, or None."""
+        self.github = FakeGitHub({SLUG + "/pulls/%d" % e["pr"]:
+                                  {"merged": True} for e in entries})
+        got = m.train_merge(self.repo.path, self.state, entries,
+                            self.queue, base, {"results": {"r": {
+                                "ok": True, "tree": entries[-1]["tree"]}}},
+                            self.github, self.git, lambda s: None,
+                            self.lines.append, main=main)
+        if got != ([e["pr"] for e in entries], []):
+            return None
+        top = self.github.writes[0][1].rsplit("/", 1)[1]
+        merge = run_git(self.repo.path, "commit-tree", top + "^{tree}",
+                        "-p", main, "-p", top, "-m", "Merge train")
+        self.repo.branch("main", merge)
+        self.repo.push("main")
+        return merge
+
+    def predicted(self, base, *items):
+        """`items` predicted on `base`, as a tick after `base` landed."""
+        m.set_base_graphs(self.state)
+        self.addCleanup(m.set_base_graphs, "/nonexistent")
+        entries = m.predict_ahead(self.repo.path, base, items)
+        self.assertEqual([e["pr"] for e in entries],
+                         [i["number"] for i in items])
+        return entries
+
+    def test_the_train_behind_one_with_a_kept_merge_in_it_lands(self):
+        # #5, the first train, took in the default branch between the two
+        # kept merges; #6 behind it touches none of their lines.
+        first = self.move_main("pin.txt", "pin\nmore\n")
+        self.repo.branch("feature", "feature")
+        head = self.repo.merge(first)
+        self.repo.publish_pr(5, head)
+        self.queue[0] = dict(self.queue[0], headRefOid=head)
+        self.entries = self.predicted(self.tip, *self.queue)
+        self.last = dict(self.last, entries=self.entries, main=first)
+        self.repo.branch("main", "origin/main")
+        second = self.repo.commit("pin.txt", "pin 2\nmore\n", "pin again")
+        self.repo.push("main")
+        self.labelled.update({first: 11009, second: 11010})
+        self.assertEqual(self.carried(tip=second), self.tip)
+        tip = self.land(self.entries[:1], self.tip, second)
+        base = self.carried(dict(self.last, main=second), tip)
+        self.assertEqual(base, self.entries[0]["sha"])
+        again = self.predicted(base, self.queue[1])
+        self.assertEqual(again[0]["sha"], self.entries[1]["sha"])
+        done = self.land(again, base, tip)
+        self.assertIsNotNone(done, self.lines)
+        self.assertEqual([run_git(self.repo.path, "show", done + ":" + name)
+                          for name in ("pin.txt", "f.txt", "g.txt")],
+                         ["pin 2\nmore", "feature", "other"])
+
+    def test_a_kept_merge_may_change_a_landed_trains_lines(self):
+        # Before the next tick, or after it, when the trains behind have
+        # been predicted on the landed one's top.
+        for ticked in (False, True):
+            with self.subTest(ticked=ticked):
+                self.setUp()
+                first = self.move_main()
+                self.labelled[first] = 11009
+                tip = self.land(self.entries[:1], self.tip, first)
+                last = dict(self.last, main=first)
+                if ticked:
+                    base = self.carried(last, tip)
+                    again = self.predicted(base, self.queue[1])
+                    last = dict(last, base=base, main=tip, entries=again,
+                                batch={"size": 1, "trees": [
+                                    again[0]["tree"]]}, later=[])
+                second = self.repo.commit("f.txt", "changed\n", "again")
+                self.repo.push("main")
+                self.labelled[second] = 11010
+                base = self.carried(last, second)
+                self.assertEqual(base, self.entries[0]["sha"])
+                again = self.predicted(base, self.queue[1])
+                done = self.land(again, base, second)
+                self.assertIsNotNone(done, self.lines)
+                self.assertEqual(
+                    [run_git(self.repo.path, "show", done + ":" + name)
+                     for name in ("f.txt", "g.txt", "pin.txt")],
+                    ["changed", "other", "pin"])
+
+    def test_a_graph_of_another_tree_is_not_used(self):
+        # What lands is made from it, so it must hold what was tested.
+        wrong = m.predict_one(self.repo.path, self.tip, self.queue[1])[0]
+        top, main = self.entries[0]["sha"], self.move_main()
+        with mock.patch.object(m, "BASE_GRAPHS", {top: wrong["sha"]}):
+            self.assertIsNone(m.base_graph(self.repo.path, top))
+        made = [m.train_onto(self.repo.path, top, main, graph=graph)
+                for graph in (None, wrong["sha"], "0" * 40)]
+        self.assertEqual({run_git(self.repo.path, "ls-tree", "--name-only",
+                                  sha) for sha in made},
+                         {"base.txt\nf.txt\npin.txt"})
+
+    def test_a_member_that_changed_a_kept_merges_lines_conflicts(self):
+        tip = self.updated_after_a_kept_merge("pin 2\nmore\n")
+        self.repo.branch("other", "other")
+        head = self.repo.commit("pin.txt", "mine\nmore\n", "its own")
+        self.repo.publish_pr(6, head)
+        self.entries[1], _ = m.predict_one(
+            self.repo.path, self.entries[0]["sha"],
+            dict(self.queue[1], headRefOid=head),
+            graph=self.entries[0].get("graph"))
+        self.assertEqual(self.carried(tip=tip), tip)
+        self.assertIn("conflicts in pin.txt", self.note["keep_ended"])
+
+    def test_a_top_without_its_heads_commit_is_asked_itself(self):
+        # From an older version, or cleaned up in this checkout.
+        tip = self.updated_after_a_kept_merge("pin 2\nmore\n")
+        for graph in (None, "0" * 40):
+            entries = [dict(e) for e in self.entries]
+            entries[-1].pop("graph")
+            if graph:
+                entries[-1]["graph"] = graph
+            self.assertEqual(self.carried(dict(self.last, entries=entries),
+                                          tip), tip)
+            self.assertIn("conflicts in pin.txt", self.lines[-1])
 
     def test_a_top_missing_from_the_checkout_says_so(self):
         tip = self.move_main()
@@ -13272,6 +13440,8 @@ class KeepTrains(TrainSetup):
         cache = m.load_json(path, {})
         self.assertEqual(len(cache), m.KEEP_NEWEST)
         self.assertEqual(cache["train:" + top], chain)
+        self.assertEqual(cache["graph:" + chain],
+                         self.last["entries"][0]["graph"])
         self.assertFalse(set(old) & set(cache))
 
     def test_a_merge_it_does_not_know_is_named_once(self):
@@ -13282,6 +13452,8 @@ class KeepTrains(TrainSetup):
         self.assertEqual(len(self.lines), 1)
         self.assertIn("TRAIN-KEEP: main moved by %s, which" % tip[:10],
                       self.lines[0])
+        self.assertEqual("TRAIN-KEEP: " + self.note["keep_ended"],
+                         self.lines[0])
         # The next tick wrote its predictions on that tip.
         self.assertEqual(self.carried(dict(kept, base=tip), tip), tip)
         self.assertEqual(len(self.lines), 1)
@@ -13292,7 +13464,9 @@ class KeepTrains(TrainSetup):
     def test_the_same_walk_writes_the_answers_once(self):
         tip = self.move_main()
         path = os.path.join(self.state, m.KEEP_FILE)
-        m.save_json(path, {tip: 11009, "f" * 40: 0})
+        base = "graph:" + self.tip
+        m.save_json(path, {tip: 11009, base: "e" * 40, "f" * 40: 0},
+                    sort_keys=False)
         with mock.patch.object(m, "save_newest",
                                side_effect=m.save_newest) as save:
             for _ in range(3):
@@ -13300,7 +13474,8 @@ class KeepTrains(TrainSetup):
                     self.repo.path, self.state, self.last, tip, None,
                     out=self.lines.append), self.tip)
         self.assertEqual(save.call_count, 1)
-        self.assertEqual(list(m.load_json(path, {})), ["f" * 40, tip])
+        self.assertEqual(list(m.load_json(path, {})),
+                         ["f" * 40, tip, base])
 
     def test_a_labelled_train_outside_the_kept_ones_keeps_them(self):
         # agent-forge #452: an urgent train cut in front of a red train's

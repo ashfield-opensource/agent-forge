@@ -1810,7 +1810,11 @@ class Flow:
                     fresh.append(t)
                 going[id(t)] = part
             on_new = {pr: t for t in fresh for pr in t["prs"]}
-            why_recut = "; ".join(RECUT_SAYS.get(e, e) for e in events
+            # Why labels.keep_trains didn't keep them says more than that
+            # the default branch moved (agent-forge #967).
+            says = dict(RECUT_SAYS, **{"main moved": str(r["keep_ended"])}) \
+                if r.get("keep_ended") else RECUT_SAYS
+            why_recut = "; ".join(says.get(e, e) for e in events
                                   if e not in ("cut", "kept")) or \
                 "cut again"
             for t in list(active):
