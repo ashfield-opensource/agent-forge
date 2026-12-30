@@ -493,6 +493,47 @@ why merging is slow when it is.
 | Markdown checked in CI | [forge-doc-format](tools/forge-doc-format.md), [forge-doc-width](tools/forge-doc-width.md), [forge-doc-links](tools/forge-doc-links.md) |
 | Issues closed only by the pull request meant to | [forge-closing-keywords](tools/forge-closing-keywords.md) as a `merge.gate` |
 
+## Moving the repository to another owner
+
+GitHub forwards the old address, so clones and links go on working. Two
+things don't move with it: each App has to be installed at the new owner
+and has a **new installation id** there, and every ruleset's **bypass
+list** comes out empty.
+
+Before the move:
+
+1. **Set [`repo_id`](config.md#keys)** and see that it has reached every
+   host. `forge-app-token --check` prints the number. A host then finds the
+   new installation by itself.
+2. **Write down every ruleset's bypass list,** with an owner's login, since
+   an App may not be shown it. The Merger's App is on one if a rule asks
+   for a review that a train's own pull request can't get.
+
+After the move:
+
+1. **Install each App at the new owner,** for this repository.
+2. **Fill the bypass lists again** at once, from what you wrote down. If
+   you didn't, `GET /repos/{owner}/{repo}/rulesets/{id}/history` still has
+   the ruleset's earlier versions.
+3. **Merge the new configuration:** `repo`, and each App's
+   `installation_id`. Until then the hosts say `STALE-INSTALLATION`
+   whenever they make a token.
+4. **Look at every host's log,** not only at what is posted. A host that
+   can't get a token posts nothing at all; the only sign on GitHub is a
+   status that doesn't come.
+5. **Create nothing under the old name, ever,** no fork either: GitHub then
+   stops forwarding it, for good.
+
+**A host without `repo_id`** whose checkout fetches with an App's token is
+stuck once the old installation is gone (`refused ... (404)`,
+`SYNC-FAILED`): the new id is in the commit it can't fetch. Put the default
+branch's `.agent-forge/config.json`, whole, over the one in the host's
+checkout, best before the old installation goes. Write it beside the old
+one and rename it. The next run fetches, and sets the checkout right.
+[forge-install](tools/forge-install.md) may complain about the changed
+checkout once meanwhile. A host that fetches with a deploy key isn't
+affected.
+
 ## When something is wrong
 
 * `forge-config check` first: every problem is listed at once.
