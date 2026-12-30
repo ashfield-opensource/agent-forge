@@ -827,6 +827,17 @@ one is handed back, and the trains it kept are cut again on the new
 tip, without it and without what the bypass train merged, so its
 green members are run once more there. Any other commit moving the
 default branch puts the search on the tip, as before.
+**While the default branch is red, its mends go first** (amendment of
+2026-12-30): with a pull request that closes the red-default-branch
+issue (`main_red.fixes`) among those that could board, the train holds
+only such ones, with the layers they are stacked on (`mend_train`).
+ahead.json's `bypass` names them as `mends`, and the build check starts
+its top in the next free slot, before the search's runs. A bypass train
+that has started runs to its end first; one that hasn't gives way.
+After a red train of several mends each gets one of its own, and one
+red with no other mend in its train gets no further one until its head
+or the default branch changes (`MEND-RED #n: ...`, ahead.json's
+`mends_tried`).
 
 **With a gated instance's `tier: "train"`, its trains' tops are
 published** (designs/0057; `checks.instances.<name>.tier`,
@@ -10563,6 +10574,76 @@ def bypass_carriages(boarding, saved, layers_of=None):
             if not any(pr["number"] in suspects for pr in c)]
 
 
+def mend_train(carriages, mends, last, base, check_state, heads,
+               skip=frozenset()):
+    """designs/0060, amendment of 2026-12-30: what the train bypassing a
+    search is cut from while the default branch is red, as (carriages,
+    prior, targets, tried).
+
+    `carriages` are `bypass_carriages`'s, `mends` the pull requests that
+    mend the default branch (`main_red_fixes`), `last` the ahead.json
+    before, `base` the default branch's tip and `heads` the open pull
+    requests' heads by number. With a mend among them, the train holds
+    the mends `targets` with the layers they are stacked on, and nobody
+    else; without one, it is cut as before. `prior` is the train to
+    keep, as `bypass_last` reads it, or None to cut afresh: one that has
+    started runs to its end, and one that hasn't gives way to the mends.
+
+    `tried` ({number, as a string: {head, base, alone}}) holds the mends
+    whose train was red here: after one of several, each gets a train of
+    its own, in the queue's order; one red with no other mend in its
+    train gets no further one until its head or `base` changes. `skip`
+    are the mends offered this tick that couldn't board."""
+    said = (last or {}).get("bypass") or {}
+    prior, was = bypass_last(last), said.get("mends") or []
+    kept = (last or {}).get("mends_tried")
+    tried = {n: e for n, e in (kept if isinstance(kept, dict)
+                               else {}).items()
+             if e.get("base") == base and n.isdigit()
+             and heads.get(int(n)) == e.get("head")}
+    top = prior["entries"][-1] if prior else {}
+    here = bool(prior) and prior["base"] == base
+    red = here and tree_verdict(check_state, top.get("tree")) is False
+    if red and was:
+        for e in prior["entries"]:
+            if e["pr"] in was and heads.get(e["pr"]) == e.get("head"):
+                tried[str(e["pr"])] = {"head": e["head"], "base": base,
+                                       "alone": len(was) == 1}
+    if not mends:
+        return carriages, None if red and was else prior, [], {}
+    if here and not red and not skip and ahead_started(
+            check_state, top.get("sha"), top.get("tree")):
+        aboard = {e["pr"] for e in prior["entries"]}
+        return ([c for c in ([pr for pr in c if pr["number"] in aboard]
+                             for c in carriages) if c], prior, was, tried)
+    ready = [(pr["number"], c) for c in carriages for pr in c
+             if pr["number"] in mends and pr["number"] not in skip
+             and not (tried.get(str(pr["number"])) or {}).get("alone")]
+    if not ready:
+        return (without_mends(carriages, mends),
+                None if was or prior and mends & {
+                    e["pr"] for e in prior["entries"]} else prior, [], tried)
+    ready = ready[:1] if str(ready[0][0]) in tried else [
+        (n, c) for n, c in ready if str(n) not in tried]
+    targets = [n for n, _ in ready]
+    aboard = set()
+    for n, carriage in ready:
+        bases = carriage_bases(carriage)
+        while n is not None:
+            aboard.add(n)
+            n = bases[n]
+    chosen = [c for c in ([pr for pr in c if pr["number"] in aboard]
+                          for c in carriages) if c]
+    return chosen, prior if here and not red and was == targets else None, \
+        targets, tried
+
+
+def without_mends(carriages, mends):
+    """`carriages` without those that hold one of `mends`."""
+    return [c for c in carriages
+            if not any(pr["number"] in mends for pr in c)]
+
+
 def suspect_wait(saved, pr, last, check_state, main_tip=None):
     """merge.test_ahead.train_merge: SUSPECT_WAIT_REASON when `pr` is a
     suspect of the search `saved` at the head it has and isn't in the
@@ -14155,25 +14236,50 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 # suspects, on the default branch's tip, while the
                 # search runs.
                 bypass = []
-                if searching and entries and TRAINS == "live":
-                    bypass, bypass_sizes, _ = cut_trains(
-                        repo, main_tip, bypass_carriages(boarding, saved,
-                                                         layers_of),
-                        bypass_last(last),
-                        {pr["number"]: pr["headRefOid"] for pr in prs},
+                open_heads = {pr["number"]: pr["headRefOid"] for pr in prs}
+                mends = main_red_fixes(check_state)
+                could = bypass_carriages(boarding, saved, layers_of) \
+                    if searching and entries and TRAINS == "live" else []
+
+                skip, tried = set(), {}
+                while True:
+                    carriages, prior, targets, tried = mend_train(
+                        could, mends, last, main_tip, check_state,
+                        open_heads, skip)
+                    if not could:
+                        break
+                    got, sizes_, _ = cut_trains(
+                        repo, main_tip, carriages, prior, open_heads,
                         open_numbers, trains=1,
                         red={pr["number"] for pr in boarding
                              if red_head(pr)},
                         restacks=restacks if PREDICT_RESTACKED else None,
                         run=run, files=files, note={},
                         unreviewed=frozenset(UNREVIEWED))
-                    bypass = bypass[:bypass_sizes[0]] if bypass_sizes \
-                        else []
+                    bypass = got[:sizes_[0]] if sizes_ else []
+                    aboard = {e["pr"] for e in bypass}
+                    if not targets or aboard & set(targets):
+                        targets = [n for n in targets if n in aboard]
+                        break
+                    # None of these can board: the next mends, and after
+                    # the last of them the others.
+                    skip |= set(targets)
+                for n in sorted(tried, key=int):
+                    if tried[n]["alone"] and tried[n] != (
+                            (last or {}).get("mends_tried") or {}).get(n):
+                        out("MEND-RED #%s: red in a train without another "
+                            "mend; it bypasses the search again once its "
+                            "head or %s changes" % (n, MAIN))
+                if tried:
+                    said_ahead["mends_tried"] = tried
                 write_ahead_refs(repo, bypass, run, prefix=BYPASS_REF)
                 if bypass:
                     line = "TRAIN-BYPASS: " + " ".join(
                         "#%d" % e["pr"] for e in bypass)
+                    if targets:
+                        line += "; next free slot, to mend %s" % MAIN
                     said_ahead["bypass"] = {
+                        **({"mends": targets} if targets else {}),
                         "base": main_tip, "size": len(bypass),
                         "trees": [e["tree"] for e in bypass],
                         "entries": bypass, "said": line}

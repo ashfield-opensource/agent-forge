@@ -6179,6 +6179,165 @@ class TickAhead(RepoCase):
             [five, eight], saved, lambda p: layers.get(p["number"], [])),
             [])
 
+    def bypass_tick(self, state, minute, *more):
+        """A live tick with #8 and `more` beside the suspects: (the
+        numbers in the bypass train, its `mends`, the lines)."""
+        _, lines = self.tick(self.prs + [self.eight] + list(more),
+                             conclusions=(None,), live=True, minutes=minute,
+                             check_state=state)
+        got = self.ahead_json().get("bypass") or {"entries": []}
+        return [e["pr"] for e in got["entries"]], got.get("mends"), lines
+
+    def ran(self, state, ok):
+        """The bypass train's top run, with `ok`."""
+        top = self.ahead_json()["bypass"]["entries"][-1]
+        state["results"][top["sha"]] = {"tree": top["tree"], "ok": ok}
+
+    def test_the_default_branchs_mends_bypass_a_search_alone(self):
+        # designs/0060, amendment of 2026-12-30.
+        state = self.bypassing()
+        nine, ten = self.own_pr(9, "c.txt"), self.own_pr(10, "d.txt")
+        self.assertEqual(self.bypass_tick(state, 2, nine)[:2],
+                         ([8, 9], None))
+        # The default branch goes red: a train that hasn't started gives
+        # way to its mends, and nobody rides along.
+        state["main_red"] = {"issue": 77, "fixes": [9, 10, 5]}
+        prs, mends, lines = self.bypass_tick(state, 3, nine, ten)
+        self.assertEqual((prs, mends), ([9, 10], [9, 10]))
+        self.assertIn("TRAIN-BYPASS: #9 #10; next free slot, to mend main",
+                      lines)
+        kept = self.ahead_json()["bypass"]
+        self.assertEqual(self.bypass_tick(state, 4, nine, ten)[:2],
+                         (prs, mends))
+        self.assertEqual(self.ahead_json()["bypass"], kept)
+        # Red together: each gets a train of its own, the first first.
+        self.ran(state, False)
+        self.assertEqual(self.bypass_tick(state, 5, nine, ten)[:2],
+                         ([9], [9]))
+        self.ran(state, False)
+        prs, mends, lines = self.bypass_tick(state, 6, nine, ten)
+        self.assertEqual((prs, mends), ([10], [10]))
+        self.assertTrue(any(l.startswith("MEND-RED #9:") for l in lines))
+        # Both red alone: the others bypass the search as before.
+        self.ran(state, False)
+        for minute in (7, 8):
+            prs, mends, lines = self.bypass_tick(state, minute, nine, ten)
+            self.assertEqual((prs, mends), ([8], None))
+            self.assertEqual([l.split(":")[0] for l in lines
+                              if l.startswith("MEND-RED")],
+                             ["MEND-RED #10"] if minute == 7 else [])
+        # A new head is tried again.
+        self.repo.branch("own9", nine["headRefOid"])
+        sha = self.repo.commit("c.txt", "mended\n", "again")
+        self.repo.publish_pr(9, sha)
+        self.repo.branch("feature", "feature")
+        nine = pr(9, T1, head=sha, reviews=[review(REVIEWER, oid=sha)])
+        self.assertEqual(self.bypass_tick(state, 9, nine, ten)[:2],
+                         ([9], [9]))
+
+    def test_a_started_bypass_train_ends_before_the_mends(self):
+        state = self.bypassing()
+        nine = self.own_pr(9, "c.txt")
+        self.bypass_tick(state, 2)
+        top = self.ahead_json()["bypass"]["entries"][-1]
+        state["ahead_started"] = {top["sha"]: "2026-01-01T00:00:00Z"}
+        state["main_red"] = {"issue": 77, "fixes": [9]}
+        self.assertEqual(self.bypass_tick(state, 3, nine)[:2], ([8], None))
+        self.assertEqual(self.ahead_json()["bypass"]["entries"][-1]["sha"],
+                         top["sha"])
+        self.ran(state, False)
+        self.assertEqual(self.bypass_tick(state, 4, nine)[:2], ([9], [9]))
+        # Green again: the train stays, and has no right of way.
+        del state["main_red"]
+        self.assertEqual(self.bypass_tick(state, 5, nine)[:2], ([9], None))
+
+    def test_a_mend_that_cannot_board_keeps_nobody_back(self):
+        state = self.bypassing()
+        state["main_red"] = {"issue": 77, "fixes": [9]}
+        nine = self.own_pr(9, "c.txt")
+        self.advance_main("c.txt", "other\n")
+        self.assertEqual(self.bypass_tick(state, 2, nine)[1], None)
+        self.assertEqual(self.bypass_tick(state, 3, nine)[0], [8])
+
+    def test_a_mend_that_cannot_board_keeps_no_other_mend_back(self):
+        # Each of #9 and #12 is due a train of its own when #10, which
+        # conflicts, comes to mend the default branch too.
+        self.advance_main("d.txt", "main\n")
+        nine, twelve = self.own_pr(9, "c.txt"), self.own_pr(12, "e.txt")
+        self.repo.branch("own10", "origin/main~1")
+        sha = self.repo.commit("d.txt", "other\n", "own 10")
+        self.repo.publish_pr(10, sha)
+        self.repo.branch("feature", "feature")
+        ten = pr(10, T1, head=sha, reviews=[review(REVIEWER, oid=sha)])
+        state = self.bypassing()
+        state["main_red"] = {"issue": 77, "fixes": [9, 12]}
+        self.assertEqual(self.bypass_tick(state, 2, nine, twelve)[:2],
+                         ([9, 12], [9, 12]))
+        self.ran(state, False)
+        state["main_red"]["fixes"].append(10)
+        self.assertEqual(self.bypass_tick(state, 3, nine, ten, twelve)[:2],
+                         ([9], [9]))
+        self.ran(state, False)
+        for minute in (4, 5):
+            self.assertEqual(self.bypass_tick(
+                state, minute, nine, ten, twelve)[:2], ([12], [12]))
+        # And once every mend has been offered, the others.
+        self.ran(state, False)
+        self.assertEqual(self.bypass_tick(state, 6, nine, ten, twelve)[:2],
+                         ([8], None))
+
+    def test_a_mend_that_leaves_its_started_train(self):
+        state = self.bypassing()
+        state["main_red"] = {"issue": 77, "fixes": [9]}
+        nine = self.own_pr(9, "c.txt")
+        self.assertEqual(self.bypass_tick(state, 2, nine)[:2], ([9], [9]))
+        top = self.ahead_json()["bypass"]["entries"][-1]
+        state["ahead_started"] = {top["sha"]: "2026-01-01T00:00:00Z"}
+        self.assertEqual(self.bypass_tick(state, 3, dict(
+            nine, isDraft=True))[:2], ([8], None))
+
+    def test_mend_train(self):
+        eight, nine, ten, top = (pr(8, head="8" * 40), pr(9, head="9" * 40),
+                                 pr(10, head="a" * 40), pr(11, head="b" * 40))
+        for name, item in (("n8", eight), ("n9", nine), ("n10", ten),
+                           ("n11", top)):
+            item["headRefName"] = name
+        nine["baseRefName"] = ten["baseRefName"] = "n8"
+        heads = {p["number"]: p["headRefOid"] for p in
+                 (eight, nine, ten, top)}
+        carriages = [[eight, nine, ten], [top]]
+
+        def cut(mends, last=None, base="M", state=None):
+            got = m.mend_train(carriages, frozenset(mends), last, base,
+                               state, heads)
+            return ([[p["number"] for p in c] for c in got[0]],) + got[1:]
+        # The layers below a mend ride along, not the one beside it.
+        self.assertEqual(cut({10}), ([[8, 10]], None, [10], {}))
+        self.assertEqual(cut(()), ([[8, 9, 10], [11]], None, [], {}))
+        # A mend on another one: red together, each is tried, and the
+        # upper one's own train holds the one below it.
+        entries = [{"pr": n, "head": heads[n], "sha": "s%d" % n,
+                    "tree": "T%d" % n} for n in (8, 10)]
+        last = {"bypass": {"base": "M", "entries": entries, "size": 2,
+                           "mends": [8, 10]}}
+        red = {"results": {"s10": {"tree": "T10", "ok": False}}}
+        got = cut({8, 10}, last, state=red)
+        self.assertEqual(got[:3], ([[8]], None, [8]))
+        last = {"mends_tried": got[3], "bypass": {
+            "base": "M", "entries": entries[:1], "size": 1, "mends": [8]}}
+        red["results"]["s8"] = {"tree": "T8", "ok": False}
+        got = cut({8, 10}, last, state=red)
+        self.assertEqual(got[:3], ([[8, 10]], None, [10]))
+        last = {"mends_tried": got[3], "bypass": {
+            "base": "M", "entries": entries, "size": 2, "mends": [10]}}
+        got = cut({8, 10}, last, state=red)
+        self.assertEqual(got[:3], ([[11]], None, []))
+        # The default branch moved: all are tried again.
+        last = {"mends_tried": got[3]}
+        self.assertEqual(cut({8, 10}, last, "N")[2:], ([8, 10], {}))
+        # And none is remembered once it is green.
+        self.assertEqual(cut((), last)[3], {})
+
     def merge_commit(self, second):
         """The default branch moved by GitHub's merge of `second`."""
         tip = self.repo.main_tip()

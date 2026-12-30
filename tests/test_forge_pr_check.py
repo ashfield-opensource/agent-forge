@@ -3275,6 +3275,37 @@ class Batch(unittest.TestCase):
         self.assertEqual(pc.merger_ahead(self.dir, T0), self.entries[:2])
         self.assertEqual(pc.merger_later(self.dir, T0), [self.entries[1]])
 
+    def mending(self):
+        """A search of #7 and #8, and a train of #11 mending a red
+        default branch: (the predictions, the batch)."""
+        write_ahead(self.dir, self.entries[:2], batch=1, later=(1,))
+        self.edit_ahead(batch={"size": 1, "trees": [TREE_1],
+                               "suspects": True},
+                        bypass={"base": "b" * 40, "size": 1,
+                                "trees": ["4" * 40], "mends": [11],
+                                "entries": [entry(11, SHA_A, "4" * 40)]})
+        return (pc.merger_ahead(self.dir, T0), pc.merger_batch(self.dir, T0))
+
+    def test_a_train_mending_the_default_branch_goes_first(self):
+        # designs/0060, amendment of 2026-12-30.
+        ahead, batch = self.mending()
+        self.assertTrue(ahead[-1]["mends"])
+        state = empty()
+        first = lambda busy=(), pick=None: pc.next_ahead(
+            state, ahead, busy=busy, when=T0, batch=batch,
+            later=pc.later_tops(self.dir, T0, None, pick))
+        self.assertEqual(first(), (SHA_A, 11))
+        # Also while a head waits, as the batch's own top does; the
+        # search's later runs still don't.
+        head = ("f" * 40, 99)
+        self.assertEqual(first(pick=head), (SHA_A, 11))
+        self.assertEqual(first({SHA_A}, head), (SHA_P, 7))
+        self.assertIsNone(first({SHA_A, SHA_P}, head))
+        self.assertEqual(first({SHA_A, SHA_P}), (SHA_Q, 8))
+        # Red, it stops none of the others.
+        state["results"][SHA_A] = verdict(ok=False, tree="4" * 40)
+        self.assertEqual(first(), (SHA_P, 7))
+
     def spare(self):
         """designs/0070: #7..#8, then #9, then a spare train of #10."""
         entries = self.entries + [entry(10, SHA_A, "4" * 40)]
@@ -3769,6 +3800,57 @@ class TickAhead(Tick):
         finally:
             pc.STOP_SPENT, pc.MAX_WAIT = old
         self.assertEqual([a[1] for a in self.spawned], [SHA_Q])
+
+    def mending_tick(self, holders, state=None):
+        """A tick with three slots, `holders` in them, a search of #7
+        and #8 whose cuts wait, and a train of #11 mending a red default
+        branch: (the predictions started, the pids stopped)."""
+        merger = self.merger_says(7)
+        write_ahead(merger, [entry(7, SHA_P, TREE_1),
+                             entry(8, SHA_Q, TREE_3)],
+                    when=T0 - datetime.timedelta(minutes=1), batch=1,
+                    later=(1,))
+        path = os.path.join(merger, "ahead.json")
+        with open(path) as handle:
+            said = json.load(handle)
+        said["batch"]["suspects"] = True
+        said["bypass"] = {"base": "b" * 40, "size": 1, "mends": [11],
+                          "trees": ["4" * 40],
+                          "entries": [entry(11, "e" * 40, "4" * 40)]}
+        with open(path, "w") as handle:
+            json.dump(said, handle)
+        self.write_state(state or {})
+        for slot, line in holders.items():
+            self.hold(slot, line)
+        spawned, stopped = [], []
+        with mock.patch.object(pc, "STOP_SPENT", True):
+            pc.tick(self.state_dir, "tok", FakeRun((is_pulls, done(
+                [], 0, heads_tsv((5, SHA_A, REPO, "false"),
+                                 (6, SHA_B, REPO, "false"))))),
+                lambda *a: spawned.append(a), self.lines.append, when=T0,
+                slots=3, merger_dir=merger,
+                stop=lambda pid: stopped.append(pid) or True)
+        return [a[1] for a in spawned], stopped
+
+    def test_the_next_freed_slot_is_the_mends(self):
+        # designs/0060, amendment of 2026-12-30.
+        busy = {1: "#5 %s %s pid=4242" % (SHA_A, pc.iso(T0)),
+                2: "#6 %s %s pid=4343" % (SHA_B, pc.iso(T0))}
+        self.assertEqual(self.mending_tick(busy), (["e" * 40], []))
+
+    def test_a_slot_emptied_for_the_batchs_top_is_not_the_mends(self):
+        busy = {1: "#5 %s %s pid=4242" % (SHA_A, pc.iso(T0)),
+                2: "#6 %s %s pid=4343" % (SHA_B, pc.iso(T0))}
+        self.assertEqual(self.mending_tick(busy, {"preempting": {
+            "for": SHA_P, "victim": SHA_C, "at": pc.iso(
+                T0 - datetime.timedelta(seconds=30))}}), ([SHA_P], []))
+
+    def test_nothing_is_stopped_for_the_mends(self):
+        # The search's runs hold every slot.
+        busy = {1: "#7 %s %s pid=4242 ahead" % (SHA_P, pc.iso(T0)),
+                2: "#8 %s %s pid=4343 ahead" % (SHA_Q, pc.iso(T0)),
+                3: "#0 %s %s pid=4444 main" % (SHA_C, pc.iso(T0))}
+        self.assertEqual(self.mending_tick(busy), ([], []))
 
     def test_stop_spent_never_stops_the_default_branchs_run(self):
         # agent-forge #294: holder_fields marks main's lock line `ahead`

@@ -557,7 +557,12 @@ train's search** (designs/0060). `ahead.json`'s `bypass` names it, by
 tip rather than on the suspects. Its entries count as predictions
 after the others, and its top is started after the later batches'
 tops, the search's own runs, in a slot they leave free; the Merger
-merges it as a train once it is green.
+merges it as a train once it is green. While the default branch is red
+and the train holds only its mends (`bypass` names them as `mends`,
+amendment of 2026-12-30), its top is started before the search's runs,
+in the next slot that frees, wherever the batch's top could start.
+Nothing is stopped for it, and a slot whose run was stopped for the
+batch's top stays that top's.
 
 **With `merge.test_ahead.urgent_spare`, a spare train's top runs last**
 (designs/0070). The Merger marks the last of `ahead.json`'s `later`
@@ -4924,7 +4929,8 @@ def bypass_entries(said):
     designs/0060), each entry marked `bypass`, or [] when there is none
     or it doesn't hold together: every entry well formed, `size` of
     them, with the `trees` it names. It is predicted on the default
-    branch's tip, not on the search's suspects."""
+    branch's tip, not on the search's suspects. While the default branch
+    is red and the train holds its mends, they are marked `mends` too."""
     got = said.get("bypass") if isinstance(said, dict) else None
     if not isinstance(got, dict) or not isinstance(got.get("entries"),
                                                    list):
@@ -4934,7 +4940,8 @@ def bypass_entries(said):
             or got.get("size") != len(entries) \
             or [e["tree"] for e in entries] != got.get("trees"):
         return []
-    return [dict(e, bypass=True) for e in entries]
+    mends = {"mends": True} if got.get("mends") else {}
+    return [dict(e, bypass=True, **mends) for e in entries]
 
 
 def merger_ahead(merger_dir, when, repo=None):
@@ -5015,11 +5022,15 @@ def later_tops(merger_dir, when, repo, pick):
     merge before its own top starts, and the merge rate is one batch
     per run. Seen on 2026-11-11: seven slots full of ordinary heads, a
     batch of six whose top waited six minutes for a slot and ran
-    twenty, and about five merges an hour."""
-    if pick is not None and not LATER_FIRST:
-        return ()
+    twenty, and about five merges an hour. The top of a train that mends
+    a red default branch (`mends`) is always among them, as the batch's
+    own top is always run."""
     tops = merger_later(merger_dir, when, repo)
-    return tops if pick is None else tops[:LATER_FIRST]
+    if pick is None:
+        return tops
+    mends = [t for t in tops if t.get("mends")]
+    return (mends + [t for t in tops if t not in mends][:LATER_FIRST]
+            if LATER_FIRST else mends) or ()
 
 
 def merger_later(merger_dir, when, repo=None):
@@ -6478,9 +6489,17 @@ def next_ahead(state, ahead, busy=(), when=None, busy_trees=(), batch=(),
     check when a batch covered that head: its check is over, and no run
     tested the tree. After the batch's top, the tops of its `later`
     batches (designs/0035 part 2), in order: the caller passes them only
-    for a spare slot."""
+    for a spare slot. Before all of them, the top of a train that mends
+    a red default branch (`mends`, designs/0060's amendment of
+    2026-12-30); a red one there says nothing about the others, which
+    don't contain it."""
     started = state.get("ahead_started", {})
     when = when or now_utc()
+    for entry in (e for e in later if e.get("mends")):
+        got = next_ahead(state, [], busy, when, busy_trees, [entry])
+        if got is not None:
+            return got
+    later = [e for e in later if not e.get("mends")]
     for entry in (batch[-1:] + list(later)) if batch else ahead:
         sha = entry["sha"]
         if tested(state, entry["tree"], when, ok=False) is not None \
@@ -9239,10 +9258,14 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                         # wants (designs/0035 part 2). A held head's tree
                         # isn't being checked: it waits for the prediction,
                         # so counting it would leave both waiting.
+                        # A slot whose run was stopped for the batch's
+                        # top isn't a mend's: nothing is stopped for one.
                         predicted = next_ahead(
                             state, ahead, taken, when,
                             busy_trees(taken - set(twins), checkout, run), batch,
-                            later_tops(merger_dir, when, checkout, pick))
+                            [t for t in later_tops(merger_dir, when,
+                                                   checkout, pick)
+                             if not (preferring and t.get("mends"))])
                         if predicted is None and pick is None \
                                 and not own_full and spare_wanted(
                                     state, spare, batch, later_tops(
