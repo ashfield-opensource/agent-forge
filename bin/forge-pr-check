@@ -30,7 +30,8 @@ reviewed heads.** A head in scope is queued only once its pull request
 is released: a reviewer agent has approved it, at any commit, or it
 carries `labels.armed` from a reviewer agent that named the head in an
 `Armed at <sha>` comment (designs/0072; `ARMED-UNBOUND` once without
-one), or (on a posting tick) the block's
+one, and a comment on the pull request if it still isn't counted five
+minutes later, #954), or (on a posting tick) the block's
 `early_label`, which releases that one head and is taken off. A held
 head is posted pending once, `runs once a reviewer approves or arms
 it`, and logged `UNREVIEWED #<pr> <sha>` once; a release is logged
@@ -1432,6 +1433,9 @@ RERUN_LABEL = None
 # but this process's own): labels.rerun stays on a head while one of
 # them is red there, for the instance that posted it.
 OTHER_CONTEXTS = ()
+# The place of this process's own check: 0 for `checks`, then each of
+# checks.instances in the configuration's order (`uncounted_arms`).
+INSTANCE_PLACE = 0
 # checks.max_wait_minutes: how long a pull request's head waits behind
 # others' priority before it goes first itself, or None.
 MAX_WAIT = None
@@ -1752,7 +1756,10 @@ def configure(project, instance=None):
     global QUICK_STOP_ON_RED
     global HELPERS, TOOLCHAIN, HOME_HOST, HELPER, POSTER_LOGIN, REFS_PREFIX
     global WRITE_REFUSED_ALERT, WRITE_LOG, ALIVE, WATCHED
+    global INSTANCE_PLACE
     INSTANCE = instance
+    INSTANCE_PLACE = 0 if instance is None else 1 + list(
+        project.section("checks").get("instances") or {}).index(instance)
     HELPER = None
     if instance is None:
         checks, HOST = project.section("checks"), project.host
@@ -2592,6 +2599,18 @@ def red_fixes(token, number, run=sh, keywords=None):
     return sorted(fixes)
 
 
+def approvers(pr, token, run=sh):
+    """The logins, lower-cased, that have approved pull request pr at any
+    commit, or None if GitHub can't say."""
+    got = gh(["--paginate", "repos/%s/pulls/%d/reviews?per_page=100"
+              % (REPO_SLUG, pr), "--jq",
+              '.[] | select(.state == "APPROVED") | .user.login'],
+             token, run)
+    if got.returncode != 0:
+        return None
+    return {l.strip().lower() for l in got.stdout.splitlines()}
+
+
 def approved_prs(state_dir, state, heads, token, when, run=sh, every=(),
                  by=None, fresh=True):
     """checks.approved_first: the open pull requests, among those with a
@@ -2643,13 +2662,9 @@ def approved_prs(state_dir, state, heads, token, when, run=sh, every=(),
     due.sort(key=lambda pr: (asked(pr) is not None,
                              asked(pr) or when, pr))
     for pr in now + due[:APPROVED_MAX_CALLS]:
-        got = gh(["--paginate", "repos/%s/pulls/%d/reviews?per_page=100"
-                  % (REPO_SLUG, pr), "--jq",
-                  '.[] | select(.state == "APPROVED") | .user.login'],
-                 token, run)
-        if got.returncode != 0:
+        logins = approvers(pr, token, run)
+        if logins is None:
             continue
-        logins = {l.strip().lower() for l in got.stdout.splitlines()}
         known[str(pr)] = {"at": iso(when),
                           "approved": bool(logins & (REVIEWER_LOGINS
                                                      | OWNER_LOGINS))}
@@ -2684,13 +2699,9 @@ def armed_prs(heads, fresh=None):
                      and (fresh is None or head[1] in fresh))
 
 
-def armed_named(pr, login, token, run=sh):
-    """{sha: when}: the head shas a comment by `login` on pull request
-    pr names on an `Armed at <sha>` line (designs/0072,
-    `markers.armed_shas`), each with when the earliest such comment was
-    posted (GitHub's `created_at`, or None if it gave none), or None if
-    GitHub can't say. Only a comment never edited since it was posted
-    counts: the record is the reviewer's word as written."""
+def read_comments(pr, token, run=sh):
+    """Pull request pr's comments as [{login, body, at, unedited}], or
+    None if GitHub can't say."""
     got = gh(["--paginate", "repos/%s/issues/%d/comments?per_page=100"
               % (REPO_SLUG, pr), "--jq",
               '.[] | {login: (.user.login // ""), body: (.body // ""), '
@@ -2698,13 +2709,30 @@ def armed_named(pr, login, token, run=sh):
               'and .updated_at == .created_at)} | tojson'], token, run)
     if got.returncode != 0:
         return None
-    named = {}
+    comments = []
     for line in got.stdout.splitlines():
         try:
             comment = json.loads(line)
         except ValueError:
             continue
-        if isinstance(comment, dict) and comment.get("unedited") is True \
+        if isinstance(comment, dict):
+            comments.append(comment)
+    return comments
+
+
+def armed_named(pr, login, token, run=sh):
+    """{sha: when}: the head shas a comment by `login` on pull request
+    pr names on an `Armed at <sha>` line (designs/0072,
+    `markers.armed_shas`), each with when the earliest such comment was
+    posted (GitHub's `created_at`, or None if it gave none), or None if
+    GitHub can't say. Only a comment never edited since it was posted
+    counts: the record is the reviewer's word as written."""
+    comments = read_comments(pr, token, run)
+    if comments is None:
+        return None
+    named = {}
+    for comment in comments:
+        if comment.get("unedited") is True \
                 and str(comment.get("login", "")).lower() == login:
             at = comment.get("at") if isinstance(comment.get("at"),
                                                  str) else None
@@ -2798,6 +2826,11 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
             break
         calls += 1
         entry = {"pr": pr, "at": iso(when), "fresh": False}
+        # Since when it isn't counted, and whether that was said on the
+        # pull request (`uncounted_arms`).
+        entry["since"] = was.get("since") or was.get("at") or entry["at"]
+        if was.get("told"):
+            entry["told"] = True
         got = labelled_by(pr, token, run, ARMED_LABEL)
         if got is not None:
             try:
@@ -2812,6 +2845,7 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
                 # Only a reviewer agent's or the owner's label is a
                 # review: an author whose App can label its own pull
                 # request must not arm it.
+                entry.update(why="not-reviewer", by=got[0])
                 if not was.get("logged"):
                     log(state_dir, "ARMED-NOT-REVIEWER #%d %s: %s put on "
                         "by %s, not a reviewer agent or the owner; not "
@@ -2821,6 +2855,8 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
             elif labeled is not None:
                 timely = arrived is not None and labeled > parse(arrived)
                 entry["fresh"] = timely
+                if not timely:
+                    entry.update(why="stale", by=got[0])
                 if by not in REVIEWER_LOGINS:
                     # The owner's: it orders, but releases nothing (#578).
                     entry["owner"] = True
@@ -2836,6 +2872,10 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
                     except ValueError:
                         dated = False
                     entry["fresh"] = bound and (timely or dated)
+                    if entry["fresh"] or named is None:
+                        entry.pop("why", None)
+                    elif not bound:
+                        entry.update(why="unbound", by=got[0])
                     if timely and named is not None and not bound \
                             and not was.get("logged"):
                         log(state_dir, "ARMED-UNBOUND #%d %s: %s put on by "
@@ -2853,23 +2893,138 @@ def fresh_armed(heads, state_dir, token, when, run=sh, out=print):
                     entry["logged"] = True
         if was.get("logged"):
             entry["logged"] = True
+        if entry["fresh"]:
+            entry.pop("since")
         answers[sha] = entry
     armed_shas = {sha for _, sha in armed}
     known = {"started": started,
              "seen": {k: v for k, v in seen.items() if k in open_shas},
              "heads": {k: v for k, v in answers.items() if k in armed_shas}}
-    try:
-        fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".armed.")
-        with os.fdopen(fd, "w") as handle:
-            json.dump(known, handle, indent=1, sort_keys=True)
-        os.replace(tmp, path)
-    except OSError:
-        pass
+    save_armed(state_dir, known)
     fresh = frozenset(sha for sha, v in known["heads"].items()
                       if isinstance(v, dict) and v.get("fresh"))
     by_reviewer = frozenset(sha for sha in fresh
                             if not known["heads"][sha].get("owner"))
     return fresh, by_reviewer
+
+
+def save_armed(state_dir, known):
+    """ARMED_FILE, written whole; one that can't be is left as it was."""
+    try:
+        fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".armed.")
+        with os.fdopen(fd, "w") as handle:
+            json.dump(known, handle, indent=1, sort_keys=True)
+        os.replace(tmp, os.path.join(state_dir, ARMED_FILE))
+    except OSError:
+        pass
+
+
+def uncounted_arms(state_dir, heads, waiting, when):
+    """agent-forge #954: [(pr, sha, why, by)] for each head in `heads`
+    whose labels.armed `fresh_armed` didn't count when it asked this
+    tick (`when`), nor when it first asked, APPROVED_FRESH or more
+    before, so that a comment on its way has had time to arrive, and
+    that wasn't said on the pull request yet. An older answer isn't
+    used: the head may have been armed again since. Each instance waits
+    APPROVED_FRESH longer than the one before it (INSTANCE_PLACE): they
+    tick in the same second, and would each find no note yet. Only the
+    pull requests in `waiting` (`awaiting_release`): the label no
+    longer matters to a draft, or to a head judged, carried, released
+    early or running here."""
+    known = load_armed(state_dir)
+    found = []
+    for pr, sha, *_ in heads:
+        entry = known["heads"].get(sha)
+        if pr not in waiting or not isinstance(entry, dict) \
+                or entry.get("fresh") or entry.get("told") \
+                or not entry.get("why") or entry.get("at") != iso(when):
+            continue
+        try:
+            if when - parse(entry["since"]) \
+                    < APPROVED_FRESH * (1 + INSTANCE_PLACE):
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        found.append((pr, sha, entry["why"], entry.get("by") or "?"))
+    return found
+
+
+def load_armed(state_dir):
+    """ARMED_FILE, with `heads` a dict whatever the file holds."""
+    try:
+        with open(os.path.join(state_dir, ARMED_FILE)) as handle:
+            known = json.load(handle)
+    except (OSError, ValueError):
+        known = None
+    known = known if isinstance(known, dict) else {}
+    if not isinstance(known.get("heads"), dict):
+        known["heads"] = {}
+    return known
+
+
+def uncounted_start(sha):
+    """How `uncounted_text` starts, by which any instance's tick knows
+    that the head was told."""
+    return "%s`%s` isn't counted on %s:" % (NOT_A_REVIEW, ARMED_LABEL, sha)
+
+
+def uncounted_text(sha, why, by):
+    """The comment an armed label that isn't counted gets (#954)."""
+    again = ("To arm this commit, run `forge-arm` again: it names the "
+             "commit in a comment, then puts the label on anew. By hand, "
+             "take the label off, post the comment, and put the label on "
+             "again.")
+    if why == "not-reviewer":
+        reason = "%s put it on, who is no reviewer agent, nor the owner" % by
+        again = "It counts once a reviewer agent arms this commit."
+    elif why == "unbound":
+        reason = ("%s put it on, but has no unedited `Armed at` comment "
+                  "naming this commit" % by)
+    else:
+        reason = "it was put on before `%s` first saw this commit" \
+            % STATUS_CONTEXT
+        if by.lower() in REVIEWER_LOGINS:
+            reason += ", and before the comment naming it"
+        else:
+            again = "To make it count, take it off and put it on again."
+    return ("%s %s. Until it counts, this commit waits as one nobody has "
+            "reviewed.\n\n%s\n\n%s" % (uncounted_start(sha), reason, again,
+                                     signature()))
+
+
+def finish_uncounted(todo, state_dir, token, run=sh, out=print, when=None):
+    """GitHub's half of `uncounted_arms`: one comment per head, whichever
+    instance's tick comes first; the others find it there. Nothing is
+    said on a pull request a reviewer or the owner has approved, or
+    whose reviews or comments GitHub can't say. That, and what GitHub
+    refuses, is tried again when `fresh_armed` next asks."""
+    told = set()
+    for pr, sha, why, by in todo:
+        logins = approvers(pr, token, run)
+        if logins is None or logins & (REVIEWER_LOGINS | OWNER_LOGINS):
+            continue
+        comments = read_comments(pr, token, run)
+        if comments is None:
+            continue
+        if not any(str(c.get("body") or "").startswith(uncounted_start(sha))
+                   for c in comments):
+            got = gh(["-X", "POST", "repos/%s/issues/%d/comments"
+                      % (REPO_SLUG, pr), "-f",
+                      "body=" + uncounted_text(sha, why, by)], token, run)
+            if got.returncode != 0:
+                out("ARMED-TELL-FAILED #%d %s: %s"
+                    % (pr, sha[:10], (got.stderr or "").strip()[:200]))
+                continue
+            log(state_dir, "ARMED-TOLD #%d %s: said on the pull request "
+                "that %s isn't counted (%s)" % (pr, sha[:10], ARMED_LABEL,
+                                                why), when or now_utc(), out)
+        told.add(sha)
+    if told:
+        known = load_armed(state_dir)
+        for sha in told:
+            if isinstance(known["heads"].get(sha), dict):
+                known["heads"][sha]["told"] = True
+        save_armed(state_dir, known)
 
 
 def open_heads(token, run=sh, why=None):
@@ -8490,6 +8645,11 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             post(sha, "success", OUT_OF_SCOPE_TEXT)
     if held:
         finish_reviewed(held, state_dir, token, run, post, out)
+    if post is not None and armed is not None:
+        finish_uncounted(uncounted_arms(
+            state_dir, before_review,
+            awaiting_release(before_review, state, state_dir, busy), when),
+            state_dir, token, run, out, when)
     current = {head[1] for head in heads}
     if post is not None and results is not None:
         # designs/0071: after the verdicts are posted, their files.

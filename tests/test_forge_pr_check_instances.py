@@ -6,6 +6,7 @@ import datetime
 import json
 import os
 import unittest
+from unittest import mock
 
 from agent_forge import config, markers
 from tests.helpers import example
@@ -748,6 +749,10 @@ class ReviewedCase(StateCase):
         # reviewer's forge-arm comment naming the head (designs/0072).
         self.comments = {}
         self.comments_fail = False
+        # What this tool said on the pull requests, as (pr, body).
+        self.notes = []
+        self.notes_fail = False
+        self.reviews_fail = False
         self.posts = []
         # The first-sighting record began before these tests' heads.
         with open(os.path.join(self.state_dir, pc.ARMED_FILE), "w") as f:
@@ -760,6 +765,8 @@ class ReviewedCase(StateCase):
                        for pr, sha, draft, labels in heads)
 
         def reviews(args):
+            if self.reviews_fail:
+                return base.done(args, 1, "", "boom")
             return base.done(args, 0, "".join(
                 login + "\n" for login in self.approvers.get(pr_of(args),
                                                              ())))
@@ -773,9 +780,15 @@ class ReviewedCase(StateCase):
             return base.done(args, 0, "%s\t%s\n" % (
                 self.labeller.get(pr_of(args), self.REVIEWER), at))
         def comments(args):
+            pr = pr_of(args)
+            if "POST" in args:
+                if self.notes_fail:
+                    return base.done(args, 1, "", "refused")
+                body = args[args.index("-f") + 1][len("body="):]
+                self.notes.append((pr, body))
+                return base.done(args, 0, "{}")
             if self.comments_fail:
                 return base.done(args, 1, "", "boom")
-            pr = pr_of(args)
             got = self.comments.get(pr)
             if got is None:
                 got = [(self.REVIEWER, markers.armed_text(sha))
@@ -784,7 +797,8 @@ class ReviewedCase(StateCase):
                 json.dumps({"login": c[0], "body": c[1],
                             "unedited": c[2] if len(c) > 2 else True,
                             "at": c[3] if len(c) > 3 else None}) + "\n"
-                for c in got))
+                for c in got + [("poster[bot]", body)
+                                for n, body in self.notes if n == pr]))
         self.run = base.FakeRun(
             (base.is_pulls, base.done([], 0, rows)), (is_reviews, reviews),
             (is_events, events), (is_comments, comments),
@@ -992,6 +1006,201 @@ class ReviewedHeads(ReviewedCase):
                   when=T0 + pc.APPROVED_FRESH)
         self.assertEqual([s[1] for s in self.spawned], [base.SHA_B])
         self.assertEqual(len(self.said("ARMED-UNBOUND")), 1)
+
+    def armed_ticks(self, *minutes, draft="false", **tick):
+        for k in minutes:
+            self.tick([(7, base.SHA_A, draft, ["Review:armed"])],
+                      when=T0 + datetime.timedelta(minutes=k), **tick)
+
+    def test_an_arm_not_counted_is_said_once_on_the_pull_request(self):
+        # agent-forge #954: the label went on before the first sighting,
+        # the comment naming the head came later, and the label looked
+        # as if it counted for over three hours.
+        self.labelled[7] = "2026-10-09T11:59:55Z"
+        self.comments[7] = []
+        self.armed_ticks(0, 1, 4)
+        self.comments[7] = [(self.REVIEWER, markers.armed_text(base.SHA_A),
+                             True, "2026-10-09T12:04:30Z")]
+        # An instance waits longer than the check before it.
+        self.armed_ticks(5, 6, 9)
+        self.assertEqual(self.notes, [])
+        self.armed_ticks(10, 11, 15, 21)
+        self.assertEqual(len(self.notes), 1)
+        pr, body = self.notes[0]
+        self.assertEqual(pr, 7)
+        self.assertTrue(body.startswith(
+            "Not-a-review\n\n`Review:armed` isn't counted on %s: it was put "
+            "on before `" % base.SHA_A), body)
+        self.assertIn("and before the comment naming it", body)
+        self.assertIn("run `forge-arm` again", body)
+        # It names no head as armed itself, and is no review.
+        self.assertEqual(markers.armed_shas(body), set())
+        self.assertTrue(markers.is_not_a_review(body))
+        self.assertEqual(self.said("ARMED-TOLD"), [
+            "ARMED-TOLD mac #7 aaaaaaaaaa: said on the pull request that "
+            "Review:armed isn't counted (stale)"])
+        # Told, its comments are read once when the label is asked for
+        # again, not a second time to see whether it was told.
+        self.armed_ticks(26)
+        self.assertEqual(len(self.calls(is_comments)), 1)
+        # Armed again, it counts, and nothing more is said.
+        self.labelled[7] = "2026-10-09T12:27:00Z"
+        self.armed_ticks(31)
+        self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
+        self.assertEqual(len(self.notes), 1)
+
+    def test_each_instance_waits_its_turn_to_say_it(self):
+        # agent-forge #954: they tick in the same second, so each would
+        # find no note yet and post its own.
+        self.assertEqual(pc.INSTANCE_PLACE, 1)
+        self.comments[7] = []
+        for place, first in ((0, 5), (1, 10), (2, 15)):
+            self.notes.clear()
+            os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
+            with mock.patch.object(pc, "INSTANCE_PLACE", place):
+                for k in (0, 5, 10, 15):
+                    self.armed_ticks(k)
+                    self.assertEqual(len(self.notes), int(k >= first),
+                                     (place, k))
+        data = reviewed_mac(True)
+        one = data["checks"]["instances"]["mac"]
+        data["checks"]["instances"]["two"] = dict(one, context="two/x")
+        project = config.Project(data, None)
+        for name, place in ((None, 0), ("mac", 1), ("two", 2)):
+            pc.configure(project, name)
+            self.assertEqual(pc.INSTANCE_PLACE, place)
+
+    def test_an_arm_that_counts_is_not_commented_on(self):
+        self.armed_ticks(0, 5, 10, 15)
+        self.assertEqual(self.notes, [])
+
+    def test_a_comment_that_arrives_in_time_says_nothing(self):
+        self.comments[7] = []
+        self.armed_ticks(0)
+        self.assertEqual(len(self.said("ARMED-UNBOUND")), 1)
+        del self.comments[7]
+        self.armed_ticks(5)
+        self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
+        self.assertEqual(self.notes, [])
+
+    def test_the_other_reasons_are_named(self):
+        self.comments[7] = []
+        self.armed_ticks(0, 5, 10)
+        self.assertIn("%s put it on, but has no unedited `Armed at` comment"
+                      % self.REVIEWER, self.notes[0][1])
+        self.notes.clear()
+        os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
+        self.labeller[7] = "alice"
+        self.armed_ticks(15, 20, 25)
+        self.assertIn("alice put it on, who is no reviewer agent",
+                      self.notes[0][1])
+        self.assertNotIn("forge-arm` again", self.notes[0][1])
+        self.notes.clear()
+        os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
+        self.labeller[7] = "Example-Owner"
+        self.labelled[7] = "2026-10-09T11:00:00Z"
+        self.armed_ticks(30, 35, 40)
+        self.assertIn("take it off and put it on again", self.notes[0][1])
+        self.assertNotIn("comment naming it", self.notes[0][1])
+
+    def test_another_instances_comment_is_enough(self):
+        self.comments[7] = []
+        self.notes.append((7, pc.uncounted_text(base.SHA_A, "stale", "x")))
+        self.armed_ticks(0, 5, 10)
+        self.assertEqual(len(self.notes), 1)
+        self.assertTrue(self.armed_state()["heads"][base.SHA_A]["told"])
+        # One for an earlier head isn't.
+        self.notes[:] = [(7, pc.uncounted_text(base.SHA_B, "stale", "x"))]
+        os.remove(os.path.join(self.state_dir, pc.ARMED_FILE))
+        self.armed_ticks(15, 20, 25)
+        self.assertEqual(len(self.notes), 2)
+
+    def test_a_refused_comment_is_tried_again_with_the_next_answer(self):
+        self.comments[7] = []
+        self.notes_fail = True
+        self.armed_ticks(0, 5, 10)
+        self.assertTrue(any(l.startswith("ARMED-TELL-FAILED #7")
+                            for l in self.lines), self.lines)
+        self.notes_fail = False
+        self.armed_ticks(11, 14)
+        self.assertEqual(self.notes, [])
+        self.armed_ticks(15, 16)
+        self.assertEqual(len(self.notes), 1)
+
+    def test_an_arm_made_again_since_the_answer_is_not_told(self):
+        # The last answer is minutes old when the note is tried again,
+        # or when a draft becomes ready; the arm may count by now.
+        for draft in (False, True):
+            self.notes.clear()
+            path = os.path.join(self.state_dir, pc.ARMED_FILE)
+            with open(path, "w") as f:
+                json.dump({"started": "2026-10-09T00:00:00Z"}, f)
+            self.comments[7] = []
+            self.labelled.pop(7, None)
+            self.notes_fail = not draft
+            self.armed_ticks(0, 5, 10, draft="true" if draft else "false")
+            self.notes_fail = False
+            del self.comments[7]
+            self.labelled[7] = "2026-10-09T12:10:30Z"
+            self.armed_ticks(11, 12)
+            self.assertEqual(self.notes, [], draft)
+            self.armed_ticks(15)
+            self.assertEqual(self.notes, [], draft)
+            self.assertTrue(self.armed_state()["heads"][base.SHA_A]["fresh"])
+
+    def test_nothing_is_said_where_the_label_no_longer_matters(self):
+        self.comments[7] = []
+        self.armed_ticks(0, 5, 10, posting=False)
+        self.assertEqual(self.notes, [])
+        self.armed_ticks(15, draft="true")
+        self.assertEqual(self.notes, [])
+        self.approvers[7] = [self.REVIEWER]
+        self.armed_ticks(20)
+        self.assertEqual(self.notes, [])
+
+    def test_nothing_is_said_on_a_head_carried_judged_or_released(self):
+        # A carried head is posted green and never run; one released
+        # early waits for a slot, not for a review.
+        self.comments[7] = []
+        path = os.path.join(self.state_dir, pc.REVIEWED_FILE)
+        self.armed_ticks(0, 5)
+        for entry in ({"pr": 7, "updated": base.SHA_B, "posted": True},
+                      {"pr": 7, "early": "early, asked by alice",
+                       "released": "early, asked by alice"}):
+            with open(path, "w") as f:
+                json.dump({base.SHA_A: entry}, f)
+            self.armed_ticks(10 if "updated" in entry else 15)
+            self.assertEqual(self.notes, [], entry)
+        when = T0 + datetime.timedelta(minutes=15)
+        heads = [(7, base.SHA_A, base.REPO, False)]
+        os.remove(path)
+
+        def arms(state, busy=()):
+            return pc.uncounted_arms(self.state_dir, heads,
+                                     pc.awaiting_release(
+                                         heads, state, self.state_dir, busy),
+                                     when)
+        self.assertEqual(len(arms({})), 1)
+        self.assertEqual(arms({"results": {base.SHA_A: {}}}), [])
+        self.assertEqual(arms({}, {base.SHA_A}), [])
+
+    def test_reviews_that_cannot_be_read_say_nothing(self):
+        # It may be approved.
+        self.comments[7] = []
+        self.reviews_fail = True
+        self.armed_ticks(0, 5, 10)
+        self.assertEqual(self.notes, [])
+        self.reviews_fail = False
+        self.armed_ticks(15)
+        self.assertEqual(len(self.notes), 1)
+
+    def test_what_github_cannot_say_is_not_said_either(self):
+        # Not even as stale, though the label is older than the head.
+        self.labelled[7] = "2026-10-09T11:00:00Z"
+        self.comments_fail = True
+        self.armed_ticks(0, 5, 10, 15)
+        self.assertEqual(self.notes, [])
+        self.assertNotIn("why", self.armed_state()["heads"][base.SHA_A])
 
     def test_an_edited_comment_doesnt_bind_the_label(self):
         # Only the reviewer's word as written counts.
