@@ -200,7 +200,8 @@ class Install(unittest.TestCase):
         self.pin("%s v2\n" % self.v2)
         os.rename(self.upstream, self.upstream + ".away")
         self.assertEqual(self.main(), 1)
-        self.assertIn("can't fetch the default branch", self.err[0])
+        self.assertRegex(self.err[0], "^forge-install: FAILED: .*can't fetch "
+                         "the default branch")
         self.assertEqual(self.head(), self.v1)
 
     def test_a_host_at_its_pin_needs_no_network(self):
@@ -587,6 +588,11 @@ class Holders(unittest.TestCase):
             job.stdout.readline()
             self.assertEqual(tool.holders(self.lock),
                              ["forge-nap --worker abc"])
+            # Also by a path through a symlink, as an installation's may be.
+            os.symlink(self.dir, self.dir + ".link")
+            self.addCleanup(os.unlink, self.dir + ".link")
+            self.assertEqual(tool.holders(os.path.join(
+                self.dir + ".link", "x.lock")), ["forge-nap --worker abc"])
         finally:
             job.kill()
             job.communicate()
