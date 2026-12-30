@@ -106,6 +106,16 @@ def write_state(root, worker=WORKER, verdicts=VERDICTS, records=RECORDS,
             h.write("".join(json.dumps(p) + "\n" for p in presence))
 
 
+class MainMatched(unittest.TestCase):
+
+    def test_a_match_that_leaves_the_branch_red_is_a_match_too(self):
+        # agent-forge #1036.
+        for word in ("GREEN", "RED"):
+            self.assertTrue(tool.MAIN_MATCHED_RE.match(
+                "2026-12-30T18:37:08Z MAIN-%s main aaaaaaaaaa: matched; its "
+                "tree tested green as #7's head bbbbbbbbbb" % word))
+
+
 class Base(unittest.TestCase):
 
     def setUp(self):

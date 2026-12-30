@@ -798,12 +798,14 @@ step when its changes since its merge base match, or any open pull
 request whose head it contains carries the label. A default-branch head
 runs one, with `checks.main` `every` or `newest`, when its changes
 since the last default-branch head checked here match (each, if none
-was); with `needed`, and when warming, never. The fast lane never
-takes a head whose estimate has a scoped step in its run, and a head is
-matched to another verdict on its tree, or covered by a batch, only
-when that verdict ran every scoped step the head would. Each scoped
-step that ran is in the verdict's `scoped` as `ran: <why>`, and their
-time together as `scoped_seconds`.
+was), or when the default branch is red in it; a run or a match that
+leaves such a step out leaves the default branch red in it
+(`still_red`, agent-forge #1036); with `needed`, and when warming,
+never. The fast lane never takes a head whose estimate has a scoped step
+in its run, and a head is matched to another verdict on its tree, or
+covered by a batch, only when that verdict ran every scoped step the
+head would. Each scoped step that ran is in the verdict's `scoped` as
+`ran: <why>`, and their time together as `scoped_seconds`.
 
 **Each worker runs in a user scope of its own** (`forgeworker-…`,
 when systemd-run and the user's manager are there; agent-forge #607),
@@ -1172,6 +1174,7 @@ SCOPED_S = 60 * DEFAULT_SCOPED_MINUTES
 OUT_OF_SCOPE = "skipped: out of scope"
 SCOPED_UNRUN = "skipped: an earlier step failed"
 OVER_BUDGET = "red: over the scoped budget"
+STILL_RED = "red: since %s, and not run"
 # checks.keep_ignored: paths, relative to the worktree, that the clean
 # before each head leaves alone although they are ignored, so a build
 # can find its own last output there (`git clean -e`).
@@ -3292,6 +3295,31 @@ def last_main(state, sha):
                 best is None or r["finished"] > best[1]):
             best = (other, r["finished"])
     return best[0] if best else None
+
+
+# How far back `red_scoped` looks for a default-branch head with a verdict.
+MAIN_BACK = 1000
+
+
+def red_scoped(state, wt, sha, names, run=sh):
+    """agent-forge #1036: {step: since} of the scoped steps in `names`
+    that the default branch is red in before its head sha: those the
+    nearest head before it with a verdict here failed, and the head
+    each was found red at. A head whose run, or whose match, left such a
+    step out says nothing about it, so it stays red (`still_red`). The
+    nearest by history, not the last to finish: a match is dated from
+    the run it stands for."""
+    mains = {other: r for other, r in state["results"].items()
+             if other != sha and r.get("main")}
+    if not names or not any(r.get("failed") for r in mains.values()):
+        return {}
+    got = run(["git", "-C", wt, "rev-list", "--first-parent",
+               "--max-count=%d" % MAIN_BACK, sha])
+    before = next((c for c in (got.stdout or "").split() if c in mains),
+                  None) if got.returncode == 0 else last_main(state, sha)
+    red = mains.get(before) or {}
+    return {name: (red.get("still_red") or {}).get(name, before)
+            for name in red.get("failed") or () if name in names}
 
 
 def scoped_ran(record):
@@ -9561,19 +9589,27 @@ def flakes_of(state, sha, record):
         return []
     return sorted(other for other, r in state["results"].items()
                   if other != sha and not r.get("ok")
+                  and not r.get("still_red")
                   and r.get("tree") == record["tree"]
                   and r.get("host") == record["host"]
                   and r.get("steps") == record["steps"]
                   and run_tier(r) == run_tier(record))
 
 
+def still_text(since):
+    """A report's words on a step of `still_red`, in place of a tail."""
+    return "not run: red since %s, and nothing has run it since" % since[:10]
+
+
 def matched(state_dir, sha, pr, same, tree, started, post, out=print,
-            main=False, covered=None):
+            main=False, covered=None, still=None):
     """Record and post green for head sha without running it: its tree
     has a green verdict here already, as `same`. Only a green verdict is
     reused; a red one is always run again. With `covered`, `same` is
     instead the green top of the Merger's batch `covered` names, which
-    contains this tree (designs/0032)."""
+    contains this tree (designs/0032). `still` is `red_scoped`'s, less
+    the steps that run took in: the default branch stays red in them
+    (agent-forge #1036), so its head is recorded and posted red."""
     with state_lock(state_dir):
         state = load(state_dir)
         source = state["results"].get(same, {})
@@ -9582,8 +9618,9 @@ def matched(state_dir, sha, pr, same, tree, started, post, out=print,
         # of a match still ages out MATCH_MAX_AGE after the run itself.
         record = {
             "pr": pr, "seen": seen, "started": iso(started),
-            "finished": source.get("finished", iso(started)), "ok": True,
-            "failed": [], "seconds": 0, "tree": tree,
+            "finished": source.get("finished", iso(started)),
+            "ok": not still, "failed": list(still or ()),
+            "seconds": 0, "tree": tree,
             "host": socket.gethostname(), "steps": steps_digest(),
             "matched": same,
             "matched_as": ("the Merger's prediction for #%s" % source.get("pr")
@@ -9593,6 +9630,12 @@ def matched(state_dir, sha, pr, same, tree, started, post, out=print,
         if source.get("selection"):
             # A match is as narrow as the run it stands in for.
             record["selection"] = source["selection"]
+        if isinstance(source.get("scoped"), dict):
+            record["scoped"] = dict(source["scoped"])
+        if still:
+            record["still_red"] = still
+            record.setdefault("scoped", {}).update(
+                (n, STILL_RED % since[:10]) for n, since in still.items())
         if main:
             record["main"] = True
         if covered:
@@ -9606,10 +9649,14 @@ def matched(state_dir, sha, pr, same, tree, started, post, out=print,
         state["results"][sha] = record
         save(state_dir, state)
     if main:
-        log(state_dir, "MAIN-GREEN %s %s: matched; its tree tested green as "
-            "%s %s, not run again%s" % (MAIN, sha[:10], record["matched_as"],
-                                        same[:10], tier_note(record)),
-            started, out)
+        log(state_dir, "MAIN-%s %s %s: matched; its tree tested green as "
+            "%s %s, not run again%s%s" % (
+                "RED" if still else "GREEN", MAIN, sha[:10],
+                record["matched_as"], same[:10],
+                "; still red, since that ran without: " + ", ".join(
+                    "%s (red at %s)" % (n, since[:10])
+                    for n, since in still.items()) if still else "",
+                tier_note(record)), started, out)
     elif covered:
         log(state_dir, "COVERED #%d %s: the top of the Merger's batch %s "
             "tested green as %s; not run%s" % (pr, sha[:10], covered,
@@ -12583,6 +12630,14 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
         # designs/0059: the steps a traced default-branch head runs, with
         # TRACE_STALE_ONLY, where trace_matched named them.
         stale_only = None
+        still, again = {}, False
+        if main and MAIN_EVERY and scoped is not None and not warm:
+            with state_lock(state_dir):
+                loaded = load(state_dir)
+            still = red_scoped(loaded, wt, sha, scoped_names, run)
+            # labels.rerun on a head red only by `still` asks for a run,
+            # which a match would answer with the same red.
+            again = bool(still) and sha in loaded.get("reruns", {})
         if main and MAIN_EVERY and tree and not warm and (
                 not DEPENDS or MATCH_MAIN_UNRECORDED or os.path.exists(
                     os.path.join(trace.records_dir(state_dir),
@@ -12594,8 +12649,10 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
             # MATCH_MAIN_UNRECORDED (designs/0036), trace_matched
             # decides instead whether the records need it.
             with state_lock(state_dir):
-                same = tested(load(state_dir), tree, started, ok=True,
-                              accept=scoped_too(None, scoped))
+                loaded = load(state_dir)
+            same = None if again else tested(
+                loaded, tree, started, ok=True,
+                accept=scoped_too(None, scoped))
             traced = same is not None and same != sha and trace_matched(
                 state_dir, wt, sha, tree, slot, started, run, out)
             if same is not None and same != sha and not traced:
@@ -12603,13 +12660,22 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 # Posted like any verdict, so every green default-branch
                 # commit carries a status, and a release is only tagged
                 # on one a run here vouched for.
+                ran = scoped_ran(loaded["results"].get(same) or {})
+                still = {n: since for n, since in still.items()
+                         if n not in ran}
                 matched(state_dir, sha, 0, same, tree, started, post, out,
-                        main=True)
+                        main=True, still=still)
                 if report is not None:
-                    report(sha, True, [], same)
-                return 0
+                    report(sha, not still, [
+                        (n, still_text(since)) for n, since
+                        in still.items()], None if still else same)
+                return 1 if still else 0
             if TRACE_STALE_ONLY and isinstance(traced, list):
                 stale_only = traced
+        # A run takes in the scoped steps the default branch is red in,
+        # whatever changed since.
+        for n, since in still.items():
+            scoped.setdefault(n, "red since %s" % since[:10])
         phases.mark("match")
         pending = None
         aside = False
@@ -12958,6 +13024,11 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                                       if r["rc"] != 0),
                             ", ".join(not_run)), now_utc(), out)
         finished = clock()
+        # Those of the default branch's red scoped steps this run left
+        # out: a run of only the stale steps, or one red before them.
+        still = {n: since for n, since in still.items()
+                 if n not in {r["name"] for r in results}
+                 and n not in reused}
         for r in results:
             if "results_dropped" in r:
                 log(state_dir, "RESULTS-DROPPED %s %s: %s left %d bytes in "
@@ -13016,11 +13087,13 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
             queued = own_wait_start(entry, seen)
             record = {
                 "pr": pr, "slot": slot, "seen": seen, "started": iso(started),
-                "finished": iso(finished), "ok": ok,
-                "failed": [r["name"] for r in results if r["rc"] != 0],
+                "finished": iso(finished), "ok": ok and not still,
+                "failed": [r["name"] for r in results
+                           if r["rc"] != 0] + list(still),
                 **({"not_run": not_run} if not_run else {}),
                 **({"retried": retried} if retried else {}),
                 **({"red_at": red_at_} if red_at_ else {}),
+                **({"still_red": still} if still else {}),
                 # Side by side, the steps' own walls overlap: the run's
                 # is how long they took together.
                 "seconds": sum(r["seconds"] for r in results)
@@ -13068,6 +13141,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                         said[n] = "reused: %s" % scoped[n]
                     elif ran.get(n, {}).get("over_budget"):
                         said[n] = OVER_BUDGET
+                    elif n in still:
+                        said[n] = STILL_RED % still[n][:10]
                     elif n in ran and not ran[n].get("unrun"):
                         said[n] = "ran: %s" % scoped[n]
                     else:
@@ -13142,13 +13217,16 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                    record["seconds"]), finished, out)
         elif main:
             log(state_dir, "%s %s %s: %s waited=%ds ran=%ds%s"
-                % ("MAIN-GREEN" if ok else "MAIN-RED", MAIN, sha[:10],
+                % ("MAIN-GREEN" if record["ok"] else "MAIN-RED", MAIN,
+                   sha[:10],
                    verdict_word(record),
                    (started - parse(queued)).total_seconds(),
                    record["seconds"], tier_note(record)), finished, out)
             if report is not None:
-                report(sha, ok, [(r["name"], r.get("tail", ""))
-                                 for r in results if r["rc"] != 0], None)
+                report(sha, record["ok"], [
+                    (r["name"], r.get("tail", "")) for r in results
+                    if r["rc"] != 0] + [(n, still_text(since))
+                                        for n, since in still.items()], None)
             if ok and tracer is not None and stale_only is not None:
                 record_run(state_dir, wt, sha, sha, tree, files, env, tracer,
                            finished, selection, composed, name, out,
@@ -13231,7 +13309,7 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                     state["results"][sha]["posted"] = posted
                 state["results"][sha]["overhead"] = spent
                 save(state_dir, state)
-        return 0 if ok else 1
+        return 0 if ok and not still else 1
     except Stopped:
         # A second one would cut short what records the stop.
         signal.signal(signal.SIGTERM, lambda signum, frame: None)

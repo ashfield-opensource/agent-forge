@@ -238,7 +238,8 @@ MATCHED_AHEAD_RE = re.compile(
 MATCHED_HEAD_RE = re.compile(
     r"^(\S+) MATCHED #(\d+) ([0-9a-f]+): its tree tested green as "
     r"#(\d+)'s head ([0-9a-f]+)")
-MAIN_MATCHED_RE = re.compile(r"^(\S+) MAIN-GREEN main ([0-9a-f]+): matched")
+MAIN_MATCHED_RE = re.compile(
+    r"^(\S+) MAIN-(?:GREEN|RED) main ([0-9a-f]+): matched")
 COVERED_RE = re.compile(
     r"^(\S+) COVERED #(\d+) ([0-9a-f]+): the top of the Merger's batch "
     r"#(\d+)\.\.#(\d+) tested green as ([0-9a-f]+)")

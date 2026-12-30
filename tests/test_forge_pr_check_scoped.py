@@ -18,6 +18,7 @@ from tests.helpers import example
 from tests.test_forge_pr_check import T0, done, git, pc
 from tests.test_forge_pr_check_merge import RepoCase
 from tests.test_forge_pr_check_side_by_side import side
+from tests import test_forge_merger as tfm
 
 
 def scoped_config(**step):
@@ -490,6 +491,224 @@ class OnTheDefaultBranch(ScopedCase):
         self.assertEqual(self.ran(), ["fast", "slow"])
         self.assertEqual(self.state()["results"][tip]["scoped"],
                          {"slow": "ran: no earlier main head checked here"})
+
+
+class RedOnTheDefaultBranch(ScopedCase):
+    """agent-forge #1036: a scoped step red on the default branch stays
+    red until it has run green, whatever a match or a run left out."""
+
+    def setUp(self):
+        super().setUp()
+        self.red = pathlib.Path(self._tmp.name, "red")
+        self.use([("fast", self.step("fast"), None),
+                  ("slow", self.step("slow", then="[ -e %s ] || exit 0;"
+                                     % self.red, rc=1), None)],
+                 {"slow": (("corpus/*",), "Check:slow")})
+        for name, value in (("MAIN_EVERY", True), ("TEST_AHEAD", True)):
+            patch = mock.patch.object(pc, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.reports, self.posts, self.minutes = [], [], 0
+
+    def work_main(self, sha, ahead=False, rerun=False):
+        """Check default-branch head sha, or a prediction of its tree;
+        its verdict. Each run is ten minutes after the one before."""
+        state = self.state()
+        state["waiting"] = {} if ahead else {
+            sha: {"pr": 0, "since": pc.iso(T0), "main": True}}
+        if rerun:
+            state["reruns"] = {sha: {"verdict": state["results"].pop(sha)}}
+        self.write_state(state)
+        self.minutes += 10
+        at = T0 + datetime.timedelta(minutes=self.minutes)
+        clock = iter([at, at + datetime.timedelta(minutes=1)])
+        self.code = pc.worker(
+            self.repo, self.state_dir, sha, 9 if ahead else 0, pc.sh,
+            self.lines.append, lambda: next(clock),
+            None if ahead else lambda *a: self.posts.append(a) or True,
+            main=not ahead, ahead=ahead,
+            report=lambda *a: self.reports.append(a))
+        return self.state()["results"][sha]
+
+    def predicted(self, files):
+        """The default branch's next head, its tree tested as a
+        prediction first."""
+        tip = self.move_main(files)
+        # The Merger's prediction: the same tree in another commit.
+        twin = git("commit-tree", tip + "^{tree}", "-p", tip + "^", "-m",
+                   "predicted", cwd=self.repo)
+        self.assertTrue(self.work_main(twin, ahead=True)["ok"])
+        return tip, twin
+
+    def broken(self):
+        self.red.touch()
+        first = self.move_main({"corpus/x": "x\n"})
+        self.assertEqual(self.work_main(first)["failed"], ["slow"])
+        os.unlink(self.order)
+        return first
+
+    def test_a_match_that_ran_without_it_leaves_it_red(self):
+        first = self.broken()
+        tip, twin = self.predicted({"A": "a2\n"})
+        record = self.work_main(tip)
+        self.assertEqual(self.code, 1)
+        self.assertEqual(self.ran(), ["fast"])        # the prediction's
+        self.assertEqual(
+            (record["ok"], record["failed"], record["still_red"],
+             record["matched"], record["scoped"]),
+            (False, ["slow"], {"slow": first}, twin,
+             {"slow": "red: since %s, and not run" % first[:10]}))
+        self.assertEqual(self.posts[-1][:2], (tip, "failure"))
+        sha, ok, failed, same = self.reports[-1]
+        self.assertEqual((sha, ok, [n for n, _ in failed], same),
+                         (tip, False, ["slow"], None))
+        self.assertTrue(any("MAIN-RED main %s: matched" % tip[:10] in line
+                            and "slow (red at %s)" % first[:10] in line
+                            for line in self.lines))
+        # And on through the next, naming the head it was found red at.
+        record = self.work_main(self.predicted({"A": "a3\n"})[0])
+        self.assertEqual(record["still_red"], {"slow": first})
+        # The Merger takes a train red in it alone for the branch's red.
+        merger = {"results": {tip: self.state()["results"][tip], "t": {
+            "ok": False, "failed": ["slow"], "tree": "T"}}}
+        self.assertEqual(tfm.m.tree_base_red(merger, "T", tip), ["slow"])
+
+    def test_a_match_that_ran_it_green_makes_it_green(self):
+        for files, labels in (({"corpus/x": "mended\n"}, []),
+                              ({"A": "mended\n"}, ["Check:slow"])):
+            with self.subTest(labels=labels):
+                self.red.touch()
+                broken = {"corpus/x": "x%d\n" % len(labels)}
+                self.assertFalse(self.work_main(self.move_main(broken))["ok"])
+                self.red.unlink()
+                with mock.patch.object(pc, "labels_within",
+                                       lambda *a: labels):
+                    tip, twin = self.predicted(files)
+                record = self.work_main(tip)
+                self.assertEqual((record["ok"], record["matched"]),
+                                 (True, twin))
+                self.assertTrue(record["scoped"]["slow"].startswith("ran"))
+                self.assertEqual(self.reports[-1][1:], (True, [], twin))
+                # And so is the next, matched to a run without it.
+                record = self.work_main(self.predicted(
+                    {"B": "b%d\n" % len(labels)})[0])
+                self.assertEqual((record["ok"], "still_red" in record),
+                                 (True, False))
+
+    def test_a_match_dated_before_the_red_still_ends_it(self):
+        first = self.broken()
+        tip = self.move_main({"corpus/x": "mended\n"})
+        state = self.state()
+        early = pc.iso(T0 - datetime.timedelta(hours=1))
+        state["results"][tip] = {"main": True, "ok": True, "failed": [],
+                                 "finished": early}
+        self.write_state(state)
+        nxt = self.move_main({"A": "a2\n"})
+        self.assertEqual(pc.last_main(self.state(), nxt), first)
+        self.assertEqual(pc.red_scoped(self.state(), self.repo, nxt,
+                                       ["slow"], pc.sh), {})
+
+    def test_an_ordinary_step_goes_green_by_a_match_as_before(self):
+        self.use([("fast", ["sh", "-c", "! [ -e %s ]" % self.red], None),
+                  ("slow", self.step("slow"), None)],
+                 {"slow": (("corpus/*",), None)})
+        self.red.touch()
+        first = self.move_main({"A": "a1\n"})
+        self.assertEqual(self.work_main(first)["failed"], ["fast"])
+        self.red.unlink()
+        self.assertTrue(self.work_main(self.predicted({"A": "a2\n"})[0])[
+            "ok"])
+
+    def test_a_run_of_its_own_runs_it(self):
+        self.broken()
+        tip = self.move_main({"A": "a2\n"})
+        self.assertEqual(self.work_main(tip)["failed"], ["slow"])
+        self.assertEqual(self.ran(), ["fast", "slow"])
+        self.red.unlink()
+        record = self.work_main(self.move_main({"A": "a3\n"}))
+        self.assertEqual((record["ok"], record["scoped"]), (
+            True, {"slow": "ran: red since %s" % tip[:10]}))
+
+    def test_a_run_that_leaves_it_out_leaves_it_red(self):
+        # Another step red before it.
+        first = self.broken()
+        self.use([("fast", self.step("fast", rc=1), None),
+                  ("slow", self.step("slow"), None)],
+                 {"slow": (("corpus/*",), None)})
+        record = self.work_main(self.move_main({"A": "a2\n"}))
+        self.assertEqual((record["failed"], record["still_red"]),
+                         (["fast", "slow"], {"slow": first}))
+        self.assertEqual([n for n, _ in self.reports[-1][2]],
+                         ["fast", "slow"])
+
+    def test_a_run_of_only_the_stale_steps_leaves_it_red(self):
+        # designs/0059: green in what it ran, which wasn't this step.
+        first = self.broken()
+        tip, _ = self.predicted({"A": "a2\n"})
+        with mock.patch.object(pc, "TRACE_STALE_ONLY", True), \
+                mock.patch.object(pc, "trace_matched",
+                                  lambda *a: ["fast"]), \
+                mock.patch.object(pc, "choose_fresh", lambda *a, **k: {
+                    "records": {}, "record": first}), \
+                mock.patch.object(pc, "compose", lambda *a: (None, {})):
+            record = self.work_main(tip)
+        self.assertEqual((self.code, record["ok"], record["failed"],
+                          record["still_red"], "matched" in record),
+                         (1, False, ["slow"], {"slow": first}, False))
+        self.assertIn("MAIN-RED main %s: red(slow)" % tip[:10],
+                      "\n".join(self.lines))
+
+    def test_the_red_issue_stays_open_until_it_ran_green(self):
+        writes = []
+
+        def write(method, path, body):
+            writes.append((method, path, body))
+            return (201 if method == "POST" else 200), {"number": 5}
+        self.broken()
+        state = self.state()
+        state["main_red"] = {"issue": 5, "since": "x", "told": []}
+        self.write_state(state)
+
+        def verdict(files):
+            del writes[:]
+            tip, _ = self.predicted(files)
+            self.work_main(tip)
+            with mock.patch.object(pc, "reopened", lambda *a: False):
+                pc.report_main(self.state_dir, self.repo, *self.reports[-1],
+                               write, self.lines.append)
+            return [(m, path.split("/")[-1], body.get("state") or
+                     body["body"].split("\n")[0].split(":")[0][:9])
+                    for m, path, body in writes]
+        self.assertEqual(verdict({"A": "a2\n"}),
+                         [("POST", "comments", "Still red")])
+        self.assertEqual(self.state()["main_red"]["issue"], 5)
+        self.red.unlink()
+        self.assertEqual(verdict({"corpus/x": "mended\n"})[-1],
+                         ("PATCH", "5", "closed"))
+        self.assertNotIn("main_red", self.state())
+
+    def test_a_red_nothing_ran_is_no_flake(self):
+        record = {"ok": True, "tree": "T", "host": "h", "steps": "s"}
+        red = dict(record, ok=False, failed=["slow"])
+        for more, flakes in (({}, ["b" * 40]),
+                             ({"still_red": {"slow": "c"}}, [])):
+            self.assertEqual(pc.flakes_of({"results": {
+                "b" * 40: dict(red, **more)}}, "a" * 40, record), flakes)
+
+    def test_a_rerun_of_a_matched_red_runs(self):
+        self.broken()
+        tip, _ = self.predicted({"A": "a2\n"})
+        self.assertFalse(self.work_main(tip)["ok"])
+        self.red.unlink()
+        record = self.work_main(tip, rerun=True)
+        self.assertEqual((record["ok"], "matched" in record), (True, False))
+        self.assertIn("slow", self.ran())
+
+    def test_a_step_no_longer_there_is_forgotten(self):
+        self.broken()
+        self.assertEqual(pc.red_scoped(self.state(), self.repo,
+                                       self.move_main({"A": "a2\n"}),
+                                       ["other"], pc.sh), {})
 
 
 class Predictions(ScopedCase):
