@@ -979,7 +979,8 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from agent_forge import config, github as forge_github, locks, \
+from agent_forge import ahead as ahead_tries, config, \
+    github as forge_github, locks, \
     nightly, paths as git_paths, stamps, union  # noqa: E402
 from agent_forge.checkout import store as git_store  # noqa: E402
 
@@ -9113,20 +9114,12 @@ def ahead_started(check_state, sha, tree):
         or tree_verdict(check_state, tree) is not None
 
 
-# forge-pr-check's MAX_ERRORS: a prediction that failed this many
-# times, to prepare or on host faults, is never run again
-# (`ahead_errors`, its `GAVE-UP AHEAD`). A test pins the two equal.
-CHECK_MAX_ERRORS = 3
-
-
 def ahead_given_up(check_state, sha):
     """Whether the build check has given up on the prediction `sha`
-    (its `ahead_errors` count reached CHECK_MAX_ERRORS): it runs it no
-    more, so a train waiting on that top waits for ever (agent-forge
-    #874)."""
-    errors = (check_state or {}).get("ahead_errors")
-    count = errors.get(sha, 0) if isinstance(errors, dict) else 0
-    return isinstance(count, int) and count >= CHECK_MAX_ERRORS
+    (`ahead_tries.given_up`, its own rule): a train waiting on that top
+    would wait for ever (agent-forge #874), or until its next try is due
+    (#958)."""
+    return ahead_tries.given_up(check_state, sha, now_utc())
 
 
 def tree_verdict(check_state, tree):
@@ -9587,8 +9580,8 @@ def train_boarded(last, pr, check_state):
     """merge.test_ahead.train_merge: the size of the first train in
     `last` (ahead.json) when `pr` is boarded on it at the head it has,
     and its top isn't red or given up on by the build check, else
-    None: a given-up top is never run again, so its members are
-    updated as if it were red (agent-forge #874). A train of one counts: updating
+    None: a given-up top isn't run, or not for a while, so its members
+    are updated as if it were red (agent-forge #874, #958). A train of one counts: updating
     it would move the default branch off the tree the next train was
     predicted on, and that train would be cut again.
     Such a train goes in as one merge of its tested top (`train_merge`),

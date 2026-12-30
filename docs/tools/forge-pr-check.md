@@ -317,6 +317,12 @@ logs `FLAKE`.
 * **A head that can't be checked out** goes behind every other.
 * After 3 failures to prepare, or 3 host faults, a head is given up on
   and posted `error`, until `labels.rerun` tries it again.
+* **A prediction given up on for host faults is tried again**
+  (agent-forge #958): once, 15 minutes after the last fault, then
+  after 30 minutes, and so on, doubling up to 4 hours; or at once when
+  the host or container has started since (`TRY-AGAIN`). Until then the
+  Merger doesn't wait for its train. One that couldn't be prepared
+  stays given up on.
 * **A superseded head** is stopped by the next tick (`STOPPED`): no
   verdict, nothing posted, and the new head is queued.
 * A head started less than 60 seconds ago is not started again, so a

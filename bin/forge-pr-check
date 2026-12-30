@@ -402,7 +402,7 @@ requests in its queue will have once the ones in front of it merge
 
 1. a head of the pull request in `next.json`, as `merger_first` does;
 2. the first entry in `ahead.json` that no slot is running or has just
-   started, that hasn't failed to check out MAX_ERRORS times, that is
+   started, that isn't given up on (`ahead_tries.given_up`), that is
    not the head's own tree (`same_as_head`), and whose tree has no
    verdict, green or red, from this host and step list; it logs
    `STARTED-AHEAD`;
@@ -525,7 +525,7 @@ prediction contains that pull request, so it would only be red too.
 (designs/0032). `ahead.json`'s `batch` names the first entries the
 Merger counts as one batch, its top last; step 2 then starts only the
 top, even when it is a head's own tree. While the top has no verdict
-(and hasn't failed MAX_ERRORS times), a waiting head whose tree is in
+(and isn't given up on), a waiting head whose tree is in
 the batch is held (`HELD ...: its tree is in the Merger's batch
 #a..#b, whose top <sha> is checked for it`). Once the top is green, a
 head that contains the default branch's tip and whose tree is a
@@ -1097,7 +1097,8 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from agent_forge import (check_refs, claims as claiming,  # noqa: E402
+from agent_forge import (ahead as ahead_tries, check_refs,  # noqa: E402
+                         claims as claiming,
                          config, github, locks, markers, nightly,
                          paths as git_paths, quiet, trace, untimed)
 from agent_forge.checkout import store as git_store  # noqa: E402
@@ -1334,9 +1335,9 @@ LOGS_AGE = datetime.timedelta(days=14)
 LOGS_MAX = 64 * 1024 * 1024
 # How long a timed-out step's process group has between SIGTERM and SIGKILL.
 KILL_GRACE_S = 10
-# Failures to prepare a head's worktree before it is given up on (and
-# forge-merger's CHECK_MAX_ERRORS, which a test pins equal).
-MAX_ERRORS = 3
+# Failures to prepare a head's worktree, or host faults, before it is
+# given up on; a prediction's, by `ahead_tries.given_up`.
+MAX_ERRORS = ahead_tries.MAX_ERRORS
 # How long a head just started is left to its worker before another
 # tick may start it: longer than a worker takes to take its lock.
 START_GRACE = datetime.timedelta(seconds=60)
@@ -6366,7 +6367,7 @@ def next_ahead(state, ahead, busy=(), when=None, busy_trees=(), batch=(),
                 or sha in state["results"]
                 and not foreign(state["results"][sha], when)
                 or just_started({"started": started.get(sha)}, when)
-                or state.get("ahead_errors", {}).get(sha, 0) >= MAX_ERRORS
+                or ahead_tries.given_up(state, sha, when)
                 or tested(state, entry["tree"], when) is not None):
             continue
         return sha, entry["pr"]
@@ -6451,7 +6452,7 @@ def next_top(state, tops, busy=(), when=None, busy_trees=(), first=True):
         if (sha in busy or top["tree"] in busy_trees
                 or sha in state["results"]
                 or just_started({"started": started.get(sha)}, when)
-                or state.get("ahead_errors", {}).get(sha, 0) >= MAX_ERRORS
+                or ahead_tries.given_up(state, sha, when)
                 or tested(state, top["tree"], when) is not None):
             continue
         return sha, top["pr"]
@@ -6548,7 +6549,7 @@ def forget_ahead(state, ahead):
     """Drop the start stamps and error counts of predictions the Merger
     no longer lists, so they don't pile up."""
     current = {e["sha"] for e in ahead}
-    for key in ("ahead_started", "ahead_errors"):
+    for key in ("ahead_started", "ahead_errors", "ahead_retry"):
         if key in state:
             state[key] = {s: v for s, v in state[key].items()
                           if s in current}
@@ -8348,8 +8349,8 @@ def count_error(state_dir, sha, ahead, key="errors"):
         entry = state["waiting"].get(sha)
         errors = 0
         if ahead:
-            counts = state.setdefault("ahead_errors", {})
-            errors = counts[sha] = counts.get(sha, 0) + 1
+            errors, _ = ahead_tries.count_error(state, sha, now_utc(),
+                                                key == "faults")
         elif entry is not None:
             errors = entry[key] = entry.get(key, 0) + 1
         save(state_dir, state)
@@ -8596,6 +8597,9 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         note_heads(state, heads, when, state_dir, out, post, depths)
         mark_suspects(state, suspects, state_dir, when, busy, out)
         restarted = take_restarts(state, boot, when, state_dir, out)
+        for sha in ahead_tries.host_started(state, boot, when):
+            log(state_dir, "TRY-AGAIN AHEAD %s: the host started at %s, "
+                "after its last fault" % (sha[:10], iso(boot)), when, out)
         if not (DEPENDS or MAIN_EVERY):
             ended = drop_mains(state, state_dir, when, busy, out)
             gone = {item[0] for item in ended}
@@ -11206,8 +11210,8 @@ def batch_heads(state, batch, checkout, busy=(), when=None, run=sh):
         return {}
     top = batch[-1]
     when = when or now_utc()
-    if tested(state, top["tree"], when) is not None or state.get(
-            "ahead_errors", {}).get(top["sha"], 0) >= MAX_ERRORS:
+    if tested(state, top["tree"], when) is not None \
+            or ahead_tries.given_up(state, top["sha"], when):
         return {}
     trees = {e["tree"] for e in batch}
     return {sha: "its tree is in the Merger's batch %s, whose top %s is "
@@ -12600,9 +12604,12 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 except OSError:
                     pass
             if errors >= MAX_ERRORS:
-                log(state_dir, "GAVE-UP%s %s %s after %d host faults; the "
+                due = (load(state_dir).get("ahead_retry") or {}).get(
+                    sha, {}).get("due") if ahead else None
+                log(state_dir, "GAVE-UP%s %s %s after %d host faults%s; the "
                     "last: %s" % (" AHEAD" if ahead else "", name, sha[:10],
-                                  errors, why), finished, out)
+                                  errors, ", until one more try from " + due
+                                  if due else "", why), finished, out)
                 if post is not None:
                     post(sha, "error", "not run: the host failed %d times; "
                          "the last: %s" % (errors, why))

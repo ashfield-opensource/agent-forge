@@ -3548,6 +3548,27 @@ class NextAhead(unittest.TestCase):
         self.assertEqual(pc.next_ahead(state, self.AHEAD, when=T0),
                          (SHA_P, 2))
 
+    def test_a_top_is_run_again_once_its_next_try_is_due(self):
+        # agent-forge #958: in each of the places that ask.
+        due = T0 + datetime.timedelta(minutes=15)
+        state = dict(empty(), ahead_errors={SHA_P: pc.MAX_ERRORS},
+                     ahead_retry={SHA_P: {"at": pc.iso(T0),
+                                          "due": pc.iso(due)}})
+        state["waiting"][SHA_A] = {"pr": 2}
+        batch = [entry(2, SHA_P, TREE_1)]
+        tops = [{"rank": 0, "sha": SHA_P, "tree": TREE_1, "pr": 2}]
+        with mock.patch.object(pc, "tree_of", lambda *a: TREE_1):
+            for when, runs in ((T0, False), (due, True)):
+                self.assertEqual(pc.next_ahead(state, batch, when=when),
+                                 (SHA_P, 2) if runs else None)
+                self.assertEqual(pc.next_top(state, tops, when=when),
+                                 (SHA_P, 2) if runs else None)
+                self.assertEqual(list(pc.batch_heads(
+                    state, batch, "/repo", when=when)),
+                    [SHA_A] if runs else [])
+        pc.forget_ahead(state, self.AHEAD[1:])
+        self.assertNotIn("ahead_retry", state)
+
     def test_nothing_left(self):
         self.assertIsNone(pc.next_ahead(empty(), [], when=T0))
 
@@ -4798,6 +4819,26 @@ class WorkerAhead(Worker):
         self.assertEqual(state["ahead_errors"], {SHA_P: pc.MAX_ERRORS})
         self.assertNotIn(SHA_P, state["results"])
         self.assertIn("GAVE-UP AHEAD #2 dddddddddd", self.logged())
+        # Not the host's fault: no further try.
+        self.assertNotIn("ahead_retry", state)
+
+    def test_a_prediction_the_host_failed_is_tried_again_later(self):
+        # agent-forge #958: half an hour of host faults, and no later
+        # tick ran the train again, as its commit stayed the same.
+        with mock.patch.object(pc, "now_utc", lambda: T0):
+            for _ in range(pc.MAX_ERRORS):
+                run = self.run_for()
+                run.rules.insert(0, (lambda a: a[0] == "make",
+                                     done([], 126, "", "no\n")))
+                self.assertEqual(self.ahead(run), 2)
+        state = self.state()
+        self.assertEqual(state["ahead_errors"], {SHA_P: pc.MAX_ERRORS})
+        due = pc.iso(T0 + datetime.timedelta(minutes=15))
+        self.assertEqual(state["ahead_retry"],
+                         {SHA_P: {"at": pc.iso(T0), "due": due}})
+        self.assertIn("GAVE-UP AHEAD #2 dddddddddd after 3 host faults, "
+                      "until one more try from %s; the last: " % due,
+                      self.logged())
 
     def test_a_head_whose_tree_tested_green_is_posted_without_a_run(self):
         self.write_state(dict(empty(), results={

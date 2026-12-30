@@ -20,7 +20,7 @@ import unittest
 import urllib.error
 from unittest import mock
 
-from agent_forge import checkout, config, locks
+from agent_forge import ahead as ahead_tries, checkout, config, locks
 from tests.helpers import example, load_tool
 
 m = load_tool("forge-merger")
@@ -6342,11 +6342,11 @@ class TickAhead(RepoCase):
         # on, which it never runs again: its members are updated as
         # if it were red, rather than wait for ever.
         entries[1]["sha"] = "top"
-        gave_up = {"ahead_errors": {"top": m.CHECK_MAX_ERRORS}}
+        gave_up = {"ahead_errors": {"top": ahead_tries.MAX_ERRORS}}
         self.assertIsNone(m.train_boarded(last, five, gave_up))
-        trying = {"ahead_errors": {"top": m.CHECK_MAX_ERRORS - 1}}
+        trying = {"ahead_errors": {"top": ahead_tries.MAX_ERRORS - 1}}
         self.assertEqual(m.train_boarded(last, five, trying), 2)
-        other = {"ahead_errors": {"else": m.CHECK_MAX_ERRORS}}
+        other = {"ahead_errors": {"else": ahead_tries.MAX_ERRORS}}
         self.assertEqual(m.train_boarded(last, five, other), 2)
         self.assertEqual(m.train_boarded(last, five,
                                          {"ahead_errors": []}), 2)
@@ -6364,15 +6364,30 @@ class TickAhead(RepoCase):
                          entries)
         self.assertEqual(m.train_in_the_way(
             last, seven, dict(started, ahead_errors={
-                "top": m.CHECK_MAX_ERRORS - 1})), entries)
+                "top": ahead_tries.MAX_ERRORS - 1})), entries)
         self.assertIsNone(m.train_in_the_way(
             last, seven, dict(started, ahead_errors={
-                "top": m.CHECK_MAX_ERRORS})))
+                "top": ahead_tries.MAX_ERRORS})))
 
-    def test_check_max_errors_is_the_build_check_s(self):
-        # agent-forge #874: the Merger's copy of forge-pr-check's limit.
-        self.assertEqual(m.CHECK_MAX_ERRORS,
-                         load_tool("forge-pr-check").MAX_ERRORS)
+    def test_a_given_up_top_is_waited_for_again_once_its_try_is_due(self):
+        # agent-forge #958: as forge-pr-check runs it again then.
+        entries = [{"pr": 5, "head": "a", "tree": "t5", "sha": "top"}]
+        last = {"trains": True, "entries": entries,
+                "batch": {"size": 1, "trees": ["t5"]}}
+        five = {"number": 5, "headRefOid": "a"}
+        seven = {"number": 7, "headRefOid": "c"}
+        state = {"ahead_started": {"top": "2026-12-21T08:00:00Z"},
+                 "ahead_errors": {"top": ahead_tries.MAX_ERRORS},
+                 "ahead_retry": {"top": {"at": "2026-12-21T09:00:00Z",
+                                         "due": "2026-12-21T09:15:00Z"}}}
+        for minute, waits in ((14, False), (15, True)):
+            now = datetime.datetime(2026, 12, 21, 9, minute,
+                                    tzinfo=datetime.timezone.utc)
+            with mock.patch.object(m, "now_utc", lambda: now):
+                self.assertEqual(m.train_boarded(last, five, state),
+                                 1 if waits else None)
+                self.assertEqual(m.train_in_the_way(last, seven, state),
+                                 entries if waits else None)
 
     def test_later_batches_are_written_and_fixed_once_started(self):
         # designs/0035 part 2.

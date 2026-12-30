@@ -6,6 +6,7 @@ import os
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 from agent_forge import config
 from tests.helpers import example
@@ -90,6 +91,23 @@ class RestartTick(base.StateCase):
                        % T0.strftime("%H:%MZ")), self.posts)
         self.assertFalse([p for p in self.posts if p[1] in ("failure",
                                                             "error")])
+
+    def test_a_restart_frees_a_prediction_given_up_on_for_host_faults(self):
+        # agent-forge #958.
+        ago = datetime.timedelta(minutes=2)
+        entry = {"at": pc.iso(T0 - ago),
+                 "due": pc.iso(T0 + datetime.timedelta(hours=1))}
+        for boot, freed in ((T0 - 2 * ago, False), (T0 - ago / 2, True)):
+            self.boot = boot
+            self.write_state({"ahead_errors": {"d" * 40: pc.MAX_ERRORS},
+                              "ahead_retry": {"d" * 40: dict(entry)}})
+            with mock.patch.object(pc, "forget_ahead"):  # still listed
+                self.tick()
+            self.assertEqual(self.state()["ahead_retry"]["d" * 40]["due"],
+                             pc.iso(T0) if freed else entry["due"])
+            self.assertEqual("TRY-AGAIN AHEAD dddddddddd: the host started "
+                             "at %s, after its last fault" % pc.iso(boot)
+                             in self.logged(), freed)
 
     def test_a_container_started_after_the_run_is_queued_again(self):
         # The lock still names a live worker with that pid (a pid reused
