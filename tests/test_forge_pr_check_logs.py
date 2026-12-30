@@ -50,6 +50,18 @@ def alive(pid):
         return False
 
 
+def outlives(pid, seconds=5):
+    """Whether `pid` still lives after `seconds`. A process that was sent
+    a signal can be there a moment longer on a busy host (agent-forge
+    #1005); one that was left behind stays."""
+    end = time.monotonic() + seconds
+    while alive(pid):
+        if time.monotonic() > end:
+            return True
+        time.sleep(0.02)
+    return False
+
+
 def python(code):
     return [sys.executable, "-c", code]
 
@@ -123,7 +135,7 @@ class ShLogged(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10)
         with open(pidfile) as handle:
             child = int(handle.read())
-        self.assertFalse(alive(child))
+        self.assertFalse(outlives(child))
 
     def test_a_step_that_ignores_term_is_killed(self):
         started = time.monotonic()
@@ -150,7 +162,7 @@ class ShLogged(unittest.TestCase):
             timer.cancel()
             signal.signal(signal.SIGUSR1, old)
         with open(pidfile) as handle:
-            self.assertFalse(alive(int(handle.read())))
+            self.assertFalse(outlives(int(handle.read())))
 
     def test_the_log_stops_at_its_limit_but_the_output_does_not(self):
         with unittest.mock.patch.object(pc, "LOGS_MAX", 200):
