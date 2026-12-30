@@ -788,7 +788,8 @@ branch) or the pull request carries the label; otherwise it is left
 out, and the verdict's `scoped` says `skipped: out of scope`. The scope
 decides, not `checks.depends`' tracer; `checks.reuse` still applies to a
 scoped step that runs. Scoped steps run after every other step, and
-only once those are green (else `skipped: an earlier step failed`);
+only once those are green (else `skipped: an earlier step failed`), and
+no run is green while one it was to run hasn't run (`SCOPED-UNRUN`);
 side by side, they run side by side with each other. Together they
 have `checks.scoped_minutes` (default 60): a step still running when
 that is used up is stopped, and one not yet started isn't run; either
@@ -12907,6 +12908,24 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                         % (r["name"], r["rc"], r["seconds"]))
                 results = results + more
             retried["ok"] = ok
+        if ok:
+            # No way here is known (agent-forge #1031 was one). Should
+            # there be another, it is a red that says so, not a merge
+            # without the step.
+            ran = {r["name"] for r in results}
+            unrun = [step[0] for step in scoped_steps or []
+                     if step[0] not in ran]
+            results = results + [
+                {"name": step, "rc": 1, "seconds": 0, "wall": 0.0,
+                 "ended": time.monotonic(), "unrun": True,
+                 "tail": "not run, though in scope and every step before "
+                 "it was green: a fault of forge-pr-check's, not the "
+                 "head's"} for step in unrun]
+            if unrun:
+                ok = False
+                log(state_dir, "SCOPED-UNRUN%s %s %s: %s in scope and not "
+                    "run; red" % (" AHEAD" if ahead else "", name, sha[:10],
+                                  ", ".join(unrun)), now_utc(), out)
         not_run = []
         if how["stop_on_red"] and not ok:
             ran = {r["name"] for r in results}
@@ -13029,7 +13048,7 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                         said[n] = "reused: %s" % scoped[n]
                     elif ran.get(n, {}).get("over_budget"):
                         said[n] = OVER_BUDGET
-                    elif n in ran:
+                    elif n in ran and not ran[n].get("unrun"):
                         said[n] = "ran: %s" % scoped[n]
                     else:
                         said[n] = SCOPED_UNRUN

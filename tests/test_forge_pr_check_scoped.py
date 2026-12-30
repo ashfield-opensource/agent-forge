@@ -301,6 +301,33 @@ class Scoped(ScopedCase):
         self.assertEqual(record["scoped"],
                          {"slow": "skipped: an earlier step failed"})
 
+    def test_one_that_does_not_apply_has_no_entry_and_is_no_red(self):
+        self.use([("fast", self.step("fast"), None),
+                  ("slow", self.step("slow"), "no/such/path")],
+                 {"slow": (("corpus/*",), None)})
+        head = self.pull_request({"corpus/x": "x\n"})
+        self.assertEqual(self.work(head), 0)
+        self.assertEqual(self.ran(), ["fast"])
+        record = self.state()["results"][head]
+        self.assertEqual((record["ok"], record["scoped"]), (True, {}))
+
+    def test_never_green_with_one_in_scope_unrun(self):
+        # Whatever lost it: here `check` leaves its result out.
+        real = pc.check
+
+        def check(*args, **how):
+            ok, results = real(*args, **how)
+            return ok, [r for r in results if r["name"] != "slow"]
+        head = self.pull_request({"corpus/x": "x\n"})
+        with mock.patch.object(pc, "check", check):
+            self.assertEqual(self.work(head), 1)
+        record = self.state()["results"][head]
+        self.assertEqual((record["ok"], record["failed"], record["scoped"]),
+                         (False, ["slow"],
+                          {"slow": "skipped: an earlier step failed"}))
+        self.assertIn("slow in scope and not run; red",
+                      "\n".join(self.lines))
+
     def test_over_the_budget_is_red(self):
         self.use([("fast", self.step("fast"), None),
                   ("slow", self.step("slow", then="sleep 5;"), None),
@@ -606,11 +633,14 @@ class AfterARetry(ScopedCase):
                         deadline -= 3600
                     got = real(*args, deadline=deadline, **how)
                     if names == ["slow", "slower"]:
-                        time.sleep(1)
+                        time.sleep(3)
                     return got
                 with mock.patch.object(pc, "check", check):
                     code, _, record = self.go(stop, **reds)
                 self.assertEqual((code, record["failed"]), (1, over))
+                # Else its retried step would be filed as a flake of a
+                # green run (checks.flake_issue).
+                self.assertIs(record["retried"]["ok"], False)
                 for name in over:
                     self.assertEqual(record["scoped"][name], pc.OVER_BUDGET)
                 for names, deadline in given:
@@ -620,7 +650,7 @@ class AfterARetry(ScopedCase):
                     # The retry's own time isn't the budget's; the
                     # second before it is.
                     first, last = given[1][1], given[-1][1]
-                    self.assertTrue(first < last < first + 0.9)
+                    self.assertTrue(first < last < first + 2.9)
 
 
 class ChangedPaths(unittest.TestCase):
