@@ -611,8 +611,11 @@ class Tick(StateCase):
             json.dump({"at": pc.iso(T0 - age), "pr": pr}, handle)
         return merger
 
-    def hold(self, slot, holder=None):
+    def hold(self, slot, holder=None, over=False):
+        """`over`: its run is, and it only cleans up."""
         held = pc.try_lock(pc.lock_path(self.state_dir, slot), holder)
+        if over:
+            pc.mark_ending(held)
         self.addCleanup(held.close)
         return held
 
@@ -744,6 +747,20 @@ class Tick(StateCase):
                 when=T0, slots=2, stop=lambda pid: True)
         self.assertEqual(self.spawned, [(self.state_dir, SHA_B, 8, False, 2)])
         self.assertIn(" SUPERSEDED #7 ", self.lines[0])
+
+    def test_a_run_that_only_cleans_up_renews_no_claim(self):
+        # agent-forge #953: losing it would stop the run again.
+        self.hold(1, "#7 %s %s pid=1" % (SHA_A, pc.iso(T0)), over=True)
+        self.hold(2, "#8 %s %s pid=2" % (SHA_B, pc.iso(T0)))
+        asked = []
+        run = FakeRun((is_pulls, done([], 0, heads_tsv(
+            (7, SHA_A, REPO, "false"), (8, SHA_B, REPO, "false")))))
+        with mock.patch.object(pc, "renew_claim", lambda *a: asked.append(
+                a[2][1])):
+            pc.tick(self.state_dir, "tok", run, lambda *a, **k: None,
+                    self.lines.append, when=T0, slots=2,
+                    post=lambda *a: True, claims=mock.Mock())
+        self.assertEqual(asked, [SHA_B])
 
     def test_a_run_that_cannot_be_signalled_says_so(self):
         self.hold(1, "#7 %s %s pid=4242" % (SHA_A, pc.iso(T0)))
@@ -2054,6 +2071,108 @@ class Worker(StateCase):
         steps = [c for c in run.calls if c["args"] == ["make", "test"]]
         self.assertEqual(steps[0]["env"]["TMPDIR"], tmp)
         self.assertFalse(os.path.exists(tmp))
+
+    def test_the_tmpdir_is_deleted_only_once_the_slot_is_free(self):
+        # agent-forge #953: deleting it held the slot.
+        self.queue()
+        tmp = os.path.join(self.state_dir, "tmp")
+        left = tmp + pc.ASIDE + "1-1"  # by a run killed before it could
+        os.makedirs(os.path.join(left, "sub"))
+        os.makedirs(os.path.join(tmp, "killed"))
+        other = os.path.join(self.state_dir, "tmp-2" + pc.ASIDE + "1-1")
+        os.makedirs(other)
+        seen = []
+
+        def makes(args):
+            seen.append(pc.ending(self.state_dir))
+            # What a killed run left in it went before this one started.
+            seen.append(sorted(os.listdir(tmp)) + [
+                os.listdir(d) for d in pc.globs.glob(tmp + pc.ASIDE + "*")])
+            pathlib.Path(tmp, "big").write_text("x")
+            return done(args)
+        run = self.run_for()
+        run.rules.insert(0, (lambda a: a == ["make", "test"], makes))
+        delete, prune = pc.delete_aside, pc.prune_slot_caches
+
+        def deletes(path):
+            seen.append((path, pc.running(self.state_dir),
+                         os.path.exists(tmp), sorted(
+                             os.listdir(d) for d in pc.globs.glob(
+                                 tmp + pc.ASIDE + "*"))))
+            delete(path)
+
+        def prunes(*args):
+            seen.append((pc.running(self.state_dir)[:2],
+                         pc.ending(self.state_dir)))
+            return prune(*args)
+        with mock.patch.object(pc, "delete_aside", deletes), \
+                mock.patch.object(pc, "prune_slot_caches", prunes):
+            self.work(run)
+        self.assertEqual(seen, [False, [["sub"]], ("#7", True),
+                                (tmp, None, False, [["big"], ["sub"]])])
+        self.assertEqual(pc.globs.glob(tmp + pc.ASIDE + "*"), [])
+        # Another slot's is that slot's to delete.
+        self.assertTrue(os.path.exists(other))
+        # The next run's lock says nothing of the last one's end.
+        held = pc.try_lock(pc.lock_path(self.state_dir), "#8 x y")
+        self.addCleanup(held.close)
+        self.assertFalse(pc.ending(self.state_dir))
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "no /dev/full here")
+    def test_a_full_disk_when_a_run_ends_does_not_stop_its_clean_up(self):
+        # Text left in the file's buffer would make its close raise, and
+        # the next tick would not be started.
+        with open("/dev/full", "a") as held:
+            pc.mark_ending(held)
+
+    def test_a_tmpdir_that_cannot_be_renamed_is_deleted_at_once(self):
+        tmp = os.path.join(self.state_dir, "tmp")
+        os.makedirs(os.path.join(tmp, "sub"))
+        with mock.patch.object(pc.os, "rename", side_effect=OSError(13)):
+            pc.set_aside(tmp)
+        self.assertFalse(os.path.exists(tmp))
+        pc.set_aside(tmp)  # none: nothing to do
+
+    def test_a_slow_clean_up_is_logged_with_where_the_time_went(self):
+        lines = []
+        pc.slow_clean_up(self.state_dir, 2, SHA_A, [0, 20, 29, 30, 59],
+                         lines.append)
+        self.assertEqual(lines, [])
+        pc.slow_clean_up(self.state_dir, 2, SHA_A, [0, 25, 30, 31, 32],
+                         lines.append)
+        pc.slow_clean_up(self.state_dir, 2, SHA_A, [0, 1, 2, 3, 123],
+                         lines.append)
+        self.assertEqual([line.partition(" ")[2] for line in lines], [
+            "SLOW-CLEAN-UP slot 2 after aaaaaaaaaa: held the slot 30s "
+            "(caches 25s, stray processes 5s); its temporary files took 1s "
+            "more, with the slot free",
+            "SLOW-CLEAN-UP slot 2 after aaaaaaaaaa: held the slot 2s "
+            "(caches 1s, stray processes 1s); its temporary files took 120s "
+            "more, with the slot free"])
+
+    def test_a_second_stop_does_not_cut_the_first_ones_record_short(self):
+        self.queue()
+        self.addCleanup(signal.signal, signal.SIGTERM,
+                        signal.getsignal(signal.SIGTERM))
+
+        def stopped(args):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return done(args)
+        run = self.run_for()
+        run.rules.insert(0, (lambda a: a == ["make", "test"], stopped))
+        real, sent = pc.load, []
+
+        def load(state_dir):
+            if pc.ending(state_dir) and not sent:
+                sent.append(os.kill(os.getpid(), signal.SIGTERM))
+            return real(state_dir)
+        with mock.patch.object(pc, "load", load):
+            self.assertEqual(self.work(run), 3)
+        self.assertEqual(sent, [None])
+        self.assertEqual(self.state()["waiting"], {})
+        self.assertIn("STOPPED #7 aaaaaaaaaa after 600s: superseded",
+                      pathlib.Path(self.state_dir,
+                                   "verdicts.log").read_text())
 
     def test_a_run_stopped_for_the_batchs_top_keeps_its_place(self):
         # stop_spent, amendment of 2026-11-11: preempted, not superseded.
@@ -3468,7 +3587,8 @@ class TickAhead(Tick):
         self.assertTrue(any("STOPPED-AHEAD #3 %s: a shorter prefix" %
                             SHA_C[:10] in line for line in self.lines))
 
-    def preempt(self, holders, state=None, first=7, when=T0, heads=None):
+    def preempt(self, holders, state=None, first=7, when=T0, heads=None,
+                slots=None):
         """A tick with every slot busy (`holders`, slot: lock line) and
         the Merger's batch #7..#8 waiting for its top, SHA_Q, under
         stop_spent. The pids it stopped."""
@@ -3488,7 +3608,7 @@ class TickAhead(Tick):
         pc.STOP_SPENT = True
         try:
             pc.tick(self.state_dir, "tok", run, lambda *a: None,
-                    self.lines.append, when=when, slots=len(holders),
+                    self.lines.append, when=when, slots=slots or len(holders),
                     merger_dir=merger,
                     stop=lambda pid: stopped.append(pid) or True)
         finally:
@@ -3652,7 +3772,38 @@ class TickAhead(Tick):
         self.assertTrue(any("STOPPED-SPENT #3 %s" % SHA_Q[:10] in line
                             for line in self.lines))
 
-    def spent_tick(self, spent_tops):
+    def test_a_run_that_only_cleans_up_is_not_stopped_again(self):
+        # agent-forge #953: stopped anew on each tick for minutes.
+        self.spent_tick(None, over=True)
+        self.assertEqual([line for line in self.lines
+                          if "STOPPED" in line or "RUNNING" in line], [])
+        self.assertTrue(any(
+            line.startswith("ENDING #3 %s since " % SHA_Q[:10])
+            and line.endswith("its run is over and cleans up in slot 2")
+            for line in self.lines), self.lines)
+
+    def test_nothing_is_preempted_while_a_slot_is_about_to_be_free(self):
+        for slot, sha in ((1, SHA_A), (2, SHA_B)):
+            self.hold(slot, "#%d %s %s pid=%d" % (
+                slot + 4, sha, pc.iso(T0), 4000 + slot), over=slot == 1)
+        self.assertEqual(self.preempt({}, self.busy_state(), slots=2), [])
+        self.assertNotIn("preempting", self.state())
+
+    def test_a_quick_slots_end_frees_no_slot_for_the_top(self):
+        # No prediction runs there, so a run is still stopped for it.
+        quick = pc.QUICK_SLOT + 1
+        self.hold(quick, "#9 %s %s pid=4009" % ("9" * 40, pc.iso(T0)),
+                  over=True)
+        with mock.patch.object(pc, "quick_slots", lambda: [quick]):
+            self.assertEqual(self.preempt({
+                1: "#5 %s %s pid=4242" % (SHA_A, pc.iso(T0))},
+                self.busy_state()), [4242])
+        self.assertTrue(any(line.startswith("ENDING #9 ")
+                            for line in self.lines), self.lines)
+        self.assertFalse(pc.full_slot_among({quick, pc.LANE}))
+        self.assertTrue(pc.full_slot_among({quick, 2}))
+
+    def spent_tick(self, spent_tops, over=False):
         merger = self.merger(entries=[entry(2, SHA_P, TREE_1)])
         with open(os.path.join(merger, "ahead.json")) as handle:
             said = json.load(handle)
@@ -3661,7 +3812,7 @@ class TickAhead(Tick):
         with open(os.path.join(merger, "ahead.json"), "w") as handle:
             json.dump(said, handle)
         self.hold(2, "#3 %s %s pid=4343 ahead" % (
-            SHA_Q, pc.iso(T0 - datetime.timedelta(seconds=754))))
+            SHA_Q, pc.iso(T0 - datetime.timedelta(seconds=754))), over)
         stopped = []
         run = FakeRun((is_pulls, done([], 0, heads_tsv())))
         old = pc.STOP_SPENT, pc.tree_of
@@ -3672,7 +3823,7 @@ class TickAhead(Tick):
                     stop=lambda pid: stopped.append(pid) or True)
         finally:
             pc.STOP_SPENT, pc.tree_of = old
-        self.assertEqual(stopped, [4343])
+        self.assertEqual(stopped, [] if over else [4343])
         return [line for line in self.lines if "STOPPED-SPENT" in line]
 
     def test_a_spent_top_logs_its_cause_and_seconds_once(self):

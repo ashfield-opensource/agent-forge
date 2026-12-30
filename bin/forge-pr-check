@@ -183,7 +183,9 @@ stopped this way: it is no pull request's head to begin with.
 commit and tree are in none of `ahead.json`'s entries (later batches'
 included) has been spent by a re-cut: no head or batch will be matched
 to it. Its run is stopped as a superseded head's is, logged
-`STOPPED-SPENT`, and its slot is freed. The line ends with what the
+`STOPPED-SPENT`, and its slot is freed. A run that is over and only
+cleans up is not stopped again: a tick says `ENDING` (agent-forge
+#953). The line ends with what the
 stop cost (agent-forge #706): ` ran=<seconds>s cause=<why> train=<n>`,
 the seconds the run had run, and, from the Merger's ahead.json
 `spent_tops`, why the train changed (`main-moved:<sha>`, `push:#n`,
@@ -764,7 +766,8 @@ read, makes the step red without running it; a missing one is logged
 and the step runs without it. No value is written anywhere.
 Each slot also has its own `TMPDIR` there (`tmp`, `tmp-2`, ...), which
 the host's never overrides: it is emptied as a run starts, under the
-slot's lock, and removed when the run ends, stopped or not. A step
+slot's lock, and renamed (`tmp.gone-...`) when the run ends, stopped or
+not, to be deleted once the slot is free (agent-forge #953). A step
 stopped by SIGTERM (a superseded head) or killed outright leaves its
 `go-build*` and test directories there, not in /tmp.
 
@@ -1301,6 +1304,11 @@ KEEP = datetime.timedelta(days=21)
 RESULTS_DIR = "results"
 # Each slot's TMPDIR, in the state directory (slot_tmp).
 TMP_DIR = "tmp"
+# What follows a TMPDIR's name once it only waits to be deleted.
+ASIDE = ".gone-"
+# A clean-up that holds the slot, or deletes files after, for this many
+# seconds is logged (SLOW-CLEAN-UP).
+SLOW_CLEAN_UP_S = 30
 DEFAULT_RESULTS_MAX = 10 * 1024 * 1024
 RESULTS_MAX = DEFAULT_RESULTS_MAX
 RESULTS_ORPHAN_AGE = datetime.timedelta(days=1)
@@ -2235,6 +2243,12 @@ def slot_label(slot):
     return "the fast lane" if slot == LANE else "slot %d" % slot
 
 
+def full_slot_among(slots):
+    """Whether one of `slots` takes a prediction: neither the fast lane
+    nor a quick slot does."""
+    return any(slot != LANE and not is_quick_slot(slot) for slot in slots)
+
+
 def is_quick_slot(slot):
     """Whether `slot` is one of checks.quick's slots (designs/0055)."""
     return slot > QUICK_SLOT
@@ -2317,6 +2331,27 @@ def running(state_dir, slot=1):
     """The slot's lock holder line while someone holds it ("" if it
     hasn't said who), or None when it is free."""
     return locks.holder(lock_path(state_dir, slot))
+
+
+def mark_ending(held):
+    """Under a line of its own in the slot's lock file, `held`: the run
+    is over, and only its clean-up still holds the slot (agent-forge
+    #953). The next holder's `try_lock` empties the file."""
+    try:
+        # Not through the file's buffer: what a full disk refused would
+        # stay in it, and closing the lock would raise.
+        os.write(held.fileno(), b"ending\n")
+    except (OSError, ValueError):
+        pass
+
+
+def ending(state_dir, slot=1):
+    """Whether the slot's holder is only cleaning up (`mark_ending`)."""
+    try:
+        with open(lock_path(state_dir, slot)) as handle:
+            return "ending" in handle.read().splitlines()[1:]
+    except OSError:
+        return False
 
 
 def holder_fields(line):
@@ -2455,6 +2490,11 @@ def is_prediction(got):
     pull request's own head, the default branch's run (pr 0, which
     `ahead` also marks) and a run its lock line doesn't name aren't."""
     return bool(got and got[4] and got[0])
+
+
+def say_ending(slot, got, out=print):
+    out("ENDING #%d %s since %s: its run is over and cleans up in %s"
+        % (got[0], got[1][:10], got[2], slot_label(slot)))
 
 
 def stop_worker(pid):
@@ -5972,7 +6012,9 @@ def helper_tick(state_dir, token, run=sh, spawn=None, out=print,
     fields = {slot: holder_fields(h) for slot, h in holders.items()}
     busy = {f[1] for f in fields.values() if f}
     for slot, got in fields.items():
-        if got and got[3] and got[1] not in current:
+        if got and ending(state_dir, slot):
+            say_ending(slot, got, out)
+        elif got and got[3] and got[1] not in current:
             pr, sha, since, pid, _ = got
             sent = stop(pid)
             log(state_dir, "SUPERSEDED #%d %s: no longer the head of any "
@@ -8503,10 +8545,15 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     # designs/0066: each run of a head renews its claim when due, and
     # stops when another host's comes first.
     lost_claims = set()
+    # agent-forge #953: a run that is over isn't stopped, tick after
+    # tick, while it cleans up.
+    closing = {slot for slot, got in fields.items()
+               if got and ending(state_dir, slot)}
     if claims is not None and post is not None:
         for slot, holder in holders.items():
             got = fields[slot]
-            if got and not got[4] and got[1] in current and renew_claim(
+            if got and not got[4] and got[1] in current \
+                    and slot not in closing and renew_claim(
                     state_dir, claims, got, when, stop, out):
                 lost_claims.add(got[1])
     for slot, holder in holders.items():
@@ -8514,6 +8561,9 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             continue
         got = fields[slot]
         if got and got[1] in lost_claims:
+            continue
+        if slot in closing:
+            say_ending(slot, got, out)
             continue
         if got and got[4] and got[3] and tops is not None \
                 and "top" in holder.split()[3:] \
@@ -8605,7 +8655,10 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     if TEST_AHEAD and STOP_SPENT and merger_dir and not free \
             and not any(stopped_now) \
             and not (QUIET_DIR and quiet.live(QUIET_DIR, when)):
-        preempt_front(state_dir, fields, batch, busy, when, checkout, run,
+        # A slot about to be free is the top's: nothing is stopped for it.
+        preempt_front(state_dir, {} if full_slot_among(closing) else fields,
+                      batch, busy, when,
+                      checkout, run,
                       merger_dir, stop, out)
     if not free:
         spare_waits(state, spare, batch, merger_dir, when, checkout, busy,
@@ -9645,10 +9698,31 @@ def alive(pid, kill=os.kill):
     return True
 
 
+def set_aside(path):
+    """Rename path, a slot's TMPDIR, so that `delete_aside` can delete
+    it without the slot's lock, so that no other run waits for that
+    (agent-forge #953). Deleted here when it can't be renamed."""
+    try:
+        os.rename(path, "%s%s%d-%d" % (path, ASIDE, os.getpid(),
+                                       time.time_ns()))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def delete_aside(path):
+    """Delete what `set_aside` renamed from path, now or in an earlier
+    run that was killed before it could."""
+    for found in globs.glob(globs.escape(path + ASIDE) + "*"):
+        shutil.rmtree(found, ignore_errors=True)
+
+
 def fresh_tmp(path, state_dir=None, when=None, out=print):
     """Empty path, a slot's TMPDIR, and make it again, private: what a
-    stopped or killed run left there goes, and so does any process
-    still using it (end_strays)."""
+    killed run left there goes, and so does any process still using it
+    (end_strays). Deleted before the run, not set aside: else its files
+    would fill the disk beside the run's own."""
     if state_dir is not None:
         end_strays(state_dir, path, when or now_utc(), out)
     shutil.rmtree(path, ignore_errors=True)
@@ -12602,6 +12676,9 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 save(state_dir, state)
         return 0 if ok else 1
     except Stopped:
+        # A second one would cut short what records the stop.
+        signal.signal(signal.SIGTERM, lambda signum, frame: None)
+        mark_ending(held)
         with state_lock(state_dir):
             state = load(state_dir)
             # Stopped for the Merger's batch top (stop_spent): it keeps
@@ -12642,16 +12719,20 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
         # A second SIGTERM must not cut the chain short. A handler, not
         # SIG_IGN, which the chained tick would inherit.
         signal.signal(signal.SIGTERM, lambda signum, frame: None)
+        mark_ending(held)
         if stamped:
             try:
                 clear_running(state_dir, sha)
             except Exception as err:
                 out("CLEAR-RUNNING-FAILED %s: %s" % (sha[:10], err))
         # Under the slot's lock, so no run in it is building meanwhile.
+        marks = [time.monotonic()]
         prune_slot_caches(state_dir, slot, out)
+        marks.append(time.monotonic())
         release_host_lock(host_lock)
         end_strays(state_dir, slot_tmp(state_dir, slot), now_utc(), out)
-        shutil.rmtree(slot_tmp(state_dir, slot), ignore_errors=True)
+        set_aside(slot_tmp(state_dir, slot))
+        marks.append(time.monotonic())
         held.close()
         # After the lock is free, so the started tick can take it.
         if chain is not None and settled:
@@ -12661,8 +12742,25 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 # The verdict is recorded; cron's next tick starts what
                 # this could not.
                 out("CHAIN-FAILED: %s: %s" % (type(err).__name__, err))
+        # The slot is free: its next run has a TMPDIR of its own.
+        marks.append(time.monotonic())
+        delete_aside(slot_tmp(state_dir, slot))
+        slow_clean_up(state_dir, slot, sha, marks + [time.monotonic()], out)
         signal.signal(signal.SIGTERM, previous)
         STEPS = saved_steps
+
+
+def slow_clean_up(state_dir, slot, sha, marks, out=print):
+    """Log how long a run's clean-up took when either half was slow:
+    `marks`, the seconds at its start, after the caches, after the stray
+    processes, at the start of deleting the slot's files and at its end."""
+    caches, strays_, _, files = (b - a for a, b in zip(marks, marks[1:]))
+    if max(caches + strays_, files) < SLOW_CLEAN_UP_S:
+        return
+    log(state_dir, "SLOW-CLEAN-UP %s after %s: held the slot %ds (caches "
+        "%ds, stray processes %ds); its temporary files took %ds more, with "
+        "the slot free" % (slot_label(slot), sha[:10], caches + strays_,
+                           caches, strays_, files), now_utc(), out)
 
 
 STAMPED_RE = re.compile(r"^(STARTED|RUNNING|PLACED)\b")

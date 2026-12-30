@@ -153,7 +153,8 @@ and *Contents: write* for `checks.helpers` and `publish_results`.
    longer than a red one (`STOPPED-AHEAD`), and, with
    `merge.test_ahead.stop_spent`, a prediction whose tree the Merger no
    longer predicts (`STOPPED-SPENT`). Prints `RUNNING` or `BUSY` for
-   each held slot.
+   each held slot, or `ENDING` when its run is over and only cleans up;
+   that one is never stopped.
 4. Matches, without a slot, each head whose tree already has a green
    verdict here that ran every step it would (`MATCHED`, `COVERED`).
 5. Starts nothing while a quiet hold is live (`QUIET:`). A run that
@@ -254,7 +255,10 @@ less `keep_ignored`), merged with the default branch's tip under
   file is logged and the step runs without it. No value is written to
   a log, comment or state.
 * Each slot has its own build caches (`caches`), and its own `TMPDIR`
-  (`tmp`, `tmp-N`), emptied as a run starts and removed when it ends.
+  (`tmp`, `tmp-N`), emptied as a run starts. When the run ends it is
+  renamed, and deleted once the slot is free. `SLOW-CLEAN-UP` says how
+  long the clean-up took when it held the slot, or deleted files, for
+  30 seconds or more (agent-forge #953).
 * With `depends`, only the steps that read what the head changes run;
   with `reuse`, a step whose inputs a green run here already passed is
   reused; with `side_by_side`, steps run in parallel; with scoped
@@ -562,6 +566,7 @@ In the state directory (`--state-dir`):
 | `worker.lock`, `worker-N.lock`, `worker-lane.lock`, `worker-quick.lock` | Each slot's lock and its holder (`-quick`, `-quick-2` and on: `checks.quick`'s slots). |
 | `wt`, `wt-N`, `wt-lane`, `wt-quick` | Each slot's worktree. |
 | `tmp`, `tmp-N` | Each slot's `TMPDIR`. |
+| `tmp.gone-*`, `tmp-N.gone-*` | One from a run that is over, being deleted. |
 | cache directories | Each slot's `checks.caches` (`<name>`, `<name>-N`, `<name>-lane`). |
 | `logs/<head>/<step>.log.gz` | Each step's whole output, a time on every line; kept 14 days. |
 | `results/<head>/<step>` | Each step's `CHECK_RESULTS`. |

@@ -320,6 +320,18 @@ class HelperTick(StateCase):
         self.assertIn("IDLE: nothing in %s's queue to take" % HOME,
                       self.lines)
 
+    def test_a_run_that_only_cleans_up_is_not_stopped_again(self):
+        # agent-forge #953.
+        for slot, sha in ((1, SHA_A), (2, SHA_B)):
+            self.hold(slot, "#7 %s %s pid=%d" % (sha, pc.iso(T0), slot),
+                      over=slot == 1)
+        stopped = []
+        self.tick(FakeRefs(self.queue()), [(9, SHA_C, REPO, "false")],
+                  stopped)
+        self.assertEqual(stopped, [2])
+        self.assertTrue(any(l.startswith("ENDING #7 aaaaaaaaaa")
+                            for l in self.lines), self.lines)
+
     def test_a_stale_queue_is_skipped(self):
         refs = FakeRefs(self.queue((7, SHA_A)),
                         queued=T0 - datetime.timedelta(minutes=41))
