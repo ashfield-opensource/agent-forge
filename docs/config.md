@@ -2047,8 +2047,10 @@ verdict is read on the head and, while that has none final, on the
 commit before each merge of the default branch into it, or of a merged
 layer's final head (a RESTACK: its tree is a squash on the default
 branch), so a head the Merger updated or restacked keeps the verdict of
-the head it updated. Without
-`gate` nothing changes.
+the head it updated. A green that says the head wasn't run (`not run:
+this pull request changes no path this check runs`, see `pull_requests`
+below) is no verdict, on a head or on a train's top: a pull request that
+needs the instance waits as if it weren't there. Without `gate` nothing changes.
 
 **`pull_requests`: which heads an instance runs** (designs/0034). A
 pull request's head is run only when the pull request carries

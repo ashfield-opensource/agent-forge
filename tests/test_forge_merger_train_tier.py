@@ -10,6 +10,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from agent_forge import config
 from tests import merger_sim as ms
@@ -457,6 +458,32 @@ class Gate(unittest.TestCase):
         self.assertEqual(m.top_state(self.dir, GitHub(), TREE["q"], "vm/mac",
                                      "mergerwidgetagent[bot]"),
                          (None, "", ""))
+
+    def test_a_green_that_says_not_run_is_no_verdict(self):
+        # agent-forge #947: neither on a head nor on the default branch.
+        self.published(p="a")
+        not_run = ("vm/mac", "success", m.git_paths.NOT_RUN)
+        red = ("vm/mac", "failure", "red: t failed")
+        login = "mergerwidgetagent[bot]"
+        item = self.item(5, SHA["c"])
+
+        def wait(hub):
+            return m.top_wait(self.dir, None, item, [TREE["p"]], SHA["f"],
+                              hub, {}, extra=(SHA["c"],))
+        self.assertEqual(wait(GitHub({SHA["c"]: [not_run]})),
+                         m.TOP_WAIT_REASON % ("vm/mac", "absent"))
+        self.assertIn("red: t failed", wait(GitHub({
+            SHA["c"]: [not_run], SHA["a"]: [red]})))
+        self.assertIsNone(wait(GitHub({
+            SHA["c"]: [not_run], SHA["a"]: [("vm/mac", "success", "ok")]})))
+
+        def tips(*args, **kw):
+            return subprocess.CompletedProcess(args, 0, "\n".join(
+                (SHA["e"], SHA["d"])), "")
+        with mock.patch.object(m, "git", tips):
+            self.assertEqual(m.main_instance_red(None, SHA["e"], GitHub({
+                SHA["e"]: [not_run], SHA["d"]: [red]}), "vm/mac", login),
+                "red: t failed")
 
     def test_the_train_merges_below_the_first_that_waits(self):
         self.published(p="a")

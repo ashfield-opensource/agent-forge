@@ -1582,8 +1582,7 @@ TOPS_PLACE_RE = re.compile(r"^(s?)([0-9]+)$")
 FILES_LIMIT = 3000
 # What a head queued here before it was left out is posted, so its
 # pending status ends: green, since this context gates nothing.
-OUT_OF_SCOPE_TEXT = ("not run: this pull request changes no path this "
-                     "check runs")
+OUT_OF_SCOPE_TEXT = git_paths.NOT_RUN
 # checks.step_alert (designs/0019), with its defaults filled in and
 # `owner_label`; None when off.
 STEP_ALERT = None

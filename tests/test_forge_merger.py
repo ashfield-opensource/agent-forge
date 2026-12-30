@@ -14750,6 +14750,38 @@ class InstanceGate(RepoCase):
         self.assertIsNone(self.wait({self.head: self.mac("pending"),
                                      self.approved: self.mac("success")}))
 
+    def test_a_green_that_says_not_run_is_no_verdict(self):
+        # agent-forge #947: posted while the head was out of scope.
+        not_run = self.mac("success", m.git_paths.NOT_RUN)
+        self.assertEqual(self.wait({self.head: not_run, self.approved: []}),
+                         "waiting for vm/mac (absent)")
+        self.assertEqual(self.wait({self.head: self.mac("pending"),
+                                    self.approved: not_run}),
+                         "waiting for vm/mac (pending)")
+
+    def test_a_green_that_says_not_run_ends_the_pending_before_it(self):
+        self.assertEqual(self.wait({
+            self.head: self.mac("success", m.git_paths.NOT_RUN)
+            + self.mac("pending", "queued"), self.approved: []}),
+            "waiting for vm/mac (absent)")
+
+    def test_a_verdict_before_not_run_on_the_same_commit_counts(self):
+        not_run = self.mac("success", m.git_paths.NOT_RUN)
+        self.assertIsNone(self.wait({
+            self.head: not_run + self.mac("success", "ok")}))
+        self.assertEqual(self.wait({
+            self.head: not_run + self.mac("failure", "red(test)")}),
+            "vm/mac is failure at %s: red(test)" % self.head[:10])
+
+    def test_a_run_before_a_green_that_says_not_run_counts(self):
+        not_run = self.mac("success", m.git_paths.NOT_RUN)
+        self.assertIsNone(self.wait({self.head: not_run,
+                                     self.approved: self.mac("success")}))
+        self.assertEqual(
+            self.wait({self.head: not_run,
+                       self.approved: self.mac("failure", "red(test)")}),
+            "vm/mac is failure at %s: red(test)" % self.approved[:10])
+
     def test_a_pull_request_out_of_scope_does_not_wait(self):
         self.assertIsNone(self.wait({}, scope={"paths": ["mac/*"]}))
         self.assertEqual(self.github.calls, [])

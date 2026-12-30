@@ -3,6 +3,11 @@ forge-pr-check both ask here whether a pull request is in an instance's
 scope: were they to differ, the Merger would wait for a check that
 never runs."""
 
+# The green forge-pr-check ends a head's pending status with when the
+# head has left an instance's scope. Nothing ran, so forge-merger
+# doesn't count it as the instance's verdict (agent-forge #947).
+NOT_RUN = "not run: this pull request changes no path this check runs"
+
 
 def unescaped(text):
     """A path as git quotes it or strace prints it, its backslash escapes

@@ -6089,12 +6089,20 @@ def owners_of(path, rules):
 def newest_status(statuses, context, creator):
     """(state, description) of the newest status named `context` that
     `creator` created in `statuses` (REST's list, newest first), or
-    (None, "")."""
+    (None, ""). A green that says the commit wasn't run there
+    (agent_forge.paths.NOT_RUN) is no verdict: it is passed over, with
+    the pending status it ended, so a real verdict before it still
+    counts (agent-forge #947)."""
+    not_run = False
     for status in statuses or []:
         if (status.get("context") == context
                 and (status.get("creator") or {}).get("login") == creator):
-            return (status.get("state") or "unknown",
-                    status.get("description") or "")
+            state = status.get("state") or "unknown"
+            said = status.get("description") or ""
+            if state == "success" and said.startswith(git_paths.NOT_RUN):
+                not_run = True
+            elif not (not_run and state == "pending"):
+                return state, said
     return None, ""
 
 
