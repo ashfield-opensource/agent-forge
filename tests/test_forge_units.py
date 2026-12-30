@@ -440,6 +440,31 @@ class TraceParsing(unittest.TestCase):
         self.assertEqual(tool.reads(lines, "/r")[0],
                          {'\u00e9/x"y', "\u00e9/\u00e9.py", "z", "\u00e9/w"})
 
+    def reads_of_descriptor(self, shown, name="", root="/r"):
+        """What is read by a look at a descriptor strace shows as
+        `shown`, as Node's readFileSync(0) looks at its input."""
+        return tool.reads(
+            ['1 statx(0<%s>, "%s", AT_STATX_SYNC_AS_STAT|AT_EMPTY_PATH, '
+             'STATX_ALL, {stx_mask=STATX_ALL, stx_size=0}) = 0\n'
+             % (shown, name)], root)
+
+    def test_a_descriptor_that_is_no_file_is_no_read(self):
+        # Run from the root, as trace is: there "pipe:[N]", taken as a
+        # path, would be a file in it.
+        root = os.getcwd()
+        for shown in ("pipe:[20000679]", "socket:[4711]",
+                      "anon_inode:[eventpoll]"):
+            with self.subTest(shown):
+                self.assertEqual(self.reads_of_descriptor(shown, root=root),
+                                 (set(), set(), []))
+
+    def test_a_file_that_came_as_an_open_descriptor_is_a_read(self):
+        self.assertEqual(self.reads_of_descriptor("/r/sub/a")[0], {"sub/a"})
+
+    def test_a_full_path_counts_whatever_the_descriptor_is(self):
+        self.assertEqual(self.reads_of_descriptor("pipe:[7]", "/r/a")[0],
+                         {"a"})
+
     def test_a_vfork_child_that_moved_before_the_parent_says_so(self):
         # The order strace -f gave on a real trace: the child's chdir,
         # its execve unfinished, the parent's vfork resumed, then the

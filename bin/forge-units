@@ -460,7 +460,12 @@ def reads(lines, root):
         if not m:
             continue
         base = unquote(m.group(1) or "") or cwd.get(pid, root)
-        path = os.path.normpath(os.path.join(base, unquote(m.group(2))))
+        named = unquote(m.group(2))
+        if not (base.startswith("/") or named.startswith("/")):
+            # A descriptor of a pipe, a socket or the like, which -y
+            # shows as pipe:[N]: it has no place in the file system.
+            continue
+        path = os.path.normpath(os.path.join(base, named))
         if name == "chdir" and result == "0":
             cwd[pid] = path
             continue
