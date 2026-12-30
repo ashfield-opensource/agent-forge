@@ -142,6 +142,12 @@ class Replaced(Tree):
         self.assertEqual(self.replaced(), (0, 0))
         self.assertEqual(there(old, empty), [True, True])
 
+    def test_two_without_a_d_are_not_the_same_test(self):
+        old = self.program("whole", OLD, START - DAY, source=None)
+        self.program("whole", NEWER, START + 5, source=None)
+        self.assertEqual(self.replaced(), (0, 0))
+        self.assertTrue(os.path.exists(old))
+
     def test_a_second_name_or_a_link_stays(self):
         old = self.program("whole", OLD, START - DAY)
         os.link(old, os.path.join(self.root, "debug", "whole"))
@@ -275,6 +281,38 @@ class Room(Tree):
             self.assertEqual(self.left(), [False] * (7 - left) + [True] * left,
                              more)
 
+    def test_the_oldest_goes_first_whatever_its_name_or_cache(self):
+        other = os.path.join(self.tmp, "another-cache")
+        first = self.program("zeta", OLD, NOW - 9 * DAY, size=100,
+                             deps=os.path.join(other, "debug", "deps"))
+        need = self.free(None) + 1
+        caches.make_room([self.root, other], need, self.evidence, WHEN,
+                         pc.incremental_sessions, self.free)
+        self.assertEqual(there(first, self.old, self.new),
+                         [False, True, True])
+
+    def test_the_oldest_directory_goes_first_by_its_newest_file(self):
+        # `older` was written to again: `newer` is now the older one.
+        write(os.path.join(self.inc[0], "s", "b.bin"), NOW, 1)
+        self.room(501)
+        self.assertEqual(there(*self.inc), [True, False])
+
+    def test_what_a_killed_run_left_goes_before_anything_is_measured(self):
+        write(os.path.join(self.root, caches.GONE, "1", "a"), NOW, 500)
+        gone = self.room(500)
+        self.assertEqual(gone["programs"], 0)
+        self.assertTrue(os.path.exists(self.old))
+
+    def test_it_waits_for_a_run_that_fills_evidence(self):
+        with caches.evidence_lock(self.evidence):
+            other = threading.Thread(target=self.room, args=(500,))
+            other.start()
+            other.join(0.3)
+            self.assertTrue(other.is_alive())
+            self.assertEqual(there(self.old, self.fault), [False, True])
+        other.join(10)
+        self.assertFalse(os.path.exists(self.fault))
+
     def test_evidence_being_filled_stays_whatever_is_wanted(self):
         gone = self.room(10_000)
         self.assertEqual(self.left(), [False] * 7)
@@ -383,6 +421,13 @@ class Counting(Tree):
                          (2, 30, 100))
         self.assertTrue(os.path.exists(self.b))
 
+    def test_freed_counts_no_file_that_has_another_name(self):
+        path = write(os.path.join(self.deps, "whole-1"), NOW - 9 * DAY, 70,
+                     executable=True)
+        os.link(path, os.path.join(self.tmp, "kept"))
+        gone = pc.prune_caches([self.root], None, NOW)
+        self.assertEqual((gone["executables"], gone["freed"]), (1, 0))
+
     def test_both_names_in_one_directory_that_goes(self):
         os.link(self.a, os.path.join(self.inc, "s", "again.o"))
         os.unlink(self.b)
@@ -448,6 +493,50 @@ class Slots(base.Worker):
         self.assertFalse(os.path.exists(old))
         self.assertIn("CACHE-REPLACED slot 1: 1 test programs",
                       "\n".join(self.lines))
+
+    def test_a_run_that_never_got_to_its_steps_drops_nothing(self):
+        self.configure(cache_replaced=True)
+        old = self.program(OLD, self.now - DAY)
+        self.program(NEWER, self.now + DAY)
+        self.queue()
+        self.work(self.run_for(fetched="b" * 40, here=False))
+        self.assertTrue(os.path.exists(old))
+        self.assertNotIn("CACHE-REPLACED", "\n".join(self.lines))
+
+    def test_filling_evidence_waits_for_whoever_deletes_it(self):
+        self.configure()
+        write(os.path.join(self.root, "debug", "incremental", "one-1", "s",
+                           "a"), self.now)
+        top = os.path.join(self.state_dir, "cache-fault")
+        with caches.evidence_lock(top):
+            other = threading.Thread(target=pc.quarantine_sessions, args=(
+                self.state_dir, 1, ["one"], "slot", T0))
+            other.start()
+            other.join(0.3)
+            self.assertTrue(other.is_alive())
+        other.join(10)
+        self.assertEqual(len(os.listdir(top)), 1)
+
+    def test_each_disk_is_measured_for_itself(self):
+        self.configure(cache_min_free="1G")
+        data = {"A": "cargo-target", "B": "second"}
+        mine = self.program(OLD, self.now)
+        theirs = write(os.path.join(self.state_dir, "second", "debug", "deps",
+                                    "whole-" + OLD), self.now,
+                       executable=True)
+        real = os.stat
+
+        def stat(path, *args, **kwargs):
+            got = real(path, *args, **kwargs)
+            if os.path.basename(str(path)) == "second":
+                got = os.stat_result(
+                    got[:2] + (got.st_dev + 1,) + got[3:])
+            return got
+        with mock.patch.object(pc, "CACHES", data), \
+                mock.patch.object(pc.os, "stat", stat):
+            pc.make_room(self.state_dir, 1, self.lines.append, lambda root:
+                         0 if root.endswith("second") else 1 << 40)
+        self.assertEqual(there(mine, theirs), [True, False])
 
     def test_room_is_made_before_the_first_step(self):
         self.configure(cache_min_free="1T")

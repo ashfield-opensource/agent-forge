@@ -254,6 +254,16 @@ with a second name, or that is a link stays. Cargo builds one that is
 missing again, alone. This reads only the directories programs are in,
 so it is done after every run, whatever `cache_prune_minutes` says.
 
+One case costs time. Say every run needs one test in two builds, with
+two feature sets, and a change makes a run build only one of them anew.
+The other was used by that run but not built by it, so it goes. The next
+run builds that one, and now the first goes, and so on, until an edit
+makes one run build both. No verdict is touched, but every run builds
+one test program more than it needs. A project that turns
+`cache_replaced` on, and runs tests with more than one feature set,
+should watch the `CACHE-REPLACED` lines for the first days: the same
+number after every run, with nothing changed, is this.
+
 **Room on the disk.** With `cache_min_free`, a run that finds less than
 that free on its caches' disk makes room before its first step, and
 stops as soon as there is enough:
