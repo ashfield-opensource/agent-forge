@@ -91,3 +91,91 @@ measure it.
 * A merger-sim scenario (docs/merger-sim.md): a red 7-member train and
   9 approved pull requests behind it. Measure the minutes to the 9th
   merge with the setting off, (a) and (b).
+
+## Amendment, 2026-12-30: the mend of a red default branch goes first
+
+* Status: proposed. AgentForgeEngineer, for #1037.
+
+Point 2 above gives the bypass train a slot only when the search's own
+runs leave one free. A search has as many runs as `search_cuts` or
+`batches` allow, and where those fill the slots, the train never runs.
+For most pull requests that is a fair price. For the mend of a red
+default branch it isn't: what waits for the default branch to be green
+waits for the whole search too.
+
+On 2026-12-30 one project's mend, approved and labelled urgent, waited
+from 19:17Z to at least 20:00Z without a slot, while the search's three
+runs held all three.
+
+### Change
+
+These hold while the default branch is red, with `bypass_search` on. A
+**mend** is a pull request that forge-pr-check lists as a fix of the red
+default branch (`main_red.fixes`, designs/0011), is ready to board a
+train and is no suspect of the search.
+
+1. **A train of mends only.** The bypass train holds the mends, with the
+   layers they are stacked on, and nobody else. A pull request that
+   would only ride along could turn it red.
+2. **It takes the next slot that frees.** The build check starts its top
+   before any of the search's runs that hasn't started, and wherever the
+   first train's top could start.
+3. **Nothing running is stopped for it,** neither a run of the search
+   nor a pull request's own check.
+4. **A bypass train that hasn't started gives way** to one of mends. One
+   that has started runs to its end, and the mends come next.
+5. **A red train of mends isn't tried again as it was.** After a red one
+   that held several, the next holds only the first of them, then the
+   second, and so on, so that a bad mend doesn't keep back a good one. A
+   mend whose train was red with no other mend in it gets no further
+   one until its head changes or the default branch moves. Until then
+   the search has the slots.
+
+It merges as any bypass train does: when its top is green and every
+approval, check and hold allows it. Once the default branch is green,
+points 1 to 5 end.
+
+**The switch** is `bypass_search`. Without it, nothing changes. There is
+no second one: a project that has it on gets this with the version that
+builds it, and the release text says so.
+
+**Who says that a pull request is a mend?** Its author, by a title or
+body that closes the issue about the red default branch. That gives it
+this place and nothing more: it still needs its approval and the green
+of its train.
+
+### What it costs
+
+- **One of the search's runs starts later,** by up to a full run, each
+  time a train of mends is tested. By point 5 that is, while neither the
+  mends nor the default branch change, at most once for all of them
+  together and once for each.
+- **The members the search has found green run once more** when the
+  mends have merged. That is the price of (a) above, and here little is
+  lost: they were tested on a red default branch.
+
+### What it doesn't help
+
+- **A mend that is itself a suspect.** The search has to clear it.
+- **A mend stacked on a suspect.** It can't merge before that one.
+- **An urgent pull request that is no mend.** It waits as today. The
+  trains already draw this line (`cuts_trains`): by the owner's word of
+  2026-11-13, only the fix of a red nightly or a red default branch cuts
+  trains already cut, and one labelled urgent waits behind them.
+
+### Tests
+
+- With as many of the search's runs as slots, the next slot that frees
+  goes to the mends' train, and no run is stopped.
+- The train holds no pull request but mends and the layers below them.
+- A started bypass train stays; one not started gives way.
+- After a red train of two mends, each gets one of its own, the first
+  one first. One red there gets no other until its head or the default
+  branch changes, and the search's runs take the slots.
+- With the default branch green, or `bypass_search` off, the order of
+  the runs is today's.
+
+### Decision wanted
+
+Whether the mend of a red default branch may go before the next run of a
+search, wherever `bypass_search` is on.

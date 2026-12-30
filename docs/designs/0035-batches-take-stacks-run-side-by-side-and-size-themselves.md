@@ -602,3 +602,47 @@ for a gated instance's context (`instance_wait`) ends the climb too, as
 a pull request on the default branch is held for one. The batch's run
 is not that instance's, so such a layer would leave the batch at its
 merge.
+
+## Amendment (2026-12-30, ninth): a suspect set aside leaves the search
+
+* Status: proposed. AgentForgeEngineer, for #1037.
+
+A suspect that a label holds already leaves the search (#788). One that
+is turned into a draft, or gets a `Defer-until:` in the future, stays,
+though it can't merge either. On 2026-12-30 one project's search went on
+for three such suspects, and one of its runs ended with one of them.
+
+**Rule.** A suspect that is a draft, or is deferred, leaves the search as
+one held by a label does, and the layers stacked on it leave with it.
+Only these two are added: each is somebody's decision to set the pull
+request aside. A hold that can pass by itself, such as a wait for a
+check, removes nobody.
+
+**The runs that contain it are stopped.** Their trees hold a change that
+won't merge now, so nothing can merge on their green. The others are
+tested without it, on new trees. Runs of shorter prefixes, without it,
+go on and count.
+
+**If it was the culprit,** the rest turns out green and merges. The red
+one isn't forgotten: when it is ready again, it boards a train like any
+other and is tested there. Nothing merges without a green of its own
+tree, as before.
+
+**Switch.** `merge.test_ahead.set_aside_leaves`, default `false`. For a
+label nothing changes: a suspect it holds leaves with or without this.
+
+**What it costs.** A stopped run may have been nearly done, and its red
+would have narrowed the search. Whoever sets a suspect aside for a few
+minutes only makes the search longer. Against that, today a green prefix
+that ends with such a suspect can't merge as it stands, and its members
+wait or run again anyway.
+
+**Tests.** A search of five whose third becomes a draft, then deferred:
+the runs that contain it are stopped, the one of the first two goes on,
+and the other four are tested without it. Its layer leaves too. One that
+waits for a check stays. Back from draft, it boards a later train. With
+the switch off, all five stay in the search.
+
+**Decision wanted.** Whether a suspect that somebody sets aside leaves
+the search at once, at the price of the runs that contain it, in
+projects that turn this on.
