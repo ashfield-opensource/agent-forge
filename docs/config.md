@@ -262,7 +262,11 @@ makes one run build both. No verdict is touched, but every run builds
 one test program more than it needs. A project that turns
 `cache_replaced` on, and runs tests with more than one feature set,
 should watch the `CACHE-REPLACED` lines for the first days: the same
-number after every run, with nothing changed, is this.
+number after every run, with nothing changed, is this. To see
+beforehand whether it can happen, compare what
+`cargo test --no-run --unit-graph -Z unstable-options` (nightly) lists
+for each command the check runs: a test program with the same features
+and settings every way is one build.
 
 **Room on the disk.** With `cache_min_free`, a run that finds less than
 that free on its caches' disk makes room before its first step, and

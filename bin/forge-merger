@@ -6844,8 +6844,12 @@ def approved_by_others(pr):
     (`approval_of`), else None: it looks approved, and never merges."""
     if pr.get("isDraft") or approval_of(pr) is not None:
         return None
-    found = [r for r in pr["reviews"] if r.get("state") == "APPROVED"
-             and login(r) != login(pr)
+    newest = {}     # each one's newest verdict; a remark isn't one
+    for r in sorted(pr["reviews"], key=lambda r: r.get("submittedAt") or ""):
+        if r.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            newest[login(r)] = r
+    found = [r for who, r in newest.items() if r["state"] == "APPROVED"
+             and who != login(pr)
              and (r.get("commit") or {}).get("oid") == pr["headRefOid"]]
     return login(max(found, key=lambda r: r.get("submittedAt") or "")) \
         if found else None

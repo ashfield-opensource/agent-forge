@@ -1084,6 +1084,7 @@ and 2 when the question could not be asked.
 """
 
 import argparse
+import contextlib
 import datetime
 import fnmatch
 import glob as globs
@@ -6791,9 +6792,14 @@ def save_write_log(path, log):
     fd, tmp = tempfile.mkstemp(
         dir=os.path.dirname(path),
         prefix=".%s." % os.path.splitext(os.path.basename(path))[0])
-    with os.fdopen(fd, "w") as handle:
-        json.dump(log, handle, indent=1, sort_keys=True)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            json.dump(log, handle, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
 
 
 def note_write(method, path, status, message="", when=None):
@@ -6966,15 +6972,17 @@ def tell_write_refused(state_dir, when, send, out):
         return
     tell = WRITE_REFUSED_ALERT["tell"]
 
-    def told(text, what):
-        return tell_each(tell, text, what, send, out)
-
     with locks.locked(path + ".lock"):
         log = load_write_log(path)
-        if log.get("recovered") and told(
-                write_refused_text(None, log["recovered"]),
-                "WRITES-WORK-TOLD"):
-            del log["recovered"]
+
+        def offer(change, text, what):
+            host_alert.offer(
+                log, change, lambda: save_write_log(path, log),
+                lambda: tell_each(tell, text, what, send, out))
+        if log.get("recovered"):
+            offer(lambda: log.pop("recovered"),
+                  write_refused_text(None, log["recovered"]),
+                  "WRITES-WORK-TOLD")
         streak = log.get("streak")
         if streak:
             try:
@@ -6985,10 +6993,9 @@ def tell_write_refused(state_dir, when, send, out):
                         >= WRITE_REFUSED_ALERT["retell"]
             except (KeyError, TypeError, ValueError):
                 due = False
-            if due and told(write_refused_text(streak),
-                            "WRITE-REFUSED-TOLD"):
-                streak["told"] = iso(when)
-        save_write_log(path, log)
+            if due:
+                offer(lambda: streak.update(told=iso(when)),
+                      write_refused_text(streak), "WRITE-REFUSED-TOLD")
 
 
 def stamp_of(entry, key):

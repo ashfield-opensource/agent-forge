@@ -156,6 +156,25 @@ def gave_up_text(who, given):
                 "; and %d before them" % more if more > 0 else ""))
 
 
+def offer(record, change, write, send):
+    """Send a message once: `change` marks it as told in `record`, which
+    `write` saves, before `send` sends it. Were it saved afterwards, a
+    disk with no room for it would have the same message sent at every
+    tick. When nobody took it (`send` is false, or raises) `record` is
+    put back and saved again."""
+    before = copy.deepcopy(record)
+    taken = False
+    change()
+    write()
+    try:
+        taken = send()
+    finally:
+        if not taken:
+            record.clear()
+            record.update(before)
+            write()
+
+
 def tell(path, alert, who, when, send):
     """Send what is due, once a tick. `send(text, what)` says whether
     anybody took it; what nobody took is tried again next time. `alert`:
@@ -165,25 +184,17 @@ def tell(path, alert, who, when, send):
     with locks.locked(path + ".lock"):
         record = load(path)
 
-        def offer(change, text, what):
-            """Send `text`, having written the record as `change` leaves
-            it: were it written afterwards, a disk with no room for it
-            would have the same message sent at every tick."""
-            before = copy.deepcopy(record)
-            change()
-            save(path, record)
-            if not send(text, what):
-                record.clear()
-                record.update(before)
-                save(path, record)
+        def told(change, text, what):
+            offer(record, change, lambda: save(path, record),
+                  lambda: send(text, what))
 
         if record.get("ended"):
-            offer(lambda: record.pop("ended"),
-                  ended_text(who, record["ended"]), "HOST-WORKS-TOLD")
+            told(lambda: record.pop("ended"),
+                 ended_text(who, record["ended"]), "HOST-WORKS-TOLD")
         streak = record.get("streak")
         if streak and due(streak, alert, when):
-            offer(lambda: streak.update(told=stamp(when)),
-                  streak_text(who, streak), "HOST-FAULTS-TOLD")
+            told(lambda: streak.update(told=stamp(when)),
+                 streak_text(who, streak), "HOST-FAULTS-TOLD")
         if record.get("gave_up"):
-            offer(lambda: record.pop("gave_up"),
-                  gave_up_text(who, record["gave_up"]), "GAVE-UP-TOLD")
+            told(lambda: record.pop("gave_up"),
+                 gave_up_text(who, record["gave_up"]), "GAVE-UP-TOLD")

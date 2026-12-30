@@ -113,6 +113,15 @@ class Record(unittest.TestCase):
             host_alert.NAME, host_alert.NAME + ".lock"])
         self.assertEqual(len(self.tell()), 2)
 
+    def test_a_sender_that_raises_leaves_it_to_be_sent_again(self):
+        self.fault(1, at_once=True)
+
+        def send(text, what):
+            raise RuntimeError("no relay")
+        with self.assertRaises(RuntimeError):
+            host_alert.tell(self.path, ONCE, "x", NOW, send)
+        self.assertEqual(self.tell(), ["HOST-FAULTS-TOLD"])
+
     def test_it_is_written_down_before_it_is_sent(self):
         self.fault(1, at_once=True)
         seen = []

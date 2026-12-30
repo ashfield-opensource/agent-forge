@@ -6,6 +6,7 @@ import datetime
 import json
 import os
 import unittest
+from unittest import mock
 
 from agent_forge import config
 from tests.helpers import example
@@ -211,6 +212,32 @@ class Telling(StateCase):
         self.assertEqual(self.lines, ["WRITE-REFUSED-TOLD: LeadDev,Reviewer"])
         self.tick(T0 + 31 * MINUTE)
         self.tick(T0 + 269 * MINUTE)
+        self.assertEqual(len(self.send.sent), 2)
+
+    def test_nothing_is_sent_that_cannot_be_remembered(self):
+        # agent-forge #1001: on a full disk each tick sent it again.
+        self.refuse(T0)
+        before = pc.load_write_log(pc.WRITE_LOG)
+        with mock.patch.object(pc.json, "dump",
+                               side_effect=OSError(28, "No space left")):
+            for _ in range(3):
+                with self.assertRaises(OSError):
+                    self.tick(T0 + 30 * MINUTE)
+        self.assertEqual(self.send.sent, [])
+        self.assertEqual(pc.load_write_log(pc.WRITE_LOG), before)
+        self.assertEqual([n for n in os.listdir(self.state_dir)
+                          if n.startswith(".write-refused")], [])
+        self.tick(T0 + 31 * MINUTE)
+        self.assertEqual(len(self.send.sent), 2)
+
+    def test_a_sender_that_raises_leaves_it_to_be_sent_again(self):
+        self.refuse(T0)
+
+        def broken(name, text):
+            raise RuntimeError("no relay")
+        with self.assertRaises(RuntimeError):
+            self.tick(T0 + 30 * MINUTE, broken)
+        self.tick(T0 + 31 * MINUTE)
         self.assertEqual(len(self.send.sent), 2)
 
     def test_it_is_told_again_after_retell(self):

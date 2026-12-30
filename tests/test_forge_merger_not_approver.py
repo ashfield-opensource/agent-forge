@@ -63,6 +63,13 @@ class NotAnApprover(unittest.TestCase):
         self.assertEqual(self.log(old, own, said, tfm.pr(8, reviews=[]),
                                   self.by_owner(draft=True)), [])
 
+    def test_only_each_ones_newest_verdict_counts(self):
+        for state, lines in (("CHANGES_REQUESTED", 0), ("DISMISSED", 0),
+                             ("COMMENTED", 1)):
+            both = tfm.pr(5, reviews=[tfm.review("boss", state, at=tfm.T2),
+                                      tfm.review("boss", at=tfm.T1)])
+            self.assertEqual(len(self.log(both, live=False)), lines, state)
+
     def test_a_dry_run_remembers_nothing(self):
         self.assertEqual(len(self.log(self.by_owner(), live=False)), 1)
         self.assertEqual(os.listdir(self.dir), [])
