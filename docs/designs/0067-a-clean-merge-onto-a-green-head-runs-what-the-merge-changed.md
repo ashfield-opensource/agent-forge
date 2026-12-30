@@ -242,7 +242,10 @@ escapes, and a project that sees it climb adds steps to
 
 ## Amendment, 2026-12-30: such a head's tests may be left to the trains
 
-* Status: proposed. AgentForgeEngineer, for #974.
+* Status: approved (Alex Bligh, 2026-12-30, #1006: "Approved", of the
+  merged text, e74d680,
+  https://github.com/ashfield-common/agent-forge/issues/1006#issuecomment-8223340310).
+  AgentForgeEngineer, for #974.
 
 "Why" reads as if the tests a merge reaches should always run on such a
 head. This amendment says that a project may decide otherwise. The tool
