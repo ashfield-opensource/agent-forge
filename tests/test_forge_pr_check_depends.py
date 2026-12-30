@@ -12,13 +12,12 @@ import datetime
 import json
 import os
 import pathlib
-import shutil
 import tempfile
 import unittest
 from unittest import mock
 
 from agent_forge import config, trace
-from tests.helpers import example
+from tests.helpers import example, needs_tracer
 from tests.test_forge_pr_check import (
     REPO, SHA_A, SHA_B, SHA_C, T0, FakeRun, StateCase, done, git, heads_tsv,
     is_pulls, pc)
@@ -373,7 +372,7 @@ class Choose(StateCase):
                           % self.base[:10]})
 
 
-@unittest.skipUnless(shutil.which("cc"), "no C compiler")
+@needs_tracer
 class RealRuns(StateCase):
     """The worker with real git, real steps and the real tracer: a
     default-branch run records, then a pull request runs what it needs."""
@@ -476,11 +475,21 @@ class RealRuns(StateCase):
         self.assertIn("MAIN-RED main", self.logged())
 
     def test_no_tracer_runs_every_step_and_records_nothing(self):
-        with mock.patch.object(pc.trace, "build", lambda *a, **k: None):
+        def build(*args, problems, **kwargs):
+            problems.append("cc exit 1: no headers")
+        with mock.patch.object(pc.trace, "build", build):
             self.assertEqual(self.run_main(), 0)
         self.assertEqual(trace.load_records(self.state_dir), [])
-        self.assertIn("NO-TRACE main %s: the preload tracer can't be used"
+        self.assertIn("NO-TRACE main %s: the preload tracer can't be used "
+                      "here (cc exit 1: no headers); every step"
                       % self.main[:10], self.logged())
+
+    def test_no_strace_says_so(self):
+        problems = []
+        with mock.patch.object(pc, "TRACER", "strace"), \
+                mock.patch.object(pc.trace, "have_strace", lambda: False):
+            self.assertIsNone(pc.tracer_for(self.state_dir, None, problems))
+        self.assertEqual(problems, ["strace isn't on PATH"])
 
     def test_a_step_that_recorded_nothing_makes_the_record_unusable(self):
         with mock.patch.object(pc.trace, "read_preload",

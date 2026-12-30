@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from agent_forge import config, trace
-from tests.helpers import example
+from tests.helpers import example, needs_tracer
 from tests.test_forge_pr_check import T0, StateCase, git, pc
 from tests.test_forge_pr_check_depends import depends_on
 
@@ -232,6 +232,7 @@ class RealMerges(RepoCase):
 class WithDepends(RepoCase):
     """With checks.depends, the steps are chosen against the tip."""
 
+    @needs_tracer
     def test_the_tips_record_applies_and_is_check_base(self):
         steps = [("show", ["cat", "A"], None),
                  ("other", ["cat", "B"], None),

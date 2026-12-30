@@ -12012,12 +12012,18 @@ def reuse_text(name, origin):
                                (origin.get("reused") or "")[:7])
 
 
-def tracer_for(state_dir, run=sh):
+def tracer_for(state_dir, run=sh, problems=None):
     """("preload", library) or ("strace", None) for checks.tracer, or
-    None when it can't be used: no strace, or no library built."""
+    None when it can't be used: no strace, or no library built. Why is
+    then added to the list `problems`."""
     if TRACER == "strace":
-        return ("strace", None) if trace.have_strace() else None
-    lib = trace.build(os.path.join(state_dir, "tracer"), run)
+        if trace.have_strace():
+            return "strace", None
+        if problems is not None:
+            problems.append("strace isn't on PATH")
+        return None
+    lib = trace.build(os.path.join(state_dir, "tracer"), run,
+                      problems=problems)
     return ("preload", lib) if lib else None
 
 
@@ -12627,20 +12633,25 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                            selection["ran"] else "skipped")
                 for name, _, _ in applicable(wt)))
         if main and DEPENDS and not warm:
-            tracer = tracer_for(state_dir, run)
+            problems = []
+            tracer = tracer_for(state_dir, run, problems)
             if tracer is None:
                 log(state_dir, "NO-TRACE %s %s: the %s tracer can't be used "
-                    "here; every step runs untraced and nothing is recorded"
-                    % (MAIN, sha[:10], TRACER), started, out)
+                    "here (%s); every step runs untraced and nothing is "
+                    "recorded" % (MAIN, sha[:10], TRACER,
+                                  "; ".join(problems) or "no reason given"),
+                    started, out)
             else:
                 wrap = trace_wrapper(state_dir, slot, tracer, files)
         elif fresh:
             # designs/0010: a pull request's run is traced too, and when
             # green records what its steps read.
-            tracer = tracer_for(state_dir, run)
+            problems = []
+            tracer = tracer_for(state_dir, run, problems)
             if tracer is None:
-                out("  untraced: the %s tracer can't be used here; nothing "
-                    "is recorded" % TRACER)
+                out("  untraced: the %s tracer can't be used here (%s); "
+                    "nothing is recorded" % (
+                        TRACER, "; ".join(problems) or "no reason given"))
             else:
                 wrap = trace_wrapper(state_dir, slot, tracer, files)
         # designs/0048: the scoped steps run last, on their own budget.

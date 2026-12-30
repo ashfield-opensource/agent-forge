@@ -1,8 +1,16 @@
 """What several test files share."""
 import copy
+import functools
 import json
+import os
 import pathlib
 import subprocess
+import sys
+import tempfile
+import unittest
+
+from agent_forge import trace
+from agent_forge.proc import sh
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "examples" / "config.json"
@@ -11,6 +19,30 @@ EXAMPLE = ROOT / "examples" / "config.json"
 def example():
     """A fresh copy of the example configuration."""
     return copy.deepcopy(json.loads(EXAMPLE.read_text()))
+
+
+@functools.lru_cache(maxsize=None)
+def tracer_problem(run=sh):
+    """Why this host can't build the preload tracer, "" when it can: not
+    Linux, no C compiler, or no C headers for it (agent-forge #999).
+    Found with a program of one line, not with the tracer itself, so
+    that a mistake in lib/forge-trace.c fails the tests."""
+    if not sys.platform.startswith("linux"):
+        return "it is for Linux"
+    problems = []
+    with tempfile.TemporaryDirectory() as folder:
+        probe = os.path.join(folder, "probe.c")
+        with open(probe, "w") as handle:
+            handle.write("#include <dirent.h>\n")
+        trace.build(folder, run, probe, problems)
+    return "; ".join(problems)
+
+
+def needs_tracer(tests):
+    """Skip `tests`, a class or one test, where the tracer can't be
+    built, with the reason."""
+    return unittest.skipIf(tracer_problem(), "the tracer can't be built "
+                           "here: " + tracer_problem())(tests)
 
 
 def done(args, rc=0, out="", err=""):
@@ -34,8 +66,6 @@ class Repo:
     out of them."""
 
     def __init__(self, test):
-        import os
-        import tempfile
         tmp = tempfile.TemporaryDirectory()
         test.addCleanup(tmp.cleanup)
         self.dir = tmp.name

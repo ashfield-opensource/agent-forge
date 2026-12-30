@@ -4,7 +4,7 @@
 `Library` compiles lib/forge-trace.c with the host's C compiler and
 runs real programs under it: whether every process a step starts keeps
 the tracer, an `env -i` or a cleared environment included, is only
-shown by doing it. It is skipped where there is no compiler.
+shown by doing it. It is skipped where the library can't be built.
 """
 
 import datetime
@@ -16,9 +16,10 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 from agent_forge import trace
-from tests.helpers import done
+from tests.helpers import done, needs_tracer, tracer_problem
 
 T0 = datetime.datetime(2026, 10, 9, 12, 0, 0, tzinfo=datetime.timezone.utc)
 
@@ -45,7 +46,43 @@ class Build(unittest.TestCase):
         self.assertEqual(os.listdir(self.dir), [])
 
     def test_a_missing_source_gives_none(self):
-        self.assertIsNone(trace.build(self.dir, source="/no/such.c"))
+        problems = []
+        self.assertIsNone(trace.build(self.dir, source="/no/such.c",
+                                      problems=problems))
+        self.assertIn("/no/such.c", problems[0])
+
+    def test_why_it_was_not_built(self):
+        # agent-forge #999: gcc without the C library's headers.
+        for err, said in (
+                ("x.c: In function 'f':\nx.c:33:10: fatal error: dirent.h: "
+                 "No such file or directory\n   33 | #include\n"
+                 "compilation terminated.\n",
+                 "cc exit 1: x.c:33:10: fatal error: dirent.h: No such file "
+                 "or directory (the C library's headers, libc6-dev?)"),
+                ("one\ntwo\n", "cc exit 1: two"),
+                ("", "cc exit 1: it said nothing")):
+            problems = []
+            trace.build(self.dir, lambda args, **_: done(args, 1, "", err),
+                        problems=problems)
+            self.assertEqual(problems, [said])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "not Linux")
+    def test_only_the_host_makes_its_tests_skip(self):
+        # A mistake in the tracer's own source must fail them.
+        sources = []
+
+        def run(args, **_):
+            sources.append(args[-2])
+            return done(args, 1, "", "probe.c:1:10: fatal error: dirent.h: "
+                        "No such file or directory\n")
+        self.assertIn("libc6-dev", tracer_problem(run))
+        self.assertEqual([os.path.basename(s) for s in sources], ["probe.c"])
+
+    def test_a_missing_compiler_is_named(self):
+        problems = []
+        with mock.patch.dict(os.environ, PATH="/nowhere"):
+            trace.build(self.dir, problems=problems)
+        self.assertRegex(problems[0], "^cc exit 127: .*'cc'")
 
     def test_built_once_per_source(self):
         calls = []
@@ -62,7 +99,7 @@ class Build(unittest.TestCase):
                          r"^forge-trace-[0-9a-f]{16}\.so$")
 
 
-@unittest.skipUnless(shutil.which("cc"), "no C compiler")
+@needs_tracer
 class Library(unittest.TestCase):
     """The real library, under real programs."""
 
@@ -70,8 +107,6 @@ class Library(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.lib = trace.build(os.path.join(cls.tmp.name, "lib"))
-        if cls.lib is None:
-            raise unittest.SkipTest("the tracer would not build here")
 
     @classmethod
     def tearDownClass(cls):
@@ -131,7 +166,8 @@ class Library(unittest.TestCase):
     def test_what_a_step_writes_or_creates_is_its_write_set(self):
         # designs/0018: a file opened to write is read too, as before;
         # a directory, link or rename only creates. `mkdir -p` of a
-        # directory that is there creates nothing.
+        # directory that is there creates nothing. What it creates may be
+        # read too: the mkdir of Ubuntu 26.04 looks for it first.
         entries, paths = self.traced(
             "echo x > out; mkdir -p docs gen/sub; echo y > gen/tmp; "
             "mv gen/tmp gen/moved; ln -s A link; cat A >/dev/null; "
@@ -143,7 +179,6 @@ class Library(unittest.TestCase):
         self.assertNotIn("A", writes)
         self.assertIn("out", paths)
         self.assertIn("A", paths)
-        self.assertNotIn("gen/sub", paths)
         self.assertNotIn("gen/moved", paths)
 
     def test_a_failed_create_is_no_write(self):

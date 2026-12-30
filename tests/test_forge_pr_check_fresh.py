@@ -12,12 +12,11 @@ import datetime
 import json
 import os
 import pathlib
-import shutil
 import unittest
 from unittest import mock
 
 from agent_forge import config, trace
-from tests.helpers import example
+from tests.helpers import example, needs_tracer
 from tests.test_forge_pr_check import (
     REPO, SHA_A, SHA_B, SHA_C, T0, FakeRun, StateCase, done, git, heads_tsv,
     is_pulls, pc)
@@ -517,7 +516,7 @@ class Estimate(RepoCase):
             self.assertEqual(pc.cheap_heads(self.state(), {}), {head: 0})
 
 
-@unittest.skipUnless(shutil.which("cc"), "no C compiler")
+@needs_tracer
 class Records(RepoCase):
     """Real runs, traced: the default branch's, then a pull request's."""
 

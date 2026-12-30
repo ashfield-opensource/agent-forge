@@ -59,8 +59,10 @@ By hand, to check one head without posting:
 
 It needs `git` (2.38 or later), `gh`, `openssl`, `systemd-run --user`
 for the memory limit and CPU weight, and, with
-[`checks.depends`](../config.md#checks), a C compiler (`preload`) or
-`strace`.
+[`checks.depends`](../config.md#checks), a C compiler with the C
+library's headers (`preload`; on Debian and Ubuntu, `gcc` and
+`libc6-dev`) or `strace`. Without them every step runs, and the log says
+why (`NO-TRACE`).
 
 ## Options
 

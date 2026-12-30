@@ -51,15 +51,31 @@ RECORDS = "depends"
 CFLAGS = ("-shared", "-fPIC", "-O2")
 
 
-def build(dest_dir, run=sh, source=SOURCE):
+def build_problem(got):
+    """Why the compiler gave no library, in one line: its first error,
+    else its last line. A missing header names the package that has it on
+    Debian and Ubuntu, whose gcc can be there without it (agent-forge
+    #999)."""
+    lines = [l.strip() for l in (got.stderr or "").splitlines() if l.strip()]
+    said = next((l for l in lines if "error:" in l),
+                lines[-1] if lines else "it said nothing")[:200]
+    return "cc exit %d: %s%s" % (
+        got.returncode, said, " (the C library's headers, libc6-dev?)"
+        if ".h: No such file" in said else "")
+
+
+def build(dest_dir, run=sh, source=SOURCE, problems=None):
     """The tracer library, built into `dest_dir` the first time for
     this source and CFLAGS (its name carries their digest), or None if
-    the compiler is missing or fails."""
+    the compiler is missing or fails: why is then added to the list
+    `problems`."""
+    problems = [] if problems is None else problems
     try:
         with open(source, "rb") as handle:
             digest = hashlib.sha256(handle.read() + " ".join(
                 CFLAGS).encode()).hexdigest()[:16]
-    except OSError:
+    except OSError as err:
+        problems.append("its source can't be read: %s" % err)
         return None
     os.makedirs(dest_dir, exist_ok=True)
     lib = os.path.join(dest_dir, "forge-trace-%s.so" % digest)
@@ -71,6 +87,7 @@ def build(dest_dir, run=sh, source=SOURCE):
     got = run(["cc", *CFLAGS, "-o", tmp, source, "-ldl"])
     if got.returncode != 0:
         os.unlink(tmp)
+        problems.append(build_problem(got))
         return None
     os.replace(tmp, lib)
     return lib
