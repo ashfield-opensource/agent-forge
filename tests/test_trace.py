@@ -181,6 +181,37 @@ class Library(unittest.TestCase):
         self.assertIn("A", paths)
         self.assertNotIn("gen/moved", paths)
 
+    def test_what_a_rename_or_hard_link_starts_from_is_read(self):
+        # agent-forge #1010: the new path has its content, and `mv` and
+        # `ln` needn't look at the old one first. Each call by itself,
+        # by path and from a directory's descriptor.
+        py = textwrap.dedent("""\
+            import ctypes, os
+            c = ctypes.CDLL(None)
+            top, docs = os.open(".", os.O_RDONLY), os.open("docs", os.O_RDONLY)
+            assert c.rename(b"A", b"a") == 0
+            assert c.renameat(top, b"B", docs, b"b") == 0
+            assert c.renameat2(top, b"C", docs, b"c", 0) == 0
+            assert c.link(b"D", b"d") == 0
+            assert c.linkat(top, b"E", docs, b"e", 0) == 0
+            assert c.renameat(docs, b"../F", top, b"f") == 0
+            assert c.rename(b"GONE", b"g") == -1
+            assert c.link(b"NONE", b"h") == -1
+            """)
+        with open(os.path.join(self.wt, "calls.py"), "w") as handle:
+            handle.write(py)
+        entries, paths = self.traced("%s calls.py" % sys.executable)
+        for name in ("A", "B", "C", "D", "E", "F", "GONE", "NONE"):
+            self.assertIn(name, paths)
+        self.assertEqual(
+            trace.written(entries, self.wt, [".record"]),
+            ["a", "d", "docs/b", "docs/c", "docs/e", "f"])
+
+    def test_mv_and_ln(self):
+        _, paths = self.traced("mv A moved; ln B hard")
+        self.assertIn("A", paths)
+        self.assertIn("B", paths)
+
     def test_a_failed_create_is_no_write(self):
         entries, _ = self.traced("mkdir A 2>/dev/null || true; "
                                  "ln -s B C 2>/dev/null || true")

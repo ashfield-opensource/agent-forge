@@ -16,7 +16,8 @@ Two tracers:
 
 The lines a tracer writes are (kind, absolute path): "x" for a
 program executed, "w" for a file opened to be written or created, "c"
-for a path a directory, link or rename created, "o" for anything else.
+for a path a directory, link or rename created, "o" for anything else,
+such as the path a rename or a hard link starts from.
 A step reads every path but those only created ("c"); it writes, its
 *write set* (docs/designs/0018), those opened to write and those
 created.
