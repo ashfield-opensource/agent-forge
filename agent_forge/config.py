@@ -241,7 +241,8 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "main_paths": bool, "reviewed_heads": (bool, dict),
           "tier": str, "train_wait_minutes": int, "helpers": dict,
           "merge_only": dict, "lower_layers_first": bool,
-          "write_refused_alert": dict, "publish_results": dict,
+          "write_refused_alert": dict, "host_fault_alert": dict,
+          "publish_results": dict,
           "alive": dict}
 # checks.publish_results (designs/0071): which of a red run's result
 # files are published, as globs relative to its results directory, and
@@ -277,6 +278,10 @@ SIDE_BY_SIDE = {"max_steps": int}
 # checks.step_alert (designs/0019): an issue when a step gets slower.
 STEP_ALERT = {"growth": (int, float), "min_seconds": int, "window_days": int,
               "min_runs": int, "labels": list, "owner": str}
+# checks.host_fault_alert (agent-forge #973): whom the build check tells
+# when run after run fails for the host. agent_forge/host_alert.py.
+HOST_FAULT_ALERT = {"tell": list, "runs": int, "at_once": list,
+                    "retell_minutes": int}
 # checks.write_refused_alert (agent-forge #707): whom the build check
 # messages when GitHub goes on refusing its writes.
 WRITE_REFUSED_ALERT = {"tell": list, "after_minutes": int,
@@ -377,7 +382,7 @@ INSTANCE_INHERITED = ("slots", "memory_max", "cpu_weight", "cpu_quota",
                       "cache_fault_text", "cache_fault_crash",
                       "cache_fault_keep", "step_alert", "cpu_share",
                       "side_by_side", "warm", "approved_first", "order",
-                      "write_refused_alert")
+                      "write_refused_alert", "host_fault_alert")
 INSTANCE_BLOCK_ONLY = ("depends", "tracer", "depends_minutes", "fast_lane",
                        "reuse", "fresh", "main", "main_red_issue",
                        "publish_results", "helpers")
@@ -1492,11 +1497,30 @@ def _check_step_alert(alert, data, problems, where):
         problems.append("%s.owner %r is not an agent" % (where, owner))
 
 
+def _check_host_fault_alert(alert, data, problems, where):
+    """checks.host_fault_alert (agent-forge #973): agents, as below, and
+    texts that aren't empty, since an empty one is in every output."""
+    if not _fields(where, alert, HOST_FAULT_ALERT, problems):
+        return
+    _check_told(alert, data, problems, where, ("runs", "retell_minutes"))
+    texts = alert.get("at_once")
+    if isinstance(texts, list) and not all(
+            isinstance(t, str) and t.strip() for t in texts):
+        problems.append("%s.at_once must be a list of non-empty strings"
+                        % where)
+
+
 def _check_write_refused_alert(alert, data, problems, where):
     """checks.write_refused_alert (agent-forge #707): only agents can be
     told, as with merge.stall_alert, and at least one must be."""
     if not _fields(where, alert, WRITE_REFUSED_ALERT, problems):
         return
+    _check_told(alert, data, problems, where,
+                ("after_minutes", "retell_minutes"))
+
+
+def _check_told(alert, data, problems, where, positive):
+    """An alert's `tell`, and its numbers `positive`, at least 1 each."""
     tell = alert.get("tell")
     if not tell:
         problems.append("%s.tell must name at least one agent" % where)
@@ -1505,7 +1529,7 @@ def _check_write_refused_alert(alert, data, problems, where):
             if not isinstance(name, str) or name not in (
                     data.get("agents") or {}):
                 problems.append("%s.tell: %r is not an agent" % (where, name))
-    for key in ("after_minutes", "retell_minutes"):
+    for key in positive:
         if _is(alert.get(key), int) and alert[key] < 1:
             problems.append("%s.%s must be at least 1" % (where, key))
 
@@ -1698,6 +1722,9 @@ def _check_checks(checks, data, problems, where="checks"):
     if isinstance(checks.get("step_alert"), dict):
         _check_step_alert(checks["step_alert"], data, problems,
                           where + ".step_alert")
+    if isinstance(checks.get("host_fault_alert"), dict):
+        _check_host_fault_alert(checks["host_fault_alert"], data, problems,
+                                where + ".host_fault_alert")
     if isinstance(checks.get("write_refused_alert"), dict):
         _check_write_refused_alert(checks["write_refused_alert"], data,
                                    problems, where + ".write_refused_alert")

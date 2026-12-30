@@ -1110,7 +1110,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 from agent_forge import (ahead as ahead_tries, caches, cargo,  # noqa: E402
                          check_refs,
                          claims as claiming,
-                         config, github, locks, markers, nightly,
+                         config, github, host_alert, locks, markers, nightly,
                          paths as git_paths, quiet, trace, untimed)
 from agent_forge.checkout import store as git_store  # noqa: E402
 
@@ -1613,6 +1613,11 @@ STEP_ALERT_DEFAULTS = {"growth": 1.5, "min_seconds": 30, "window_days": 7,
 # slow steps, not a slow host.
 STEP_ALERT_HOST_MIN = 3
 STEP_ALERT_HOST = "*host*"
+# checks.host_fault_alert (agent-forge #973): {"tell", "runs", "at_once",
+# "retell"}, whom to message when that many runs in a row fail for the
+# host, or one whose failed step's output holds a text of `at_once`; or
+# None: off, and nothing is counted (agent_forge/host_alert.py).
+HOST_FAULT_ALERT = None
 # checks.write_refused_alert (agent-forge #707): {"tell", "after", "retell"},
 # whom to message, through the relay, when GitHub has refused the
 # poster's writes for `after` with none taken in between, and how often
@@ -1734,8 +1739,8 @@ def configure(project, instance=None):
     `cache_limit`, `results_max`, `publish_results`, `reuse`, `fresh`,
     `first_authors`, `max_wait_minutes`,
     `keep_ignored`, `cpu_share`, `side_by_side`, `warm`,
-    `scoped_minutes`, `write_refused_alert`, each step's `always`,
-    `pull_requests`,
+    `scoped_minutes`, `write_refused_alert`, `host_fault_alert`, each
+    step's `always`, `pull_requests`,
     `version`, `outputs`, `after`, `alone`, `light` and `caches`),
     each with the
     default above, and `merge.test_ahead` (`max_age_hours`), which
@@ -1775,7 +1780,7 @@ def configure(project, instance=None):
     global LOWER_LAYERS_FIRST
     global QUICK_STOP_ON_RED
     global HELPERS, TOOLCHAIN, HOME_HOST, HELPER, POSTER_LOGIN, REFS_PREFIX
-    global WRITE_REFUSED_ALERT, WRITE_LOG, ALIVE, WATCHED
+    global WRITE_REFUSED_ALERT, WRITE_LOG, ALIVE, WATCHED, HOST_FAULT_ALERT
     global INSTANCE_PLACE
     INSTANCE = instance
     INSTANCE_PLACE = 0 if instance is None else 1 + list(
@@ -1954,6 +1959,14 @@ def configure(project, instance=None):
     # agent-forge #707; `main` sets WRITE_LOG once it knows the state
     # directory.
     WRITE_LOG = None
+    alert = checks.get("host_fault_alert")
+    HOST_FAULT_ALERT = {
+        "tell": tuple(alert.get("tell") or ()),
+        "runs": alert.get("runs", host_alert.DEFAULT_RUNS),
+        "at_once": tuple(alert.get("at_once") or ()),
+        "retell": datetime.timedelta(minutes=alert["retell_minutes"])
+        if "retell_minutes" in alert else None,
+    } if isinstance(alert, dict) else None
     alert = checks.get("write_refused_alert")
     WRITE_REFUSED_ALERT = {
         "tell": tuple(alert.get("tell") or ()),
@@ -6909,6 +6922,32 @@ def tell_each(tell, text, what, send, out):
     out("%s: %s%s" % (what, ",".join(confirmed) or "nobody",
                       "; " + "; ".join(problems) if problems else ""))
     return bool(confirmed)
+
+
+def note_for_alert(state_dir, note, *args, out=print, **more):
+    """checks.host_fault_alert: `note`, one of host_alert's, of how this
+    run ended. Nothing without the setting; a note that can't be written
+    is printed, and changes nothing about the run."""
+    if HOST_FAULT_ALERT is None:
+        return
+    try:
+        note(os.path.join(state_dir, host_alert.NAME), *args, **more)
+    except (OSError, TypeError, ValueError) as err:
+        out("HOST-FAULT-NOTE-FAILED: %s" % err)
+
+
+def tell_host_faults(state_dir, when, send, out):
+    """checks.host_fault_alert, once per posting tick: message its agents
+    what host_alert finds due."""
+    if HOST_FAULT_ALERT is None:
+        return
+    host_alert.tell(
+        os.path.join(state_dir, host_alert.NAME), HOST_FAULT_ALERT,
+        "forge-pr-check%s (`%s`) on %s" % (
+            "" if INSTANCE is None else " instance %s" % INSTANCE,
+            STATUS_CONTEXT, HELPER or socket.gethostname()), when,
+        lambda text, what: tell_each(HOST_FAULT_ALERT["tell"], text, what,
+                                     send, out))
 
 
 def tell_write_refused(state_dir, when, send, out):
@@ -12337,6 +12376,12 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                     "prepare it; the last: %s"
                     % (" AHEAD" if ahead else "", name, sha[:10], errors,
                        detail), started, out)
+                if ahead:
+                    note_for_alert(
+                        state_dir, host_alert.note_gave_up,
+                        "%s %s" % (name, sha[:10]), "%d failures to prepare "
+                        "it; the last: %s" % (errors, detail), started,
+                        out=out)
                 if post is not None:
                     post(sha, "error", "not run: could not check the head "
                          "out %d times; the last: %s" % (errors, detail))
@@ -12807,6 +12852,12 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
         if fault is not None:
             errors = count_error(state_dir, sha, ahead, "faults")
             why = "%s: %s" % fault
+            note_for_alert(
+                state_dir, host_alert.note_fault, "%s %s" % (name, sha[:10]),
+                *fault, finished, out=out, at_once=any(
+                    text in r["tail"] for r in results
+                    if r["name"] == fault[0]
+                    for text in (HOST_FAULT_ALERT or {}).get("at_once", ())))
             for path in files.values():
                 try:
                     os.unlink(path)
@@ -12819,6 +12870,12 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                     "last: %s" % (" AHEAD" if ahead else "", name, sha[:10],
                                   errors, ", until one more try from " + due
                                   if due else "", why), finished, out)
+                if ahead:
+                    note_for_alert(
+                        state_dir, host_alert.note_gave_up,
+                        "%s %s" % (name, sha[:10]), "%d host faults; the "
+                        "last: %s" % (errors, why), finished, out=out,
+                        again=due)
                 if post is not None:
                     post(sha, "error", "not run: the host failed %d times; "
                          "the last: %s" % (errors, why))
@@ -12951,6 +13008,9 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 state["results"][sha] = record
             save(state_dir, state)
         settled = True
+        if results:
+            note_for_alert(state_dir, host_alert.note_finished, finished,
+                           out=out)
         phases.mark("verdict")
         if warm:
             log(state_dir, "%s %s %s in %s: %s ran=%ds"
@@ -13296,13 +13356,18 @@ def main(argv=None, run=sh, spawn=spawn_worker, out=print, environ=None,
     send = lazy_sender(lambda: (sender or relay_sender)(project, environ))
 
     def tell():
-        if WRITE_REFUSED_ALERT is None or not args.post:
+        if not args.post:
             return
-        try:
-            tell_write_refused(state_dir, now_utc(), send, out)
-        except (OSError, RuntimeError, KeyError, TypeError,
-                ValueError) as err:
-            out("WRITE-REFUSED-TELL-FAILED: %s" % err)
+        for alert, telling, what in (
+                (WRITE_REFUSED_ALERT, tell_write_refused, "WRITE-REFUSED"),
+                (HOST_FAULT_ALERT, tell_host_faults, "HOST-FAULTS")):
+            if alert is None:
+                continue
+            try:
+                telling(state_dir, now_utc(), send, out)
+            except (OSError, RuntimeError, KeyError, TypeError,
+                    ValueError) as err:
+                out("%s-TELL-FAILED: %s" % (what, err))
     if args.relabel_host:
         changed = relabel_host(state_dir, args.relabel_host)
         out("RELABELLED: %d verdict(s) from host %s are now %s's"

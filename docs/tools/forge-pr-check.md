@@ -92,7 +92,7 @@ for the memory limit and CPU weight, and, with
 | `FORGE_QUIET_DIR` | Overrides `quiet.dir`, for a host where it can't exist. |
 | `FORGE_STATE_DIR`, `XDG_STATE_HOME` | Where state directories live ([Where state lives](../config.md#where-state-lives)). |
 | `FORGE_GITHUB_API` | The GitHub API base used to mint the poster's token. |
-| `FORGE_ROUTER_RELAY` | Overrides `relay.url` for `checks.write_refused_alert`'s and `alive`'s messages. |
+| `FORGE_ROUTER_RELAY` | Overrides `relay.url` for `checks.write_refused_alert`'s, `checks.host_fault_alert`'s and `alive`'s messages. |
 | `FORGE_INSTALL_LOCK_FD` | Set by `forge-cron-run`: the installation's lock, handed on to each worker so a run never spans two releases. |
 
 A step gets the host's environment less `GH_TOKEN`, `GITHUB_TOKEN`,
@@ -123,7 +123,8 @@ every `FORGE_` variable and `checks.drop_env`, plus the variables in
 * **`labels`**: `urgent`, `rerun` and `owner_prefix`.
 * **`quiet`**: `dir`, read for live holds.
 * **`relay`**: `url` and `token_file`, only with
-  `checks.write_refused_alert` or an instance's `alive`.
+  `checks.write_refused_alert`, `checks.host_fault_alert` or an
+  instance's `alive`.
 * **`nightly`**: through `forge-nightly`'s state, which pull requests
   fix a red nightly.
 
@@ -170,7 +171,8 @@ and *Contents: write* for `checks.helpers` and `publish_results`.
 7. With `step_alert` and `--post`, judges whether any step got slower.
 8. With `write_refused_alert` and `--post`, messages its agents if
    GitHub has refused the poster's writes for too long, or works again
-   after doing so (see Reports and labels).
+   after doing so (see Reports and labels). With `host_fault_alert`, the
+   same when run after run has failed for the host.
 9. With `alive` in an instance's block and `--post`: the instance
    leaves its sign of life when one is due (`ALIVE`), and the check
    with no `--instance` looks for every instance's
@@ -414,6 +416,12 @@ tier any head runs on. A red verdict is what the Merger's
   (`WRITES-WORK-TOLD`). It is how a poster that lost a permission is
   noticed: the refusals are otherwise only lines in the log, and
   commit statuses, which need another permission, may still post.
+* **`host_fault_alert`** counts the runs in a row that failed for the
+  host (`HOST-FAULT`), with none finishing in between, and messages its
+  agents once there are `runs` of them, or at the first whose failed
+  step's kept tail holds a text of `at_once` (`HOST-FAULTS-TOLD`). It says
+  so once when a run has finished again (`HOST-WORKS-TOLD`), and names
+  each of the Merger's predictions given up on (`GAVE-UP-TOLD`).
 * **`alive`**, in an instance's block, is how a host that no longer
   starts its instance is noticed: the first host's check messages its
   agents once the instance's newest sign of life is over
@@ -587,6 +595,7 @@ In the state directory (`--state-dir`):
 | `approved.json` | Reviews read for `approved_first`. |
 | `scope.json` | An instance's files per pull request. |
 | `write-refused.json`, `write-refused.json.lock` | With `checks.write_refused_alert`: the current run of refused writes (first time, count, the latest's kind, status and message, when it was told) and a pending "writes work again". |
+| `host-faults.json`, `host-faults.json.lock` | With `checks.host_fault_alert`: the runs in a row that failed for the host (first time, count, the latest's run, step and text, when it was told), a pending "works again", and predictions given up on and not yet told. |
 | `alive-posted.json` | An instance's, with `alive`: when it left its last sign of life. |
 | `instance-alive.json` | The first host's, with an instance's `alive`: for each, its newest sign seen, when it was last looked for, and when its agents were told. |
 
