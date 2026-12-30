@@ -502,10 +502,14 @@ list** comes out empty.
 
 Before the move:
 
-1. **Set [`repo_id`](config.md#keys)** and see that it has reached every
+1. **See that the new owner can install the Apps.** GitHub lets a private
+   App be installed only on the account that owns it. So transfer each App
+   to the new owner too, or make it public; else no host can get a token
+   after the move.
+2. **Set [`repo_id`](config.md#keys)** and see that it has reached every
    host. `forge-app-token --check` prints the number. A host then finds the
    new installation by itself.
-2. **Write down every ruleset's bypass list,** with an owner's login, since
+3. **Write down every ruleset's bypass list,** with an owner's login, since
    an App may not be shown it. The Merger's App is on one if a rule asks
    for a review that a train's own pull request can't get.
 
