@@ -703,10 +703,9 @@ class NightlyWakeConfig(unittest.TestCase):
         rules.configure(red_project(nightly=True), merger)
         self.addCleanup(rules.configure, PROJECT, merger)
         self.assertIsNone(rules.NIGHTLY_WAKE)
-        self.assertNotIn("ownerLabels", rules.graphql["Issue"])
         rules.configure(wake_project(), merger)
         self.assertEqual(rules.NIGHTLY_WAKE, {"label": WAITS})
-        # Label events are fetched for it, without `router.owners` too.
+        # The label events it reads are always fetched.
         self.assertIn("ownerLabels", rules.graphql["Issue"])
 
 

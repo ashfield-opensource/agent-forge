@@ -1361,7 +1361,7 @@ class Wakes(StateCase):
                          [(22, "sent"), (44, "sent"), (41, "sent"),
                           (43, "sent")])
         self.assertIn("ROUTED 4 open, 4 turn(s) to wake, 1 waiting on example-owner",
-                      self.lines[-1])
+                      self.lines)
 
     def test_a_fix_of_the_red_nightly_is_routed_first(self):
         self.addCleanup(setattr, r.merger, "NIGHTLY_FIXES", frozenset())
@@ -1633,7 +1633,8 @@ class DryRun(StateCase):
         self.assertIn("WOULD SEND to WidgetReviewer:\nFrom: Router\n"
                       "Your turn:\n#41 needs your review (green at 5b257c8)",
                       self.lines)
-        self.assertTrue(self.lines[-1].startswith("DRY-RUN 2 open"))
+        self.assertTrue(any(line.startswith("DRY-RUN 2 open")
+                            for line in self.lines))
 
     def test_a_dry_run_records_each_turn_once_per_key(self):
         prs = [pr_node(41), pr_node(5, author=OWNER,

@@ -155,7 +155,9 @@ class Decision:
     long after the last run that decided it, though no run decides it
     meanwhile, where that is longer than `router.forget_minutes`: a
     turn that lapses for a while and comes back with the same key is
-    then not woken again as new."""
+    then not woken again as new. `full_run` leaves a new turn to the
+    next full run: one that is `only` some items decides it, but neither
+    sends nor records it."""
     item: int | None
     agent: str | None
     rule: Any
@@ -167,6 +169,7 @@ class Decision:
     reminder: Any = None
     woken: str | None = None
     keep: int = 0
+    full_run: bool = False
 
 
 @dataclasses.dataclass(frozen=True)

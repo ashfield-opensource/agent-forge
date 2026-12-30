@@ -10,7 +10,7 @@ say what differs: what a turn is, and who it falls to.
 
 ## The default rules, and what a module can add
 
-The rules shipped here (the "default" rules, 0a–14 in
+The rules shipped here (the "default" rules, numbered in
 `agent_forge/rules_default.py`) read everything from GitHub: who wrote
 something by login, what a review saw by commit. A turn is a decision
 about one open item, edge triggered: a new event starts it, and it is
@@ -124,6 +124,15 @@ passed since its `decided_at`. It suits a turn about no item whose
 event stays the same while its subject comes and goes, such as the
 default rules' report on an idle developer (rule 16), which a short
 busy spell would otherwise make new again.
+
+**A turn left to the next full run.** A decision with `full_run` true
+is, as a new turn, neither sent nor recorded by an `--only` run, which
+prints `left to the next full run` and leaves it out of
+`previous.json`. The next run that isn't `--only`'s sends it. It suits
+what often comes many at a time, such as issues labelled in one go
+(the default rules' rule 30): each delivery starts a run of its own,
+and only a full run can put them all in one message. On a turn already
+recorded it has no effect.
 
 **A turn already woken.** A decision whose `woken` says why (`"Woke:
 comment 6390…"`) is one someone woke some other way. When its turn is
@@ -301,6 +310,8 @@ class Decision:
     actions: tuple = ()           # Actions, done before delivery
     reminder: Reminder | None = None   # None: relay.remind_seconds
     woken: str | None = None      # already woken some other way: why
+    keep: int = 0                 # seconds to keep it while undecided
+    full_run: bool = False        # new, only a full run sends it
 
 ONCE: Reminder                    # woken once, never reminded
 ```
@@ -365,7 +376,9 @@ directory, where a module may keep files of its own: it reads them
 when deciding and writes them only from an `Action`, so only a sending
 run changes them. The default rules keep `unreviewed.json` there for
 `router.unreviewed` (rule 19): which issue each area no reviewer
-covers has, and which pull requests it has told. With
+covers has, and which pull requests it has told. And they keep
+`new_issues.json` (rule 30): since when an `Owner:` label counts as
+new. With
 `router.red_first` (rules 20 and 21), the default rules' `red builds`
 lookup reads, rather than GitHub, the state forge-nightly and
 forge-pr-check keep on the same host, to know which open issues say a

@@ -50,8 +50,9 @@ class Config(unittest.TestCase):
         self.assertEqual(self.problems({"plan": "LeadDev"}),
                          ["router.owners: unknown key 'plan'"])
 
-    def test_the_label_events_are_fetched_only_when_on(self):
-        self.assertNotIn("ownerLabels", rules.graphql["Issue"])
+    def test_the_label_events_are_fetched_on_or_off(self):
+        # Rule 30 (designs/0083) reads them without `router.owners` too.
+        self.assertIn("ownerLabels", rules.graphql["Issue"])
         configure(self, {})
         self.assertIn("ownerLabels", rules.graphql["Issue"])
 

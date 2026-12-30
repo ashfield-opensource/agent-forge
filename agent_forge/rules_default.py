@@ -255,6 +255,27 @@ After rule 14, for an issue:
     that lapsed unnoticed held work, and what its issue blocked, for a
     day and more (agent-forge, 2026-11-16).
 
+Last of all, for an issue (designs/0083; it has no key of its own):
+
+30. an issue labelled `Owner:<Name>` (the label itself, never the author
+    `router.owners` falls back to), by anyone but Name, on which Name
+    hasn't commented since and which no open pull request of Name's
+    references: Name's, a new issue. Not while it waits: a waiting or
+    quiet label, `nightly_wake`'s label, a `Blocked-by:` item open, a
+    `Defer-until:` to come. An issue under the project owner's login
+    signed `— <Name>` is that agent's, as in rule 10, and so is a label
+    that login put on it. The event is when the label last went on.
+    Opened with the label on (put on within a minute) by a person, any
+    login that isn't an agent's or an App's: reminded as any turn is.
+    Any other: told once, by a full run and not by an `--only` one, so
+    that many labelled together come as one message; never reminded, no
+    turn for rules 15 to 21, and not told when what it waited for was
+    ended by Name (the label taken off, the body edited), who knows of
+    it. Only a label put on after `new_issues.json`'s time counts: the
+    first full run that sends writes that file in the router's state
+    directory, so an update tells nothing old. Lost or unreadable, it is
+    written anew.
+
 With `router.idle_offer` in the configuration, a run also sweeps for
 agents with nothing to do (off without it):
 
@@ -562,7 +583,9 @@ PROJECT = None
 # the process's.
 ENVIRON = None
 
-# What the rules read of each open item, besides its number. A pull
+# What the rules read of each open item, besides its number. An issue's
+# `ownerLabels` is when labels went on and off, and by whom: for rule
+# 18's event, rule 22's label time and rule 30. A pull
 # request's `labelEvents` are asked for with or without `labels.armed`
 # (rule 29): a project's own rules copy this before `configure` runs.
 graphql = {
@@ -591,31 +614,31 @@ graphql = {
         labelEvents: timelineItems(last:50, itemTypes:[LABELED_EVENT]) {
           nodes { ... on LabeledEvent { createdAt label { name } } }
         }""",
-    "Issue": """title author { login } body createdAt lastEditedAt
+    "Issue": """title author { __typename login } body createdAt
+        lastEditedAt editor { login }
         labels(first:30) { nodes { name } }
         comments(last:100) {
           nodes { databaseId author { login } createdAt body }
+        }
+        ownerLabels: timelineItems(last:30,
+                                   itemTypes:[LABELED_EVENT, UNLABELED_EVENT]) {
+          nodes { ... on LabeledEvent { __typename createdAt
+                                        label { name } actor { login } }
+                  ... on UnlabeledEvent { __typename createdAt
+                                          label { name } actor { login } } }
         }""",
 }
 ISSUE_FIELDS = graphql["Issue"]
 # With `merge_notice.skip_label` or `to: "owner_label"`: a merged pull
 # request's labels.
 MERGED_LABELS = "labels(first:30) { nodes { name } }"
-# With `router.owners` or `router.nightly_wake`: when labels went on and
-# off, for rule 18's event and rule 22's label time.
-OWNER_LABEL_EVENTS = """
-        ownerLabels: timelineItems(last:30,
-                                   itemTypes:[LABELED_EVENT, UNLABELED_EVENT]) {
-          nodes { ... on LabeledEvent { createdAt label { name } }
-                  ... on UnlabeledEvent { createdAt label { name } } }
-        }"""
-# Read as lists; `commits` and `headCommit` keep their nodes.
 # With `labels.urgent`: who put which label on, so that only the
 # owner's urgent label counts (designs/0054).
 URGENT_LABEL_EVENTS = """
         urgentLabels: timelineItems(last:50, itemTypes:[LABELED_EVENT]) {
           nodes { ... on LabeledEvent { label { name } actor { login } } }
         }"""
+# Read as lists; `commits` and `headCommit` keep their nodes.
 flatten = ("labels", "reviews", "comments", "files")
 
 
@@ -716,7 +739,6 @@ def configure(project, merger_tool):
     URGENT = labels.get("urgent") or None
     BUG = labels.get("bug") or None
     graphql["Issue"] = ISSUE_FIELDS + (
-        OWNER_LABEL_EVENTS if OWNERS or NIGHTLY_WAKE else "") + (
         URGENT_LABEL_EVENTS if URGENT else "")
 
 
@@ -984,9 +1006,14 @@ def covers_head(review, pr):
 def signed_by_agent(comment, roster):
     """True when the comment's last non-empty line is an agent's or the
     Merger's sign-off."""
-    lines = [l.strip() for l in (comment.get("body") or "").splitlines()
+    return last_line(comment) in roster.signatures()
+
+
+def last_line(item):
+    """The last non-empty line of the item's or comment's body, or ""."""
+    lines = [l.strip() for l in (item.get("body") or "").splitlines()
              if l.strip()]
-    return bool(lines) and lines[-1] in roster.signatures()
+    return lines[-1] if lines else ""
 
 
 def turn(number, who, rule, event, line, reminder=None):
@@ -1362,11 +1389,15 @@ def first_mark(number, ctx):
 def each_run(ctx):
     """designs/0054: put `labels.urgent` on each open pull request that
     closes an issue the owner marked urgent, so the Merger and the build
-    check take it first too."""
+    check take it first too. designs/0083: start `new_issues.json` when
+    there is none that can be read."""
+    state_dir = getattr(ctx, "state_dir", None)
+    start = [StartNewIssues(state_dir, ctx.when.strftime(STAMP))] \
+        if state_dir and new_since(state_dir) is None else []
     if not URGENT:
-        return ()
+        return start
     urgent = urgent_issues(ctx)
-    return [AddLabel(pr["number"], URGENT) for pr in ctx.prs
+    return start + [AddLabel(pr["number"], URGENT) for pr in ctx.prs
             if closing_of(pr) & urgent and URGENT not in labels_of(pr)]
 
 
@@ -1594,7 +1625,9 @@ def route_issue(issue, roster, ctx=None):
                           ctx.when if ctx is not None else None)
     if stale:
         return stale
-    return nobody(n, None, "no rule matched")
+    # Rule 30 (designs/0083).
+    return new_issue(issue, roster, ctx) \
+        or nobody(n, None, "no rule matched")
 
 
 def deferral_passed(issue, owner, ctx):
@@ -1721,6 +1754,136 @@ def stale_blocker(item, who, when=None):
                                       more, b, b))
 
 
+# --- a new issue (rule 30, designs/0083) ------------------------------------
+
+
+# Since when an `Owner:` label counts as new: {"since": time}, in the
+# router's state directory.
+NEW_ISSUES_FILE = "new_issues.json"
+# A label that went on within this many seconds of the issue's creation
+# was there when it was opened: GitHub records it a second or two later.
+OPENED_WITH_S = 60
+
+
+def new_since(state_dir):
+    """The time in `new_issues.json`, or None when the file is missing
+    or says no time."""
+    value = merger.load_json(os.path.join(state_dir, NEW_ISSUES_FILE), None)
+    return as_stamp(value.get("since")) if isinstance(value, dict) else None
+
+
+@dataclasses.dataclass(frozen=True)
+class StartNewIssues(Action):
+    """Write `new_issues.json`: labels put on after `since` are new."""
+    state_dir: str
+    since: str
+
+    def describe(self):
+        return "count %s labels put on after %s as new" % (
+            OWNER_PREFIX, self.since)
+
+    def run(self, github, repo):
+        os.makedirs(self.state_dir, exist_ok=True)
+        merger.save_json(os.path.join(self.state_dir, NEW_ISSUES_FILE),
+                         {"since": self.since})
+        return True, ""
+
+
+def label_events(issue):
+    """The issue's label events that were fetched, oldest first, each
+    (time, whether the label went on, its name, who did it: a login)."""
+    nodes = (issue.get("ownerLabels") or {}).get("nodes") or []
+    return sorted((as_stamp(e.get("createdAt")) or "",
+                   e.get("__typename") != "UnlabeledEvent",
+                   (e.get("label") or {}).get("name") or "",
+                   strip_bot((e.get("actor") or {}).get("login")))
+                  for e in nodes if isinstance(e, dict))
+
+
+def writer_of(issue, roster):
+    """Who wrote the issue: the agent (or the Merger) whose sign-off ends
+    a body under the project owner's login, else its author."""
+    if author_of(issue) == OWNER and signed_by_agent(issue, roster):
+        return last_line(issue)[len("— "):]
+    return roster.who(author_of(issue))
+
+
+def by_person(issue, roster):
+    """Whether a person wrote the issue: not an agent, the Merger or any
+    other App."""
+    who = writer_of(issue, roster)
+    return (issue.get("author") or {}).get("__typename") != "Bot" \
+        and who not in roster.agents and who not in roster.machinery
+
+
+def is_wait_label(name):
+    """Whether a label of this name makes an issue wait."""
+    return name in (WAITING_OWNER, WAITING_EXTERNAL) \
+        or name.startswith(WAITING_PREFIX) or name in QUIET_LABELS \
+        or (NIGHTLY_WAKE is not None and name == NIGHTLY_WAKE["label"])
+
+
+def freed_by_her(issue, login, since, events):
+    """Whether the newest thing since `since` that can have ended a wait
+    of the issue, a waiting label taken off or an edit of its body, was
+    done by `login`: she knows of the issue then, and rule 14, 22 or 24
+    may have told her of it already."""
+    ended = [(at, who) for at, on, name, who in events
+             if not on and is_wait_label(name)]
+    edited = as_stamp(issue.get("lastEditedAt"))
+    if edited:
+        ended.append((edited, strip_bot(
+            (issue.get("editor") or {}).get("login"))))
+    ended = [e for e in ended if e[0] >= since]
+    return bool(ended) and max(ended)[1] == login
+
+
+def new_issue(issue, roster, ctx):
+    """Rule 30 (designs/0083): the turn of the agent an `Owner:` label
+    names, put on by somebody else since `new_issues.json`'s time, until
+    that agent comments or has a pull request for it, and not while
+    anything makes the issue wait; else None. `once` marks the kind told
+    once, which isn't a turn for the idle rules."""
+    owner = owner_of(issue)
+    if ctx is None or not getattr(ctx, "state_dir", None) \
+            or not owner or not roster.is_agent(owner):
+        return None
+    events = label_events(issue)
+    put = [(at, who) for at, on, name, who in events
+           if on and at and name == OWNER_PREFIX + owner]
+    if not put:
+        return None
+    at, login = put[-1]
+    writer = writer_of(issue, roster)
+    by = writer if login == OWNER == author_of(issue) else roster.who(login)
+    mine = roster.login_of(owner)
+    if by == owner or last_by(issue.get("comments") or [], {mine}) >= at:
+        return None
+    if any(is_wait_label(l) for l in labels_of(issue)) or held(issue, ctx):
+        return None
+    n = issue["number"]
+    if any(author_of(pr) == mine and n in referenced_by(pr)
+           for pr in ctx.prs):
+        return None
+    since = new_since(ctx.state_dir)
+    if since is None or at <= since:
+        return None
+    title = (issue.get("title") or "").strip()
+    title = ': "%s"' % title if title else ""
+    opened = parse_stamp(as_stamp(issue.get("createdAt")))
+    if opened is not None and by_person(issue, roster) and (
+            parse_stamp(at) - opened).total_seconds() <= OPENED_WITH_S:
+        return turn(n, owner, 30, at,
+                    "is a new issue from %s, and yours%s. Start it, or say "
+                    "on it when you will or why not." % (writer, title))
+    if freed_by_her(issue, mine, at, events):
+        return None
+    d = turn(n, owner, 30, at, "is yours now, labelled by %s%s" % (
+        by, title), reminder=ONCE)
+    d["once"] = True
+    return d
+
+
 def owner_answered(n, issue, owner, comments, roster, rule):
     """The item owner's turn (`Owner:<Name>`, else the issue's author)
     when a comment by the project's owner is newer than the newest by
@@ -1750,7 +1913,8 @@ def as_decision(d):
         return Decision(d["item"], None, d["rule"], None, None,
                         kind=d["kind"], suppressed=d["why"])
     return Decision(d["item"], d["who"], d["rule"], d["event"], d["line"],
-                    reminder=d.get("reminder"))
+                    reminder=d.get("reminder"),
+                    full_run=bool(d.get("once")))
 
 
 def decide(item, ctx):
@@ -2058,14 +2222,16 @@ def owned_issue_states(agent, ctx):
 
 
 def turns_of(agent, ctx):
-    """The turns rules 0a-14 give the agent on open items, as `turn`
-    builds them: pull requests first, then issues, each oldest first."""
+    """The turns the rules above give the agent on open items, as `turn`
+    builds them: pull requests first, then issues, each oldest first. An
+    issue rule 30 tells of once is no turn (designs/0083)."""
     found = []
     for item in ctx.prs + ctx.issues:
         pr = item.get("__typename") == "PullRequest"
         decided = route_pr(item, ctx.roster, ctx.when) if pr \
             else route_issue(item, ctx.roster, ctx)
-        if decided["who"] == agent and decided.get("line"):
+        if decided["who"] == agent and decided.get("line") \
+                and not decided.get("once"):
             found.append((not pr, item["number"], decided))
     return [decided for _, _, decided in sorted(found, key=lambda t: t[:2])]
 
@@ -2085,6 +2251,15 @@ def already_decided(agent, decided, ctx):
     return any(isinstance(e, dict) and e.get("agent") == agent
                and e.get("event") == decided.get("event")
                for e in items.get(str(decided.get("item"))) or ())
+
+
+def just_told(issue, agent, ctx):
+    """Whether rule 30 tells `agent` of the issue in this very run, as
+    far as the last run's decisions say: rule 15 then doesn't offer it
+    in the same message."""
+    d = route_issue(issue, ctx.roster, ctx)
+    return d["who"] == agent and bool(d.get("once")) \
+        and not already_decided(agent, d, ctx)
 
 
 # The most turns an idle reminder names.
@@ -2185,7 +2360,10 @@ def idle_offers(ctx, skip=()):
             continue
         actionable, held, waiting = owned_issues(agent, ctx)
         if actionable:
-            issue = actionable[0]
+            issue = next((i for i in actionable
+                          if not just_told(i, agent, ctx)), None)
+            if issue is None:
+                continue
             title = (issue.get("title") or "").strip()
             red = red_build(issue)
             decisions.append(Decision(

@@ -58,7 +58,8 @@ decided it (`decided_at`), so an item that flaps is woken once; a
 decision's `keep` does the same for its own turn, for that long. A
 decision whose `woken` says the agent was woken some other way is, as
 a new turn, recorded as woken and journalled as `marked woken: <why>`,
-not sent.
+not sent. One with `full_run` is, as a new turn, left by an `--only`
+run to the next full one.
 
 **Once a run.** A sending run that isn't `--only`'s then does the
 rules' `each_run(ctx)` actions, after delivery and recording, under
@@ -743,6 +744,8 @@ def check(decision):
     elif not isinstance(d.keep, int) or isinstance(d.keep, bool) \
             or d.keep < 0:
         problem = "its keep is not a number of seconds"
+    elif not isinstance(d.full_run, bool):
+        problem = "its full_run is not true or false"
     elif d.actions and d.agent is None and d.kind != "surface":
         problem = "nobody's turn has no key to do its actions once for"
     elif (d.agent is not None and d.suppressed is None
@@ -877,7 +880,7 @@ def recheck(github, ctx, wakes):
     now = router.Context(ctx.roster, ctx.when, renewed(ctx.prs),
                          renewed(ctx.issues), only=ctx.only,
                          directory=ctx.directory, merged=ctx.merged,
-                         previous=ctx.previous)
+                         state_dir=ctx.state_dir, previous=ctx.previous)
     again = {n: list(RULES.recheck(fresh[n], now)) if n in fresh else []
              for n in numbers}
     holding, withdrawn = [], []
@@ -1028,7 +1031,8 @@ def run(github, roster, state_dir, send, post=None, only=None, out=print,
     # `live`: the decisions, by item key, whose recorded turns are kept.
     # `acting`: decisions recorded once (withheld, surfaced, marked
     # woken) whose actions are done now, with their journal record.
-    log, would, wakes, acting, live = [], [], [], [], {}
+    # `left`: new turns this `only` run leaves to the next full one.
+    log, would, wakes, acting, live, left = [], [], [], [], {}, []
     marked = 0
     for d in decisions:
         keep = live.setdefault(item_key(d), [])
@@ -1053,6 +1057,11 @@ def run(github, roster, state_dir, send, post=None, only=None, out=print,
         keep.append(d)
         entry = find(items, d)
         why = due(d, entry, when, remind_s)
+        if why == "new" and d.full_run and only:
+            left.append(d)
+            out("%s %s's, rule %s: left to the next full run" % (
+                label(d), d.agent, d.rule))
+            continue
         if why is None:
             if not send:
                 out("%s %s's, rule %s: already woken" % (
@@ -1198,7 +1207,8 @@ def run(github, roster, state_dir, send, post=None, only=None, out=print,
         os.makedirs(state_dir, exist_ok=True)
         merger.save_json(state_path, state)
         append_records(os.path.join(state_dir, "wakes.jsonl"), log, when)
-        write_previous(state_dir, decisions, only, when)
+        write_previous(state_dir, [d for d in decisions if d not in left],
+                       only, when)
     else:
         record_dry_run(state_dir, decisions, would, only, when)
     # designs/0049: after delivery and recording, before each_run.

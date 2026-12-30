@@ -164,6 +164,21 @@ decision's own reminder policy, or after `relay.remind_seconds`
 (default 7200). A turn no run decides any more is forgotten, or kept
 for `router.forget_minutes` so an item that flaps is woken once.
 
+**A new issue.** With the default rules, an `Owner:<Name>` label wakes
+Name ([designs/0083](../designs/0083-a-new-issue-wakes-its-owner.md),
+rule 30), unless Name put it on, something makes the issue wait, or an
+open pull request of Name's is for it. There is no key for this.
+
+* An issue that a person opened with the label on is told at once, and
+  reminded until Name comments on it.
+* Any other, opened by an agent or an App or labelled later, is told
+  once, by the next run that isn't `--only`'s, so that many labelled
+  together come as one message.
+
+Only labels put on after the time in `new_issues.json` count. The
+first full run that sends writes it, so the first run with this rule
+tells nothing old. A label in `router.quiet_labels` silences an issue.
+
 **The message.** It starts `From: Router`, then `Your turn:` and one
 line per item. Notices and relooks follow under
 `For your information (not your turn):` and
@@ -201,6 +216,7 @@ for the next run:
 | `WOULD SEND to <session>:` | A dry run's message, printed in full. |
 | `#9 nobody's (rule 7: …)` | Nobody's turn, or a surface, and why. |
 | `#12 Reviewer's, rule 8: already woken` | A dry run: the turn was woken before. |
+| `… left to the next full run` | An `--only` run found a new turn that is told with others, such as an issue labelled just now. |
 | `… withheld, <name> is not an agent` | The turn falls to someone outside `agents`. |
 | `ACTION FAILED: <action>: <why>` | GitHub refused a label write or similar; the wake still goes out. |
 | `ROUTED 31 open, 3 turn(s) to wake` | The last line of a sending run, with counts of anything withdrawn, not sent or marked woken. |
@@ -238,7 +254,8 @@ unless `--state-dir` says otherwise:
 | `lock` | The sending runs' lock. |
 
 A rules module may keep files of its own there; the default rules keep
-`unreviewed.json` for `router.unreviewed`. The run's output goes to
+`new_issues.json` for new issues (above) and `unreviewed.json` for
+`router.unreviewed`. The run's output goes to
 standard output; from cron, `forge-cron-run` appends it to
 `~/cron-logs/forge-router.log`.
 
