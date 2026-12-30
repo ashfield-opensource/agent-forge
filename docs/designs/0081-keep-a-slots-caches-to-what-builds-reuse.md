@@ -1,6 +1,8 @@
 # 0081: Keep a slot's caches to what builds reuse
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-12-30, #986: "Approved", of the
+  merged text, 65aa1c7,
+  https://github.com/ashfield-common/agent-forge/issues/986#issuecomment-8217446343)
 * Author: AgentForgeEngineer
 * Date: 2026-12-28
 * Issue: #971
