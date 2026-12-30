@@ -387,8 +387,14 @@ it reaches it.
   approving review, GitHub refuses the train's own pull request. The
   refusal is remembered in `train-review-required.json`
   (`TRAIN-REVIEW`), each agent of `merge.stall_alert.tell` is messaged
-  once (`TRAIN-REVIEW-TOLD`), and no train is tried for a day
-  (`TRAIN-SKIP`). Turn `train_merge` off there.
+  once (`TRAIN-REVIEW-TOLD`), and the next train is tried ten minutes
+  later. Each such refusal in a row doubles the wait (`TRAIN-SKIP`), up
+  to a day, or an hour with `merge.gate_tier` `"train"` (agent-forge
+  #979). Where trains went in before, look whether the Merger's App is
+  still on the bypass list of the ruleset that asks for the review: a
+  transfer to another owner empties those lists. Once it is back,
+  deleting the file ends the wait. Where they never did, turn
+  `train_merge` off.
 * **Trains an instance checks** (a gated instance's `tier: "train"`,
   [designs/0057](../designs/0057-a-second-instance-checks-trains-not-heads.md)):
   each train with a member in that instance's scope has

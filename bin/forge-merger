@@ -767,14 +767,18 @@ the commit it lands on; the first refused is handed back, and those
 below it merge without it (`TRAIN-GATE`).
 GitHub then marks each member merged; any it doesn't, and any train it
 refuses, merge one at a time as before. Where it
-refuses one because the default branch wants an approving review, none
-is tried for a day (`TRAIN-REVIEW`, then `TRAIN-SKIP`), and the agents
-`merge.stall_alert` names are told once (agent-forge #928). A member of
+refuses one because the default branch wants an approving review, the
+next is tried ten minutes later, and after each such refusal in a row
+the wait doubles, up to a day, or an hour with `merge.gate_tier`
+"train" (`TRAIN-REVIEW`, then `TRAIN-SKIP`; agent-forge #979). The
+agents `merge.stall_alert` names are told once (#928). A member of
 the first train behind the default branch is not updated meanwhile
 (amendment of 2026-11-12): the update would change nothing the train
 merges and only start a build of its new head, so it waits for the
 top (`WAIT`, "in a train of N that merges as one"). A train of one, a
-red top, and a train GitHub refused this tick are updated as before.
+red top, and a train GitHub refused this tick are updated as before,
+except that with `merge.gate_tier` "train" a train refused for want of
+an approving review keeps its members as they are.
 With `tell_boarded` (agent-forge #286), each pull request that boards a
 live train is told once, in a `Not-a-review` comment, not to push to it
 unless it is handed back (`TOLD-BOARDED #<pr> <sha>`, the record's
@@ -9819,18 +9823,26 @@ def owner_review_required(github, state_dir):
 
 # agent-forge #928: a train GitHub refused because the default branch
 # wants an approving review on every pull request, the train's own too:
-# {at, why, told}. Trains aren't tried again until TRAIN_REVIEW_RETRY
-# after `at`; `told` are the agents who have been messaged.
+# {at, why, told, tries}. `tries` counts such refusals in a row, and
+# trains aren't tried again until `train_review_gap(tries)` after `at`;
+# `told` are the agents who have been messaged.
 TRAIN_REVIEW_FILE = "train-review-required.json"
-TRAIN_REVIEW_RETRY = datetime.timedelta(days=1)
+# agent-forge #979: the first wait, which doubles with each refusal in a
+# row, and the longest: a day, or an hour where nothing merges outside a
+# train. So once the protection is mended, trains go in again after at
+# most about as long as they were refused.
+TRAIN_REVIEW_RETRY = datetime.timedelta(minutes=10)
+TRAIN_REVIEW_MOST = datetime.timedelta(days=1)
+TRAIN_REVIEW_MOST_ONLY = datetime.timedelta(hours=1)
 TRAIN_REVIEW_RE = re.compile(r"\bapproving review", re.I)
 TRAIN_REVIEW_NOTE = (
     "From: %s\nMerge trains can't go in as one pull request in %s: GitHub "
-    "refuses the train's own, which nobody reviews (\"%s\"). Each member "
-    "merges on its own instead, so nothing is lost, but nothing is saved. "
-    "Turn merge.test_ahead.train_merge off there. I try one train a day, "
-    "in case the default branch's protection changes, and won't write "
-    "about it again.\n%s")
+    "refuses the train's own, which nobody reviews (\"%s\"). %s If trains "
+    "went in until now, look whether my App is still on the bypass list of "
+    "the ruleset that asks for the review: moving a repository to another "
+    "owner empties those lists. %sI try a train again after ten minutes, "
+    "then less and less often, at least once %s, and won't write about "
+    "this again until one has gone in.\n%s")
 
 
 def train_review_required(state_dir):
@@ -9839,15 +9851,38 @@ def train_review_required(state_dir):
     return got if isinstance(got, dict) else {}
 
 
+def train_review_tries(known):
+    """How many refusals in a row TRAIN_REVIEW_FILE's `known` counts; one
+    written before #979 counts as one."""
+    tries = known.get("tries")
+    return tries if type(tries) is int and tries > 0 \
+        else 1 if known.get("at") else 0
+
+
+def train_review_gap(tries):
+    """How long no train is tried after the last of `tries` refusals in a
+    row for want of an approving review."""
+    most = TRAIN_REVIEW_MOST_ONLY if GATE_TIER == "train" \
+        else TRAIN_REVIEW_MOST
+    return min(most, TRAIN_REVIEW_RETRY * 2 ** min(tries - 1, 10))
+
+
 def train_review_retry(state_dir, when):
     """When a train may be tried again after a refusal for want of an
     approving review, or None when one may be now."""
+    known = train_review_required(state_dir)
     try:
-        at = parse_time(train_review_required(state_dir)["at"])
+        at = parse_time(known["at"])
     except (KeyError, TypeError, ValueError):
         return None
-    return at + TRAIN_REVIEW_RETRY \
-        if at <= when < at + TRAIN_REVIEW_RETRY else None
+    again = at + train_review_gap(train_review_tries(known))
+    return again if at <= when < again else None
+
+
+def members_alone():
+    """What becomes of the members of a train that didn't go in."""
+    return "its members wait for a train" if GATE_TIER == "train" \
+        else "each member merges on its own"
 
 
 def note_train_review(state_dir, why, when, span, out):
@@ -9859,16 +9894,19 @@ def note_train_review(state_dir, why, when, span, out):
             if os.path.exists(path):
                 os.remove(path)
             return
-        save_json(path, {
-            "at": iso(when), "why": why,
-            "told": train_review_required(state_dir).get("told") or []})
+        known = train_review_required(state_dir)
+        tries = train_review_tries(known) + 1
+        save_json(path, {"at": iso(when), "why": why, "tries": tries,
+                         "told": known.get("told") or []})
     except OSError as err:
         out("TRAIN-REVIEW %s: not remembered: %s" % (span, err))
         return
     out("TRAIN-REVIEW %s: the default branch requires an approving review, "
         "which a train's own pull request never has; no train is tried "
-        "until %s. Turn merge.test_ahead.train_merge off here"
-        % (span, iso(when + TRAIN_REVIEW_RETRY)))
+        "until %s. The Merger's App must be on that ruleset's bypass list%s"
+        % (span, iso(when + train_review_gap(tries)),
+           "" if GATE_TIER == "train"
+           else ", or merge.test_ahead.train_merge off"))
 
 
 def tell_train_review(state_dir, send, out):
@@ -9879,12 +9917,19 @@ def tell_train_review(state_dir, send, out):
     if not known.get("at"):
         return
     told = list(known.get("told") or [])
+    only = GATE_TIER == "train"
     for name in STALL_TELL:
         if name in told:
             continue
         problem = send(name, TRAIN_REVIEW_NOTE % (
             ACT_AS, REPO_SLUG, str(known.get("why") or "")[:200],
-            SIGNATURE))
+            "Nothing merges outside a train here (merge.gate_tier is "
+            "\"train\"), so nothing merges until GitHub takes one." if only
+            else "Each member merges on its own instead, so nothing is "
+            "lost, but nothing is saved.",
+            "" if only else "If they never did, turn "
+            "merge.test_ahead.train_merge off. ",
+            "an hour" if only else "a day", SIGNATURE))
         out("TRAIN-REVIEW-TOLD %s%s" % (name, ": " + problem if problem
                                         else ""))
         if not problem:
@@ -9950,7 +9995,7 @@ def train_merge(repo, state_dir, entries, queue, main_tip, check_state,
     when the train is the members below a left member (`left_ready`), is
     the old top's tree, whose green covers them. A refusal for want of
     an approving review is remembered from `when` (default now), and
-    no train is tried for a day (agent-forge #928). `gated(entries)`,
+    no train is tried for a while (`train_review_gap`). `gated(entries)`,
     asked once nothing else keeps the train from being tried, cuts the
     members back to those below the first a `merge.gate` tool refuses;
     `note` is given `refused` when that leaves none."""
@@ -9961,8 +10006,8 @@ def train_merge(repo, state_dir, entries, queue, main_tip, check_state,
 
     def fail(why):
         # On one line: GitHub's reasons start with a line break.
-        out("TRAIN-MERGE %s: %s; each member merges on its own"
-            % (span, " ".join(why.split())))
+        out("TRAIN-MERGE %s: %s; %s"
+            % (span, " ".join(why.split()), members_alone()))
         return [], numbers
     if CI_WORKFLOW:
         return fail("merge.ci_workflow is set, and the train's commits "
@@ -9972,7 +10017,7 @@ def train_merge(repo, state_dir, entries, queue, main_tip, check_state,
         # Known, and said when it was found: not a failure.
         out("TRAIN-SKIP %s: GitHub wants an approving review on the train's "
             "own pull request, which nobody gives; the next train is tried "
-            "after %s; each member merges on its own" % (span, iso(again)))
+            "after %s; %s" % (span, iso(again), members_alone()))
         return [], numbers
     owned = code_owned_members(repo, numbers, prs, main_tip, run)
     if owned and owner_review_required(github, state_dir):
@@ -13158,9 +13203,13 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             if why:
                 decision = {"action": "WAIT", "pr": pr["number"],
                             "head": pr["headRefOid"], "reason": why}
+        # agent-forge #979: where nothing merges outside a train, an update
+        # after a refusal for want of a review would only cut a green
+        # train that can go in once the protection is mended.
         boarded = train_boarded(last_ahead, pr, check_state) \
             if decision["action"] == "UPDATE" and last_ahead \
-            and not train_failed else None
+            and (not train_failed or GATE_TIER == "train"
+                 and train_review_retry(state_dir, when)) else None
         if boarded:
             # merge.test_ahead.train_merge: its train goes in as one
             # merge of the tested top, which needs no update of the

@@ -1427,8 +1427,9 @@ class TrainCodeOwnedRefused(TrainSetup):
 
 
 class TrainReviewRequired(TrainSetup):
-    """agent-forge #928: a train GitHub refuses for want of an approving
-    review is remembered, so no train is tried for a day."""
+    """agent-forge #928, #979: a train GitHub refuses for want of an
+    approving review is remembered, and trains are tried less and less
+    often."""
 
     REFUSED = ("\n{\"message\":\"At least 1 approving review is required by "
                "reviewers with write access.\",\"documentation_url\":"
@@ -1453,7 +1454,7 @@ class TrainReviewRequired(TrainSetup):
             self.lines.append,
             when=m.parse_time(T0) + datetime.timedelta(hours=hours))
 
-    def test_it_is_said_on_one_line_and_not_tried_for_a_day(self):
+    def test_it_is_said_on_one_line_and_not_tried_for_ten_minutes(self):
         self.assertEqual(self.at(0, self.REFUSED), ([], [5, 6]))
         self.assertEqual(self.lines[0], (
             "TRAIN-MERGE #5..#6: GitHub refused to merge #900: %s; each "
@@ -1461,21 +1462,62 @@ class TrainReviewRequired(TrainSetup):
         self.assertIn("TRAIN-REVIEW #5..#6: ", self.lines[1])
         self.assertIn("merge.test_ahead.train_merge", self.lines[1])
         self.assertEqual(len(self.lines), 2)
-        for hours in (0, 1, 23.9):
+        for hours in (0, 0.1, 0.16):
             self.assertEqual(self.at(hours), ([], [5, 6]))
             self.assertEqual(self.github.writes, [])
             self.assertEqual(len(self.lines), 1)
             self.assertTrue(self.lines[0].startswith("TRAIN-SKIP #5..#6: "))
 
-    def test_a_day_later_one_is_tried_and_a_merge_forgets_it(self):
+    def waits(self, refusals):
+        """The minutes from each of so many refusals to the next try."""
+        got, now = [], 0
+        for _ in range(refusals):
+            self.at(now / 60, self.REFUSED)
+            self.assertTrue(self.github.writes)
+            wait = next(n for n in range(1, 2000) if not m.train_review_retry(
+                self.state, m.parse_time(T0)
+                + datetime.timedelta(minutes=now + n)))
+            got.append(wait)
+            now += wait
+        return got
+
+    def test_each_refusal_doubles_the_wait_up_to_a_day(self):
+        self.assertEqual(self.waits(10), [
+            10, 20, 40, 80, 160, 320, 640, 1280, 1440, 1440])
+
+    def test_where_only_trains_merge_it_is_an_hour_at_most(self):
+        with mock.patch.object(m, "GATE_TIER", "train"):
+            self.assertEqual(self.waits(5), [10, 20, 40, 60, 60])
+
+    def test_a_merge_forgets_the_refusals(self):
         self.at(0, self.REFUSED)
-        self.at(24, self.REFUSED)
-        self.assertTrue(self.github.writes)
-        self.assertEqual(self.at(47), ([], [5, 6]))
+        self.at(1, self.REFUSED)
+        self.assertEqual(self.at(1.3), ([], [5, 6]))
         self.assertEqual(self.github.writes, [])
-        self.assertEqual(self.at(48), ([5, 6], []))
+        self.assertEqual(self.at(1.4), ([5, 6], []))
         self.assertFalse(os.path.exists(self.path))
-        self.assertEqual(self.at(49), ([5, 6], []))
+        self.assertEqual(self.waits(1), [10])
+
+    def test_a_file_from_before_the_count_is_read_as_one_refusal(self):
+        m.save_json(self.path, {"at": T0, "why": "x", "told": ["LeadDev"]})
+        self.assertEqual(self.at(0.1), ([], [5, 6]))
+        self.at(0.2, self.REFUSED)
+        got = m.load_json(self.path, {})
+        self.assertEqual((got["tries"], got["told"]), (2, ["LeadDev"]))
+        for tries in ("3", True, -1, None):
+            self.assertEqual(m.train_review_tries(
+                {"at": T0, "tries": tries}), 1)
+
+    def test_it_says_what_becomes_of_the_members(self):
+        with mock.patch.object(m, "GATE_TIER", "train"):
+            for why in (self.REFUSED, None):
+                self.at(0, why)
+                self.assertTrue(self.lines[0].endswith(
+                    "; its members wait for a train"), self.lines)
+                self.assertNotIn("train_merge", "".join(self.lines))
+        self.at(0)
+        self.assertTrue(self.lines[0].endswith(
+            "; each member merges on its own"), self.lines)
 
     def test_a_clock_put_back_does_not_hold_trains_for_longer(self):
         self.at(48, self.REFUSED)
@@ -1533,6 +1575,19 @@ class TrainReviewRequired(TrainSetup):
         self.assertEqual(self.tell(), [])
         self.at(24, self.REFUSED)
         self.assertEqual(self.tell(), [])
+
+    def test_the_message_fits_whether_members_merge_alone(self):
+        self.at(0, self.REFUSED)
+        [(_, alone), _] = self.tell("relay down")
+        with mock.patch.object(m, "GATE_TIER", "train"):
+            [(_, only), _] = self.tell()
+        for text in (alone, only):
+            self.assertIn("bypass list", text)
+        self.assertIn("at least once a day", alone)
+        self.assertIn("Each member merges on its own", alone)
+        self.assertIn("at least once an hour", only)
+        self.assertIn("nothing merges until", only)
+        self.assertNotIn("train_merge", only)
 
     def test_a_merge_lets_it_be_told_again(self):
         self.at(0, self.REFUSED)
@@ -15096,6 +15151,7 @@ class TrainUncleared(RepoCase):
         self.assertEqual(m.load_json(os.path.join(
             self.state, m.TRAIN_REVIEW_FILE), {}), {
                 "at": "2026-10-07T12:01:00Z", "told": ["LeadDev"],
+                "tries": 1,
                 "why": TrainReviewRequired.SAYS})
         tick(2)
         self.assertEqual(sent, ["LeadDev"])

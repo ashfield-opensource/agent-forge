@@ -202,6 +202,31 @@ class TickTrains(RepoCase):
         self.assertTrue(any(line.startswith("TRAIN-MERGE #5..#5")
                             for line in lines), lines)
 
+    def test_a_train_refused_for_a_review_goes_in_once_it_is_taken(self):
+        # agent-forge #979: its member, behind the default branch, isn't
+        # updated meanwhile, which would cut the green train.
+        self.advance_main("later.txt", "later\n")
+        self.quick_tick([self.item()])
+        [entry] = self.entries()
+
+        def tick(minutes, why):
+            return self.quick_tick(
+                [self.item()], minutes=minutes, check_state={"results": {
+                    entry["sha"]: {"tree": entry["tree"], "ok": True}}},
+                refuse=lambda method, path: why
+                if path.endswith("/merge") else None,
+                extra={SLUG + "/pulls/5": {"merged": True}})
+        for minutes in (1, 2):
+            record, _ = tick(minutes, base.TrainReviewRequired.SAYS)
+            self.assertEqual([(d["action"], d["reason"])
+                              for d in record["decisions"]],
+                             [("WAIT", m.TRAIN_WAIT_REASON % 1)])
+            self.assertEqual([e["sha"] for e in self.entries()],
+                             [entry["sha"]])
+        record, _ = tick(11, None)
+        self.assertEqual([(d["action"], d.get("train"))
+                          for d in record["decisions"]], [("MERGE", True)])
+
     def test_without_a_quick_green_nothing_is_predicted(self):
         record, _ = self.tick([self.item()], conclusions=(), live=True,
                               run=self.run_git)
