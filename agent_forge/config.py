@@ -223,6 +223,8 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "tracer": str, "cpu_weight": int, "cpu_quota": (int, str, type(None)),
           "fast_lane": dict,
           "merge_default": bool, "cache_limit": str,
+          "cache_replaced": bool, "cache_min_free": str,
+          "cache_fault_days": int,
           "cache_prune_minutes": int, "results_max": str,
           "reuse": dict,
           "fresh": dict, "first_authors": list, "max_wait_minutes": int,
@@ -250,6 +252,7 @@ PUBLISH_RESULTS = {"files": list, "max_bytes": str, "file_max_bytes": str}
 HELPERS = {"lease_minutes": int, "renew_minutes": int, "toolchain": list,
            "hosts": dict}
 HELPER_HOST = {"slots": int, "caches": dict, "cache_limit": str,
+               "cache_min_free": str,
                "memory_max": (str, type(None)), "drain": bool}
 DEFAULT_LEASE_MINUTES = 20
 DEFAULT_RENEW_MINUTES = 8
@@ -367,7 +370,8 @@ def cache_fault_crash_problems(block, where):
 INSTANCE_OWN = ("host", "context", "steps", "poster")
 INSTANCE_INHERITED = ("slots", "memory_max", "cpu_weight", "cpu_quota",
                       "step_timeout_minutes", "caches", "cache_limit",
-                      "cache_prune_minutes", "results_max",
+                      "cache_replaced", "cache_min_free",
+                      "cache_fault_days", "cache_prune_minutes", "results_max",
                       "keep_ignored", "drop_env", "merge_default",
                       "red_comment", "max_wait_minutes", "host_fault_text",
                       "cache_fault_text", "cache_fault_crash",
@@ -1594,7 +1598,7 @@ def _check_checks(checks, data, problems, where="checks"):
         if key in checks and not _is(checks[key], kinds):
             problems.append("%s.%s must be %s" % (where, key, _type_name(kinds)))
     for key in ("slots", "step_timeout_minutes", "depends_minutes",
-                "max_wait_minutes", "scoped_minutes"):
+                "max_wait_minutes", "scoped_minutes", "cache_fault_days"):
         if _is(checks.get(key), int) and checks[key] < 1:
             problems.append("%s.%s must be at least 1" % (where, key))
     if _is(checks.get("cpu_weight"), int) \
@@ -1736,10 +1740,11 @@ def _check_checks(checks, data, problems, where="checks"):
             if not isinstance(name, str) or name not in agents:
                 problems.append("%s.first_authors: %r is not an agent"
                                 % (where, name))
-    if isinstance(checks.get("cache_limit"), str) \
-            and not SIZE_RE.match(checks["cache_limit"]):
-        problems.append("%s.cache_limit must be a size such as 40G "
-                        "(K, M, G or T)" % where)
+    for key in ("cache_limit", "cache_min_free"):
+        if isinstance(checks.get(key), str) \
+                and not SIZE_RE.match(checks[key]):
+            problems.append("%s.%s must be a size such as 40G "
+                            "(K, M, G or T)" % (where, key))
     if isinstance(checks.get("results_max"), str) \
             and not SIZE_RE.match(checks["results_max"]):
         problems.append("%s.results_max must be a size such as 64M "

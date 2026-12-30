@@ -467,9 +467,9 @@ elsewhere, held, a prediction or the default branch's) to
 `refs/forge/check/<home>` as `queue.json`, a parentless commit moved
 with `force`, when it changes and every half lease
 (`QUEUE-PUBLISHED`, or `QUEUE-PENDING`). A helper (`become_helper`)
-takes its block's slots, caches, cache_limit and memory_max, names
-itself in its descriptions, and does no predictions, default-branch,
-warm or fast-lane runs, no depends records or reuse, and no labels or
+takes its block's slots, caches, cache_limit, cache_min_free and
+memory_max, names itself in its descriptions, and does no predictions,
+default-branch, warm or fast-lane runs, no depends records or reuse, and no labels or
 issues. Its tick (`helper_tick`) stops runs of heads gone, renews its
 claims, writes its records (`publish_records`: verdicts newer than
 KEEP with `host`, `toolchain` and failed steps' `tails`, and the heads
@@ -877,7 +877,12 @@ as `CACHE-PRUNED`; a failure to prune is logged and changes nothing
 else. A slot pruned less than `checks.cache_prune_minutes` ago (60),
 whose prune left its caches at most three quarters of the limit, skips
 it: the walk takes minutes in a large workspace. Without it, nothing
-is pruned.
+is pruned but what these name (designs/0081, agent_forge/caches.py):
+`checks.cache_replaced`, after every run, the older builds of each test
+program it built anew (`CACHE-REPLACED`); `checks.cache_min_free`,
+before a run's first step, whatever makes that much room on the caches'
+disk, in a fixed order (`CACHE-ROOM`); `checks.cache_fault_days`, older
+evidence of cache faults (`CACHE-EVIDENCE`).
 
 **With `checks.warm`, an idle slot catches up with the default
 branch.** When no head waits to start, and more than one slot is free,
@@ -1102,7 +1107,7 @@ import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from agent_forge import (ahead as ahead_tries, cargo,  # noqa: E402
+from agent_forge import (ahead as ahead_tries, caches, cargo,  # noqa: E402
                          check_refs,
                          claims as claiming,
                          config, github, locks, markers, nightly,
@@ -1202,6 +1207,15 @@ VERSION_TIMEOUT_S = 60
 # checks.cache_limit: the most a slot's caches may hold, in bytes, after
 # a run prunes them (`prune_caches`); None: never pruned.
 CACHE_LIMIT = None
+# designs/0081. checks.cache_replaced: after every run, the older builds
+# of each test program the run built anew go (`drop_replaced`).
+# checks.cache_min_free: the bytes that must be free on the caches' disk
+# before a run's first step, or the slot makes room (`make_room`); None:
+# not looked at. checks.cache_fault_days: evidence of cache faults older
+# than this goes (`drop_evidence`); None: only the newest are kept.
+CACHE_REPLACED = False
+CACHE_MIN_FREE = None
+CACHE_FAULT_DAYS = None
 # checks.cache_prune_minutes: a slot whose last prune was less than this
 # long ago, and left its caches at most CACHE_ROOMY of the limit, skips
 # the next. A prune walks every file in the caches, minutes for a large
@@ -1740,7 +1754,7 @@ def configure(project, instance=None):
     global SUSPECTS_OWN_FIRST
     global TEST_AHEAD, SPARE_ONLY, STOP_SPENT, LATER_FIRST, TRAIN_SLOTS, RETRY_RED, STOP_ON_RED, MATCH_MAX_AGE, DEPENDS, DEPENDS_WAIT, TRACER, ALWAYS
     global FAST_LANE_S, MERGE_DEFAULT, CACHE_LIMIT, WARM_PATHS, WARM_EVERY
-    global CACHE_PRUNE_EVERY
+    global CACHE_PRUNE_EVERY, CACHE_REPLACED, CACHE_MIN_FREE, CACHE_FAULT_DAYS
     global RESULTS_MAX, PUBLISH_RESULTS
     global REUSE_AGE, VERSIONS, STEP_ENTRIES, NO_BASE, FRESH_WAIT
     global TRACE_MATCHED_MAIN, CHAIN_WRITES_ONLY, DIRS_BY_NAMES, OUTPUTS
@@ -1970,6 +1984,10 @@ def configure(project, instance=None):
     DROP_PREFIXES = tuple(d[:-1] for d in drop if d.endswith("*"))
     CACHE_LIMIT = size_bytes(checks["cache_limit"]) \
         if "cache_limit" in checks else None
+    CACHE_REPLACED = checks.get("cache_replaced", False)
+    CACHE_MIN_FREE = size_bytes(checks["cache_min_free"]) \
+        if "cache_min_free" in checks else None
+    CACHE_FAULT_DAYS = checks.get("cache_fault_days")
     CACHE_PRUNE_EVERY = datetime.timedelta(minutes=checks.get(
         "cache_prune_minutes", DEFAULT_CACHE_PRUNE_MINUTES))
     RESULTS_MAX = size_bytes(checks["results_max"]) \
@@ -5478,7 +5496,7 @@ def become_helper(name):
     labels or issues. It runs heads from the home host's queue only. In
     an instance (designs/0066, amendment of 2026-12-06), the block's
     `lock` is this host's own, over the instance's."""
-    global HELPER, HOST, SLOTS, CACHES, CACHE_LIMIT, MEMORY_MAX
+    global HELPER, HOST, SLOTS, CACHES, CACHE_LIMIT, CACHE_MIN_FREE, MEMORY_MAX
     global TEST_AHEAD, MERGER_FIRST, DEPENDS, MAIN_EVERY, MAIN_NEWEST
     global WARM_PATHS, FAST_LANE_S, STEP_ALERT, MAIN_RED_ISSUE, RERUN_LABEL
     global FLAKE_ISSUE, REUSE_AGE, FRESH_WAIT, MERGER_CPU_WEIGHT
@@ -5492,6 +5510,8 @@ def become_helper(name):
     CACHES = dict(block.get("caches", CACHES))
     if "cache_limit" in block:
         CACHE_LIMIT = size_bytes(block["cache_limit"])
+    if "cache_min_free" in block:
+        CACHE_MIN_FREE = size_bytes(block["cache_min_free"])
     MEMORY_MAX = block.get("memory_max", MEMORY_MAX)
     TEST_AHEAD = MERGER_FIRST = DEPENDS = MAIN_EVERY = MAIN_NEWEST = False
     RETRY_RED = STOP_SPENT = SUSPECTS_OWN_FIRST = False
@@ -8219,7 +8239,7 @@ def quarantine_sessions(state_dir, slot, crates, label, when, paths=(),
     how many sessions moved (None and 0 when none did). A move is a
     rename: a session that can't be renamed there (another filesystem)
     stays, for clear_incremental. Only the newest CACHE_FAULT_KEEP
-    quarantines are kept.
+    quarantines are kept, unless checks.cache_fault_days says how long.
 
     `paths` (checks.cache_fault_keep, agent-forge #814) are globs, each
     relative to a cache of the slot's, naming `incremental` directories
@@ -8234,8 +8254,18 @@ def quarantine_sessions(state_dir, slot, crates, label, when, paths=(),
     directory is returned when only they were kept."""
     if not crates and not paths and not files:
         return None, 0
-    roots = slot_cache_roots(state_dir, slot)
     base = os.path.join(state_dir, "cache-fault")
+    # designs/0081: no other slot deletes it while it is being filled.
+    with caches.evidence_lock(base):
+        return fill_quarantine(state_dir, slot, crates, label, when, paths,
+                               kept, files, base)
+
+
+def fill_quarantine(state_dir, slot, crates, label, when, paths, kept, files,
+                    base):
+    """`quarantine_sessions`, in its directory `base`, whose lock is
+    held."""
+    roots = slot_cache_roots(state_dir, slot)
     dest = os.path.join(base, "%s-%s" % (when.strftime("%Y%m%dT%H%M%SZ"),
                                          label))
     copied = sum(copied_files(root, files, dest) for root in roots)
@@ -8275,6 +8305,8 @@ def quarantine_sessions(state_dir, slot, crates, label, when, paths=(),
                         and not os.path.islink(os.path.join(base, d)))
     except OSError:
         faults = []
+    if CACHE_FAULT_DAYS is not None:
+        faults = []     # they go by age (`drop_evidence`)
     for old in faults[:-CACHE_FAULT_KEEP]:
         shutil.rmtree(os.path.join(base, old), ignore_errors=True)
     return (dest if moved or copied else None), moved
@@ -10554,6 +10586,7 @@ def prune_caches(roots, limit, now, main_since=None, main_until=None):
         return main_since is not None and main_since <= mtime <= main_until
 
     def remove(path, size, kind):
+        size = caches.freed_by(path)
         try:
             os.unlink(path)
         except OSError:
@@ -10561,10 +10594,10 @@ def prune_caches(roots, limit, now, main_since=None, main_until=None):
         gone[kind] += 1
         gone["freed"] += size
 
-    # The total is taken in the same walk, after each directory's own
+    # A file with several names counts once (designs/0081). The total is taken in the same walk, after each directory's own
     # pruning, one lstat a file: a second walk to sum the caches cost
     # minutes in a large workspace (millions of files).
-    total = 0
+    sizes = caches.Sizes()
     for root in roots:
         for top, dirs, files in os.walk(root):
             name = os.path.basename(top)
@@ -10588,33 +10621,33 @@ def prune_caches(roots, limit, now, main_since=None, main_until=None):
                 for unit in units:
                     gone["entries"] = max(gone["entries"], prune_unit(
                         unit, stale, mains, remove, gone))
-                total += sum(st.st_size for _, st in files_under(package))
+                for _, st in files_under(package):
+                    sizes.add(st)
             for entry in files:
                 try:
                     st = os.lstat(os.path.join(top, entry))
                 except OSError:
                     continue  # pruned just now, or gone meanwhile
                 if not stat.S_ISLNK(st.st_mode):
-                    total += st.st_size
+                    sizes.add(st)
     if limit is not None:
         for units, keep in ((lambda: incremental_sessions(roots), limit),
                             (lambda: top_directories(roots),
                              limit * CACHE_CEILING)):
-            if total <= keep:
+            if sizes.total <= keep:
                 break
             for path in sorted(units(), key=newest_mtime):
-                if total <= keep:
+                if sizes.total <= keep:
                     break
-                size = sum(st.st_size for _, st in files_under(path))
+                held = sizes.holding(st for _, st in files_under(path))
                 try:
                     shutil.rmtree(path)
                 except OSError:
                     continue
                 gone["units"] += 1
-                gone["freed"] += size
-                total -= size
-        gone["over"] = max(0, total - limit)
-    gone["left"] = total
+                gone["freed"] += sizes.remove(held)
+        gone["over"] = max(0, sizes.total - limit)
+    gone["left"] = sizes.total
     return gone
 
 
@@ -10858,6 +10891,82 @@ def prune_slot_caches(state_dir, slot, out=print, clock=time.time):
             % (slot_label(slot), gone["over"], CACHE_LIMIT, CACHE_CEILING),
             now_utc(), out)
     return gone
+
+
+def drop_replaced(state_dir, slot, started, out=print):
+    """checks.cache_replaced (designs/0081): after a run that began to
+    build at `started` (epoch seconds), delete the older builds of each
+    test program it built anew, logged CACHE-REPLACED. Never raises."""
+    if not CACHE_REPLACED:
+        return
+    try:
+        count, freed = caches.drop_replaced(
+            slot_cache_roots(state_dir, slot), started)
+    except Exception as err:
+        log(state_dir, "CACHE-REPLACED-FAILED %s: %s: %s"
+            % (slot_label(slot), type(err).__name__, err), now_utc(), out)
+        return
+    if count:
+        log(state_dir, "CACHE-REPLACED %s: %d test programs a newer build "
+            "replaced; freed %d bytes" % (slot_label(slot), count, freed),
+            now_utc(), out)
+
+
+def drop_evidence(state_dir, out=print):
+    """checks.cache_fault_days (designs/0081): delete older evidence of
+    cache faults, logged CACHE-EVIDENCE. Never raises."""
+    if CACHE_FAULT_DAYS is None:
+        return
+    try:
+        count = caches.drop_evidence(os.path.join(state_dir, "cache-fault"),
+                                     now_utc(), CACHE_FAULT_DAYS)
+    except Exception as err:
+        log(state_dir, "CACHE-EVIDENCE-FAILED: %s: %s"
+            % (type(err).__name__, err), now_utc(), out)
+        return
+    if count:
+        log(state_dir, "CACHE-EVIDENCE: %d cache faults' evidence older "
+            "than %d days deleted" % (count, CACHE_FAULT_DAYS), now_utc(), out)
+
+
+def make_room(state_dir, slot, out=print, free=caches.free_bytes):
+    """checks.cache_min_free (designs/0081): before a run's first step,
+    delete from the slot's caches until that much is free on their disk,
+    logged CACHE-ROOM. One slot of this user's at a time on a host, which
+    measures again once it is its turn: slots that start together would
+    each make the room that one of them has to. Never raises."""
+    if CACHE_MIN_FREE is None:
+        return
+    try:
+        disks = {}
+        for root in slot_cache_roots(state_dir, slot):
+            disks.setdefault(os.stat(root).st_dev, []).append(root)
+        for roots in disks.values():
+            caches.clear_aside(roots)
+            if free(roots[0]) >= CACHE_MIN_FREE:
+                continue
+            with locks.locked(os.path.join(locks.root_dir(),
+                                           "cache-room.lock")):
+                gone = caches.make_room(
+                    roots, CACHE_MIN_FREE,
+                    os.path.join(state_dir, "cache-fault"), now_utc(),
+                    incremental_sessions, free)
+            what = ["%d %s" % (gone[k], said) for k, said in (
+                ("programs", "test programs"),
+                ("evidence", "cache faults' evidence"),
+                ("incremental", "incremental directories"),
+                ("profiles", "whole profiles")) if gone[k]]
+            short = gone["free"] < CACHE_MIN_FREE
+            if what or short:
+                log(state_dir, "CACHE-ROOM %s: deleted %s; %d bytes free of "
+                    "the %d wanted%s" % (
+                        slot_label(slot), ", ".join(what) or "nothing",
+                        gone["free"], CACHE_MIN_FREE,
+                        "; the run goes on" if short else ""),
+                    now_utc(), out)
+    except Exception as err:
+        log(state_dir, "CACHE-ROOM-FAILED %s: %s: %s"
+            % (slot_label(slot), type(err).__name__, err), now_utc(), out)
 
 
 def prune_results(state_dir, state, when):
@@ -12138,6 +12247,7 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
     started = clock()
     # The wall clock, which the caches' mtimes are read against.
     begun = time.time()
+    built = False   # whether it got as far as its steps
     held = try_lock(lock_path(state_dir, slot),
                     "#%d %s %s pid=%d%s%s" % (pr, sha, iso(started),
                                               os.getpid(),
@@ -12516,6 +12626,8 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                     "again later" % (" AHEAD" if ahead else "", name,
                                      sha[:10], why), now_utc(), out)
                 return 2
+        make_room(state_dir, slot, out)
+        built = True
         phases.mark("setup")
         # How many incremental directories a stale cache cost, once it
         # has been cleared for this head (checks.cache_fault_text).
@@ -12989,6 +13101,9 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                 out("CLEAR-RUNNING-FAILED %s: %s" % (sha[:10], err))
         # Under the slot's lock, so no run in it is building meanwhile.
         marks = [time.monotonic()]
+        if built:
+            drop_replaced(state_dir, slot, begun, out)
+            drop_evidence(state_dir, out)
         prune_slot_caches(state_dir, slot, out)
         marks.append(time.monotonic())
         release_host_lock(host_lock)

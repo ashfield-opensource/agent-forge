@@ -237,6 +237,41 @@ notice what is missing from its output, and so does one that can't be
 told for certain. Caches that hold both layouts are pruned by both
 rules.
 
+A file with two names, such as an object file that both `deps` and an
+incremental directory hold, counts once towards `cache_limit`, and
+deleting one of its names takes nothing off the total.
+
+**What no build reuses** (designs/0081). Each change of a test program's
+inputs gives it a new hash and so a new file; the old one is never run
+again. With `cache_replaced`, a run that built a test program anew
+deletes the builds of the same test that were there before it began,
+with their split debug info, the default branch's too. Two files are
+the same test when their directory (from cargo 1.100 on, their
+package's), their name before the hash and the first source file in
+their `.d` agree. What one run built stays together, so a test built
+with two feature sets keeps both. A program without a readable `.d`,
+with a second name, or that is a link stays. Cargo builds one that is
+missing again, alone. This reads only the directories programs are in,
+so it is done after every run, whatever `cache_prune_minutes` says.
+
+**Room on the disk.** With `cache_min_free`, a run that finds less than
+that free on its caches' disk makes room before its first step, and
+stops as soon as there is enough:
+
+1. the slot's test programs, oldest first, the default branch's too;
+2. evidence of cache faults, oldest first, none begun less than a day
+   ago;
+3. directories directly in an `incremental` directory, oldest first;
+4. whole directories directly in a cache, oldest first: a cold build.
+
+One slot at a time does this on a host, for all of one user's projects,
+and each measures again when its turn comes. A directory is renamed
+before it is deleted, so a run that is killed leaves no half of one to
+build on; the next run clears the rest. When all of it isn't enough,
+the run goes on and the log says how much is missing. `CACHE-REPLACED`,
+`CACHE-ROOM` and `CACHE-EVIDENCE` in the log say what went. A failure
+in any of this is logged and never changes a verdict.
+
 A prune walks every file in the slot's caches, and the slot waits for
 it: on one project, 7 million files, about two and a half minutes after
 every run, nearly a fifth of the check's time. So a slot whose last
@@ -1783,6 +1818,9 @@ state directory, records each agent's lists told and today's count.
 | `caches` | none | `{variable: directory name}`: each slot's own build cache, kept in the state directory, such as `{"CARGO_TARGET_DIR": "cargo-target"}`. |
 | `cache_limit` | none | The most a slot's `caches` may hold after a run, as a size such as `40G` (`K`, `M`, `G` or `T`); with it each run prunes its slot's caches (see below). Without it nothing is pruned. |
 | `cache_prune_minutes` | 60 | With `cache_limit`: a slot whose last prune was less than this many minutes ago, and left its caches at most three quarters of `cache_limit`, skips the prune after a run (see below). `0` prunes after every run. |
+| `cache_replaced` | `false` | After every run, delete the older builds of each test program that the run built anew (see below). Works without `cache_limit`. |
+| `cache_min_free` | none | The space that must be free on the disk of a slot's `caches` before a run's first step, as a size such as `200G`. While less is, the slot deletes from its own caches, and old evidence of cache faults, until it is (see below). Works without `cache_limit`. A block in `helpers.hosts` can set its own. |
+| `cache_fault_days` | none | Evidence of cache faults older than this many days goes after a run (at least 1). Without it, only the newest three are kept, however old. |
 | `warm` | none: off | `{"paths": [glob, ...], "minutes": 60}`: an idle slot whose caches were built at an older default-branch head, before changes to these paths, builds the head again (see "Warming a slot's caches"). `paths` is required. |
 | `slots` | `2` | Checks run at once (`$FORGE_PR_CHECK_SLOTS` overrides). |
 | `memory_max` | `16G` | Each step's memory limit, in systemd's syntax, or `off`; `null` starts no scope and says nothing (`$FORGE_PR_CHECK_MEMORY_MAX` overrides). |
@@ -1990,7 +2028,7 @@ own, for its queue (see below).
 | `lease_minutes` | `20` | How long a claim on a head lasts, by GitHub's clock, unless renewed. Must be more than `renew_minutes`. |
 | `renew_minutes` | `8` | How old a running head's newest claim may get before it is posted again. |
 | `toolchain` | none | Commands whose output is hashed into a toolchain digest, which every verdict records (`toolchain`). A verdict recorded on another host is taken for a match only when its step digest and toolchain digest are this host's. Without it, only this host's verdicts count, as before. The commands run in the cron checkout, so a toolchain file there counts; one that fails gives no digest, and nothing from another host is taken. |
-| `hosts` | none | `{hostname: block}`: the helper hosts, by the name `socket.gethostname()` gives there. A block may set `slots`, `caches`, `cache_limit` and `memory_max`, as `checks` does, and `drain`; a key it leaves out comes from `checks`. Steps, context and poster always come from `checks`. A helper can't be the home host. |
+| `hosts` | none | `{hostname: block}`: the helper hosts, by the name `socket.gethostname()` gives there. A block may set `slots`, `caches`, `cache_limit`, `cache_min_free` and `memory_max`, as `checks` does, and `drain`; a key it leaves out comes from `checks`. Steps, context and poster always come from `checks`. A helper can't be the home host. |
 | `drain` | `false` | In a helper's block: it makes no new claims, and its running heads finish and post. |
 | `lock` | none | In a helper's block in an instance's `helpers` only: the helper's own host lock, as an instance's `lock` (below), over the instance's. |
 
@@ -2019,7 +2057,7 @@ platform. Without an instance, `forge-pr-check` runs as before.
 | Keys | Where they come from |
 | --- | --- |
 | `host`, `context`, `steps`, `poster` | The block. `context` and `steps` are required. `host` falls back to the top-level `host`, and `poster` to `checks.poster`. |
-| `slots`, `memory_max`, `cpu_weight`, `cpu_quota`, `step_timeout_minutes`, `caches`, `cache_limit`, `cache_prune_minutes`, `results_max`, `keep_ignored`, `drop_env`, `merge_default`, `red_comment`, `max_wait_minutes`, `host_fault_text`, `cache_fault_text`, `cache_fault_crash`, `cache_fault_keep`, `step_alert`, `cpu_share`, `side_by_side`, `warm`, `approved_first`, `write_refused_alert` | The block, else `checks`, else the default. |
+| `slots`, `memory_max`, `cpu_weight`, `cpu_quota`, `step_timeout_minutes`, `caches`, `cache_limit`, `cache_replaced`, `cache_min_free`, `cache_fault_days`, `cache_prune_minutes`, `results_max`, `keep_ignored`, `drop_env`, `merge_default`, `red_comment`, `max_wait_minutes`, `host_fault_text`, `cache_fault_text`, `cache_fault_crash`, `cache_fault_keep`, `step_alert`, `cpu_share`, `side_by_side`, `warm`, `approved_first`, `write_refused_alert` | The block, else `checks`, else the default. |
 | `depends`, `tracer`, `depends_minutes`, `fast_lane`, `reuse`, `fresh`, `main` | The block only, else the default: they describe the first host's tracer. |
 | `helpers` | The block only, never inherited from `checks`: helper hosts that share this instance's queue (see [`checks.helpers`](#checkshelpers)). |
 | `publish_results` | The block only, never inherited from `checks`: an instance's steps differ, so its globs would too. The instance's refs are `refs/forge/results/<instance>/<pr>`. |

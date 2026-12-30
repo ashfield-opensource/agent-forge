@@ -271,7 +271,11 @@ less `keep_ignored`), merged with the default branch's tip under
   first parent
   ([A merge-only head](../config.md#a-merge-only-head)).
 * With `cache_limit`, the slot's caches are pruned as the run ends
-  (`CACHE-PRUNED`, `CACHE-OVER-LIMIT`).
+  (`CACHE-PRUNED`, `CACHE-OVER-LIMIT`). With `cache_replaced`, the test
+  programs it replaced go first (`CACHE-REPLACED`), and with
+  `cache_fault_days` old evidence of cache faults (`CACHE-EVIDENCE`).
+  With `cache_min_free`, a run makes room on the caches' disk before its
+  first step (`CACHE-ROOM`).
 
 The verdict is recorded in `state.json`, logged in `verdicts.log` as
 `VERDICT #N <sha>: green` or `red(<steps>)`, with `merge-only from
@@ -501,9 +505,9 @@ the ref moved with `force`. It writes when the list changes, and at
 least every half lease (`QUEUE-PUBLISHED`; `QUEUE-PENDING` when
 GitHub refuses it).
 
-**A helper** runs with its block's `slots`, `caches`, `cache_limit`
-and `memory_max` over `checks`', names itself in what it posts
-(`green on <helper> ...`), and does none of the home host's own work:
+**A helper** runs with its block's `slots`, `caches`, `cache_limit`,
+`cache_min_free` and `memory_max` over `checks`', names itself in what
+it posts (`green on <helper> ...`), and does none of the home host's own work:
 no predictions, no default-branch or warm runs, no fast lane, no
 `depends` records or `reuse`, no labels and no issues. Each tick it
 stops runs of heads no open pull request has (`SUPERSEDED`), renews
