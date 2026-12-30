@@ -41,7 +41,7 @@ starts with `_` is a comment, at any level.
 | --- | --- | --- |
 | `project` | yes | A short name, lower case letters, digits and hyphens. It names the state directory. |
 | `repo` | yes | `owner/name` on GitHub. |
-| `owner` | yes | The human's GitHub login: who approves designs and decisions. |
+| `owner` | yes | The human's GitHub login: who approves designs and decisions. The owner's approving review alone doesn't merge a pull request: the Merger wants one by an agent of `kind` `reviewer`. |
 | `agents` | yes | Each agent, by name; see below. |
 | `default_branch` | no | Default `main`. |
 | `host` | no | The host the build check runs on, as statuses name it. |

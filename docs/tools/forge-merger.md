@@ -130,7 +130,10 @@ A pull request is a candidate when all of these hold:
   label;
 * it has an `APPROVED` review by the App of an agent of `kind`
   `reviewer` that did not open it. Any reviewer's approval counts,
-  whatever the area;
+  whatever the area. **Nobody else's does, the project owner's
+  included**: a pull request that only the owner has approved waits
+  until a reviewer approves it too. The log then says once per head
+  and login `NOT-AN-APPROVER #N <head>: approved by <login>, ...`;
 * **nobody has spoken since the approval**: no comment or review after
   it, except one with `Not-a-review` in its text, one by the Merger's
   own App, one by the author, or another approval.
@@ -566,6 +569,7 @@ In the state directory (`--state-dir`, default
 | `instance-cleared.json` | The members of such a red train that its search cleared, each with its head and the tree it merges as. |
 | `handed-back.json` | What was handed back, per approval and head. |
 | `held-said.json`, `held-conflicting.json`, `held-undated.json`, `held-unparsed.json` | Which holds were said. |
+| `approved-by-others.json` | Which heads approved only by somebody who isn't an approver were logged. |
 | `waiting.json` | Since when it has waited on which head. |
 | `greens.json` | Commits found green (`own_head_green`). |
 | `checked.json`, `suspects.json`, `red-suspects.json`, `trains-dry.json` | Batch checks, suspects and dry-run trains. |

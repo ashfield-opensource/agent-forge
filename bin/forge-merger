@@ -363,6 +363,11 @@ One held by a `Blocked-by:` line that doesn't parse is told so the same
 way, quoting the line and the forms that do (agent-forge #844;
 `held-unparsed.json`).
 
+**An approval by anybody who isn't an approver doesn't count**, the
+project's owner included. A pull request whose head has only such a one
+is no candidate; the log says so once per head and login
+(`NOT-AN-APPROVER`; agent-forge #993; `approved-by-others.json`).
+
 **The gate, on a head that contains `main`'s tip:**
 
 * the newest commit status named `checks.context` on exactly that SHA
@@ -1558,6 +1563,9 @@ UNDATED_FILE = "held-undated.json"
 # Which holds for a `Blocked-by:` line that doesn't parse were said.
 UNPARSED_FILE = "held-unparsed.json"
 UNPARSED_REASON = "unparsed Blocked-by line: %s"
+# agent-forge #993: pull requests whose head only somebody who isn't an
+# approver has approved, each head and login logged once.
+NOT_APPROVER_FILE = "approved-by-others.json"
 # merge.yield_after_hand_back: places a lately handed-back pull request
 # yields per hand-back (0: off), counting at most YIELD_CAP of them
 # within YIELD_WINDOW.
@@ -6828,6 +6836,40 @@ def tell_once(state_dir, name, github, prs, held, text, live):
     if live:
         save_json(path, said)
     return told
+
+
+def approved_by_others(pr):
+    """The login of the newest approval of `pr`'s present head by
+    somebody other than its author, when no approval counts
+    (`approval_of`), else None: it looks approved, and never merges."""
+    if pr.get("isDraft") or approval_of(pr) is not None:
+        return None
+    found = [r for r in pr["reviews"] if r.get("state") == "APPROVED"
+             and login(r) != login(pr)
+             and (r.get("commit") or {}).get("oid") == pr["headRefOid"]]
+    return login(max(found, key=lambda r: r.get("submittedAt") or "")) \
+        if found else None
+
+
+def log_approved_by_others(state_dir, prs, out, live):
+    """Log each `approved_by_others` once per head and login. A dry run
+    logs every one, and remembers nothing."""
+    path = os.path.join(state_dir, NOT_APPROVER_FILE)
+    before = load_json(path, {}) if live else {}
+    now = {}
+    for pr in prs:
+        who = approved_by_others(pr)
+        if not who:
+            continue
+        key = str(pr["number"])
+        now[key] = {"head": pr["headRefOid"], "by": who}
+        if before.get(key) != now[key]:
+            out("NOT-AN-APPROVER #%s %s: approved by %s, who isn't one of the "
+                "approvers (%s): it waits for an approval by one of them"
+                % (key, pr["headRefOid"][:10], who,
+                   ", ".join(sorted(APPROVERS.values())) or "none"))
+    if live and now != before:
+        save_json(path, now)
 
 
 def ahead_date(repo, commits, run=sh):
@@ -12403,6 +12445,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 or rebased_since(pr, approval_of(pr))
             if said_after and not pr.get("isDraft"):
                 spoken.append((pr, approval_of(pr), said_after[0]))
+    log_approved_by_others(state_dir, prs, out, live)
     regenerated = (remembered(state_dir, lambda sha, rule: regenerated_in(
         repo, sha, rule, run)) if RESOLVE else None)
     # designs/0056 item 3: resolutions that board unreviewed. Judged on

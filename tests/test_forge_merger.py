@@ -1977,6 +1977,18 @@ class Tick(Decide):
             self.assertEqual(github.writes, [])
         return record, lines
 
+    def test_an_approval_by_somebody_else_is_logged_not_queued(self):
+        # agent-forge #993.
+        theirs = pr(8, T1, reviews=[review("boss")])
+        for live in (False, True):
+            record, lines = self.tick([theirs], live=live)
+            self.assertEqual(len([l for l in lines if l.startswith(
+                "NOT-AN-APPROVER #8 ")]), 1)
+            self.assertNotIn("8", record.get("held") or {})
+            self.assertEqual(self.github.writes, [])
+        self.assertNotIn("NOT-AN-APPROVER", "\n".join(
+            self.tick([theirs], live=True)[1]))
+
     def test_the_record_names_urgent_and_elevated_pull_requests(self):
         # For forge-flow: labelled by hand, or made urgent by a tool (a
         # red nightly's fix), whether queued or held.
