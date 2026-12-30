@@ -636,6 +636,15 @@ suspects are left and every one merged, the first red was flaky:
 `BATCH-FLAKE #a..#b: every suspect merged green; the red top's tree
 <tree> was a flake`.
 
+**With `merge.test_ahead.set_aside_leaves`, a suspect somebody sets
+aside leaves the search** (designs/0035, amendment of 2026-12-30;
+default off): one turned into a draft, or deferred by a `Defer-until:`
+in the future, with the layers stacked on it, as one a label holds does
+in any case. `SUSPECT-SET-ASIDE #n: ...`. The predictions that contain
+it are listed as `stop_aside` in `ahead.json`, and the build check stops
+their runs; the others are tested without it, and runs of shorter
+prefixes go on. When it is ready again it boards a train like any other.
+
 **Each batch's outcome is recorded** (designs/0035 part 3). A live tick
 follows the batch from the first tick its top has a verdict and, when
 it ends, appends one line to batches.jsonl (size, top's verdict,
@@ -1436,6 +1445,10 @@ RED_SUSPECT_DETAIL = ("The build check's run of %s, this head merged onto "
 # counted. Red again, or not run within SUSPECT_RERUN_WAIT: handed back
 # as before. The counts are in SUSPECT_RERUNS_FILE.
 RERUN_RED_SUSPECT = True
+# merge.test_ahead.set_aside_leaves (designs/0035, amendment of
+# 2026-12-30): a suspect that somebody turns into a draft or defers
+# leaves the search, and the runs that contain it are stopped.
+SET_ASIDE_LEAVES = False
 SUSPECT_RERUN_WAIT = datetime.timedelta(hours=3)
 SUSPECT_RERUNS_FILE = "suspect-reruns.json"
 SUSPECT_RERUN_REASON = ("a red batch's search found it red on its own: "
@@ -1844,7 +1857,7 @@ def configure(project):
         SEARCH_CUTS, WINDOW, WAIT_RUNS
     global AGE_FIRST, PREDICT_RESTACKED, ONCE_PER_HEAD, ROW_WHILE_ELIGIBLE
     global RESTACK_AFTER_CHECK
-    global RERUN_RED_SUSPECT
+    global RERUN_RED_SUSPECT, SET_ASIDE_LEAVES
     global FIXED_ORDER, GREEN_BATCH_FIRST, RED_SUSPECT_OUT, UNSTABLE_AFTER
     global UNSTABLE_BATCHES, TELL_BOARDED, AREAS, AREA_IGNORE, AREA_TELL
     global BOARD_UNREVIEWED
@@ -1936,6 +1949,7 @@ def configure(project):
                                         True) is not False
     RERUN_RED_SUSPECT = (ahead or {}).get("rerun_red_suspect",
                                           True) is not False
+    SET_ASIDE_LEAVES = (ahead or {}).get("set_aside_leaves") is True
     UNSTABLE_AFTER = (ahead or {}).get("unstable_after_recuts")
     UNSTABLE_BATCHES = (ahead or {}).get("batches_when_unstable", 1)
     TRAINS = (ahead or {}).get("trains")
@@ -10472,7 +10486,45 @@ def suspects_left(saved, queue, record, approvals, said, moved=None):
     return None, line
 
 
-def with_suspects(queue, saved, prs):
+def set_aside(saved, prs, now):
+    """merge.test_ahead.set_aside_leaves: {number: why} of the suspects
+    of the search `saved` that somebody has set aside: turned into a
+    draft, or deferred to a time after `now`. Any other hold can pass by
+    itself, and removes nobody."""
+    if not SET_ASIDE_LEAVES:
+        return {}
+    by_number, gone = {pr["number"]: pr for pr in prs}, {}
+    for e in (saved or {}).get("suspects") or ():
+        pr = by_number.get(e["pr"])
+        if pr is None:
+            continue
+        why = "a draft" if pr.get("isDraft") else deferral_of(pr, now)
+        if why and not UNDATED_RE.search(why):
+            gone[e["pr"]] = why
+    return gone
+
+
+def aside_stops(last, gone, entries, check_state):
+    """The predictions whose runs hold a suspect set aside (`gone`,
+    `set_aside`), for ahead.json's `stop_aside`: each of `last`'s from
+    the first such suspect on, since a prediction holds all before it;
+    and those `last` said, while the build check still has them as
+    started. None that is one of `entries`, all the predictions there
+    are now, a bypass train's too, or has the tree of one."""
+    last = last if isinstance(last, dict) else {}
+    was = [e for e in last.get("entries") or () if isinstance(e, dict)]
+    at = next((k for k, e in enumerate(was) if e.get("pr") in gone),
+              len(was))
+    started = (check_state or {}).get("ahead_started")
+    now = {e.get("tree") for e in entries}
+    shas = {e.get("sha") for e in was[at:] if e.get("tree") not in now}
+    shas |= {sha for sha in last.get("stop_aside") or ()
+             if isinstance(started, dict) and sha in started
+             and sha not in {e.get("sha") for e in entries}}
+    return sorted(sha for sha in shas if isinstance(sha, str))
+
+
+def with_suspects(queue, saved, prs, gone=()):
     """`queue` with the suspects of the search `saved` that are open
     (`prs`) first, in the search's order, a stack's layers held as
     stacked among them, and the rest of `queue` behind them. A red
@@ -10489,7 +10541,8 @@ def with_suspects(queue, saved, prs):
     (`label_hold`), and a layer stacked on one, are left out, so they
     leave the search (`suspects_left`): one whose label went while its
     train ran could never merge, and its prefixes' runs were spent for
-    nothing while its green prefix waited (agent-forge #788)."""
+    nothing while its green prefix waited (agent-forge #788). So are the
+    suspects `gone` (`set_aside`), and the layers on them."""
     if not saved or not queue:
         return queue
     by_number = {pr["number"]: pr for pr in prs}
@@ -10498,7 +10551,8 @@ def with_suspects(queue, saved, prs):
         pr = by_number.get(e["pr"])
         if pr is None:
             continue
-        if label_hold(pr) or pr.get("baseRefName") in dropped:
+        if label_hold(pr) or pr["number"] in gone \
+                or pr.get("baseRefName") in dropped:
             if pr.get("headRefName"):
                 dropped.add(pr["headRefName"])
             continue
@@ -13873,9 +13927,14 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                             train[0]["pr"], train[-1]["pr"],
                             ", ".join("#%d" % n for n in sorted(gone)),
                             len(saved["suspects"])))
+            gone = set_aside(saved, prs, when)
+            for n, why in sorted(gone.items()):
+                out("SUSPECT-SET-ASIDE #%d: %s; it leaves the search, and "
+                    "the runs that contain it are stopped" % (n, why))
             if saved:
                 ahead_queue = with_suspects(ahead_queue, saved, [
-                    pr for pr in prs if str(pr["number"]) not in reds])
+                    pr for pr in prs if str(pr["number"]) not in reds],
+                    gone)
                 added = set()
                 for pr in ahead_queue:
                     if pr["number"] not in approvals:
@@ -14358,6 +14417,14 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                                    left_reasons(note.get("left")), when)
             if spent_now:
                 said_ahead["spent_tops"] = spent_now
+            if SET_ASIDE_LEAVES:
+                # A bypass train may hold one again that is ready anew,
+                # at the same commit.
+                stops = aside_stops(last, gone, entries + (
+                    said_ahead.get("bypass") or {}).get("entries", []),
+                    check_state)
+                if stops:
+                    said_ahead["stop_aside"] = stops
             save_json(os.path.join(state_dir, AHEAD_FILE), said_ahead)
     for _, (pr, approval) in sorted(red_layers.items()):
         # agent-forge #936: a stack's layer, or one queued behind its

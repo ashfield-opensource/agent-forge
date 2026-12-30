@@ -5119,16 +5119,18 @@ def spare_wanted(state, spare, batch, later, busy=(), when=None,
     return got is not None and got[0] == spare["sha"]
 
 
-def merger_stop(merger_dir, when, repo=None):
+def merger_stop(merger_dir, when, repo=None, key="stop"):
     """designs/0035, second amendment: the predictions whose runs the
     Merger says to stop (ahead.json's `stop`), prefixes of a red batch's
     suspects longer than one already red, or an empty set when ahead.json
-    can't be read as merger_ahead reads it."""
+    can't be read as merger_ahead reads it. With `key` "stop_aside",
+    those that contain a suspect set aside
+    (merge.test_ahead.set_aside_leaves)."""
     if not merger_ahead(merger_dir, when, repo):
         return set()
     try:
         with open(os.path.join(merger_dir, "ahead.json")) as handle:
-            stop = json.load(handle).get("stop") or []
+            stop = json.load(handle).get(key) or []
         return {sha for sha in stop if isinstance(sha, str) and len(sha) == 40}
     except (OSError, ValueError, TypeError, AttributeError):
         return set()
@@ -8904,6 +8906,8 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     top_trees = {t["tree"] for t in tops or ()}
     halt = merger_stop(merger_dir, when, checkout) \
         if TEST_AHEAD and merger_dir else set()
+    aside = merger_stop(merger_dir, when, checkout, "stop_aside") \
+        if TEST_AHEAD and merger_dir else set()
     spent = merger_spent(merger_dir, when, {
         got[1]: checkout for got in fields.values()
         if got and got[4] and got[0] and got[3]}, checkout, run) \
@@ -8998,13 +9002,16 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                 matched(state_dir, *covering[sha][:4], when, post, out,
                         covered=covering[sha][4])
                 queued.discard(sha)
-        elif got and got[4] and got[1] in halt and got[3]:
+        elif got and got[4] and got[1] in halt | aside and got[3]:
             pr, sha, since, pid, _ = got
             sent = stop(pid)
-            log(state_dir, "STOPPED-AHEAD #%d %s: a shorter prefix of a red "
-                "batch's suspects is red; %s the run in %s (pid %d), since "
-                "%s" % (pr, sha[:10], "stopping" if sent else
-                        "could not stop", slot_label(slot), pid, since),
+            log(state_dir, "STOPPED-AHEAD #%d %s: %s; %s the run in %s "
+                "(pid %d), since %s" % (
+                    pr, sha[:10], "a shorter prefix of a red batch's "
+                    "suspects is red" if sha in halt else
+                    "it contains a suspect set aside",
+                    "stopping" if sent else "could not stop",
+                    slot_label(slot), pid, since),
                 when, out)
         elif got and got[4] and got[1] in folded and got[3]:
             pr, sha, since, pid, _ = got

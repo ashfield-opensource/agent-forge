@@ -5940,6 +5940,111 @@ class TickAhead(RepoCase):
                          [5])
         self.assertEqual(m.stale_members({}, same), [])
 
+    def five_suspects(self, on=True, **more):
+        """A search among #5, #6, #8, #9 and #10, with
+        merge.test_ahead.set_aside_leaves `on`: its check_state."""
+        m.configure(project(ci_workflow="", test_ahead={
+            "batch": 5, "batches": 4, "depth": 20, "trains": "live",
+            "train_merge": True, "set_aside_leaves": on, **more}))
+        self.prs = [self.item(), self.other_pr()] + [
+            self.own_pr(n, "f%d.txt" % n) for n in (8, 9, 10)]
+        self.tick(self.prs, conclusions=(None,), live=True)
+        top = self.ahead_json()["entries"][4]
+        red = {"results": {top["sha"]: {"tree": top["tree"], "ok": False}}}
+        self.tick(self.prs, conclusions=(None,), live=True, minutes=1,
+                  check_state=red)
+        self.assertEqual(self.suspects(), [5, 6, 8, 9, 10])
+        return red
+
+    def suspects(self):
+        return [e["pr"] for e in (m.load_suspects(self.state) or {}).get(
+            "suspects") or ()]
+
+    def test_a_suspect_set_aside_leaves_the_search(self):
+        # designs/0035, amendment of 2026-12-30.
+        later = "2099-01-01T00:00:00Z"
+        for how in ({"isDraft": True}, {"body": "Defer-until: " + later}):
+            with self.subTest(how=how):
+                self.setUp()
+                red = self.five_suspects()
+                before = self.ahead_json()["entries"]
+                red["ahead_started"] = {e["sha"]: later for e in before}
+                aside = [dict(p, **how) if p["number"] == 8 else p
+                         for p in self.prs]
+                _, lines = self.tick(aside, conclusions=(None,), live=True,
+                                     minutes=2, check_state=red)
+                self.assertEqual(self.suspects(), [5, 6, 9, 10])
+                ahead = self.ahead_json()
+                self.assertIs(ahead["batch"]["suspects"], True)
+                # The first two's predictions stay; those with #8 stop.
+                self.assertEqual([e["sha"] for e in ahead["entries"][:2]],
+                                 [e["sha"] for e in before[:2]])
+                stops = sorted(e["sha"] for e in before[2:])
+                self.assertEqual(ahead["stop_aside"], stops)
+                said = [l for l in lines if l.startswith("SUSPECT-SET-AS")]
+                self.assertEqual(len(said), 1)
+                self.assertIn("#8: ", said[0])
+                # Said once; the stops stand until the check has made
+                # them.
+                _, lines = self.tick(aside, conclusions=(None,), live=True,
+                                     minutes=3, check_state=red)
+                self.assertFalse([l for l in lines if "SET-ASIDE" in l])
+                self.assertEqual(self.ahead_json()["stop_aside"], stops)
+                del red["ahead_started"]
+                self.tick(aside, conclusions=(None,), live=True, minutes=4,
+                          check_state=red)
+                self.assertNotIn("stop_aside", self.ahead_json())
+
+    def test_a_suspect_back_in_a_bypass_train_is_not_stopped(self):
+        # Alone on the default branch's tip, the first suspect has the
+        # prediction it had in the search.
+        red = self.five_suspects(bypass_search=True)
+        first = self.ahead_json()["entries"][0]["sha"]
+        red["ahead_started"] = {first: "2026-01-01T00:00:00Z"}
+        aside = [dict(self.prs[0], isDraft=True)] + self.prs[1:]
+        self.tick(aside, conclusions=(None,), live=True, minutes=2,
+                  check_state=red)
+        self.assertIn(first, self.ahead_json()["stop_aside"])
+        for minute in (3, 4):
+            self.tick(self.prs, conclusions=(None,), live=True,
+                      minutes=minute, check_state=red)
+            ahead = self.ahead_json()
+            self.assertEqual([e["sha"] for e in ahead["bypass"]["entries"]],
+                             [first])
+            self.assertNotIn(first, ahead.get("stop_aside") or ())
+
+    def test_a_suspect_set_aside_stays_without_the_switch(self):
+        red = self.five_suspects(on=False)
+        aside = [dict(p, isDraft=True) if p["number"] == 8 else p
+                 for p in self.prs]
+        self.tick(aside, conclusions=(None,), live=True, minutes=2,
+                  check_state=red)
+        self.assertEqual(self.suspects(), [5, 6, 8, 9, 10])
+        self.assertNotIn("stop_aside", self.ahead_json())
+
+    def test_set_aside(self):
+        saved = {"suspects": [{"pr": n} for n in (21, 22, 23, 24, 25)]}
+        now = m.parse_time(T1)
+        defer = lambda n, when: dict(pr(n), body="Defer-until: " + when)
+        below, above = dict(pr(21), isDraft=True), pr(22, base="b21")
+        prs = [below, above, defer(23, "2020-01-01T00:00:00Z"),
+               defer(24, "soon"), defer(25, "2099-01-01T00:00:00Z")]
+        self.assertEqual(m.set_aside(saved, prs, now), {})
+        with mock.patch.object(m, "SET_ASIDE_LEAVES", True):
+            gone = m.set_aside(saved, prs, now)
+            self.assertEqual(m.set_aside(None, prs, now), {})
+        # Neither a deferral that is over nor one that isn't a time.
+        self.assertEqual(gone, {21: "a draft",
+                                25: "deferred until 2099-01-01T00:00:00Z"})
+        # A shorter prefix isn't stopped, whatever is predicted now.
+        last = {"entries": [{"pr": n, "sha": "s%d" % n, "tree": "t%d" % n}
+                            for n in (24, 21, 22)]}
+        self.assertEqual(m.aside_stops(last, {21: "a draft"}, [], None),
+                         ["s21", "s22"])
+        # The layer on it leaves too.
+        self.assertEqual([p["number"] for p in m.with_suspects(
+            [prs[2]], saved, prs, gone)], [23, 24])
+
     def test_a_labelled_merge_keeps_a_red_trains_search(self):
         # agent-forge #444: a labelled pin merged mid-search re-predicted
         # the suspects on the new tip, and the search's run in flight

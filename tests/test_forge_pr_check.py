@@ -3639,6 +3639,27 @@ class TickAhead(Tick):
         self.assertTrue(any("STOPPED-AHEAD #3 %s: a shorter prefix" %
                             SHA_C[:10] in line for line in self.lines))
 
+    def test_a_run_with_a_suspect_set_aside_is_stopped(self):
+        # merge.test_ahead.set_aside_leaves (designs/0035).
+        merger = self.merger(entries=[entry(2, SHA_P, TREE_1)])
+        path = os.path.join(merger, "ahead.json")
+        with open(path) as handle:
+            said = json.load(handle)
+        with open(path, "w") as handle:
+            json.dump(dict(said, stop_aside=[SHA_C]), handle)
+        self.hold(1, "#3 %s %s pid=4242 ahead" % (SHA_C, pc.iso(T0)))
+        self.hold(2, "#2 %s %s pid=4343 ahead" % (SHA_P, pc.iso(T0)))
+        stopped = []
+        pc.tick(self.state_dir, "tok",
+                FakeRun((is_pulls, done([], 0, heads_tsv()))),
+                lambda *a: None, self.lines.append, when=T0, slots=2,
+                merger_dir=merger,
+                stop=lambda pid: stopped.append(pid) or True)
+        self.assertEqual(stopped, [4242])
+        self.assertTrue(any("STOPPED-AHEAD #3 %s: it contains a suspect set "
+                            "aside; stopping" % SHA_C[:10] in line
+                            for line in self.lines), self.lines)
+
     def preempt(self, holders, state=None, first=7, when=T0, heads=None,
                 slots=None):
         """A tick with every slot busy (`holders`, slot: lock line) and
