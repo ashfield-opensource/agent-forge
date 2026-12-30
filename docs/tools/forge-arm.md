@@ -57,7 +57,9 @@ FORGE_AGENT=Reviewer forge-arm --tick
 
 It needs [`labels.armed`](../config.md#keys), and refuses to run
 without it. It reads `repo`, and `checks.context` (default
-`vm/build-and-test`) as the status that must be green. The App fields
+`vm/build-and-test`) as the status that must be green; and whose
+statuses count, from `checks.poster`, `merge.merger` and
+`checks.instances`. The App fields
 of `FORGE_AGENT` (see
 [forge-app-token](forge-app-token.md#configuration)) give its token.
 
@@ -93,7 +95,11 @@ body and `--also` contexts in
 Arming the same pull request again replaces its record.
 
 **A tick** reads each record's pull request, and the head's commit
-statuses:
+statuses. It reads them as [`forge-merger`](forge-merger.md) does: the
+newest verdict by the App that posts that check (the instance's
+`poster`, else `checks.poster`). A green that says the check was `not
+run` is no verdict. For an `--also` context the configuration doesn't
+name, a status counts whoever posted it.
 
 | Found | Done | Printed |
 | --- | --- | --- |
@@ -101,7 +107,7 @@ statuses:
 | Its head isn't the armed one | The label comes off and the record is dropped: the review was of the old head. | `MOVED #<pr> <sha>: the head is now <sha>; disarmed` |
 | A required status is `failure` or `error` | The label comes off and the record is dropped, for the reviewer to read again at a fix. | `RED #<pr> <sha>: <contexts>; disarmed` |
 | Every required status is `success` | The approval is posted on that head (`event` `APPROVE`, `commit_id` the head, the recorded body), the label comes off and the record is dropped. | `APPROVED #<pr> <sha>` |
-| Anything else | It waits. A record armed before the `Armed at` comment was posted (by an older `forge-arm`) gets the comment first, once. A label found missing is put back. | `BOUND #<pr> <sha>: Armed at comment posted`, `RELABELLED #<pr> <sha>: <label> was missing` |
+| Anything else | It waits. A record armed before the `Armed at` comment was posted (by an older `forge-arm`) gets the comment first, once. A label found missing is put back. A context that left the head out is said once: arm again without it, or approve by hand, if the approval needn't wait for it. | `NOT-RUN #<pr> <sha>: <contexts> left this head out; waiting`, `BOUND #<pr> <sha>: Armed at comment posted`, `RELABELLED #<pr> <sha>: <label> was missing` |
 
 **No judgment is the tool's.** It posts only the approval a reviewer
 armed, on the head that reviewer read, once the checks the reviewer

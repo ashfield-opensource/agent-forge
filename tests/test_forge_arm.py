@@ -5,7 +5,7 @@ import os
 import tempfile
 import unittest
 
-from agent_forge import config
+from agent_forge import config, paths
 from tests.helpers import EXAMPLE, example, load_tool
 
 tool = load_tool("forge-arm")
@@ -13,9 +13,16 @@ SHA = "a" * 40
 NEW = "b" * 40
 LABEL = "Review:armed"
 LOGIN = "reviewerwidgetagent[bot]"
+MERGER = config.Project(example(), str(EXAMPLE)).bot_login("Merger")
+MAIN = "vm/build-and-test"
 ARMED_A = ("Not-a-review. Armed at %s: approval follows when the checks "
            "are green." % SHA)
 T0 = datetime.datetime(2026, 10, 9, 12, 0, 0, tzinfo=datetime.timezone.utc)
+
+
+def status(context, state, said="", by=MERGER):
+    return {"context": context, "state": state, "description": said,
+            "creator": {"login": by}}
 
 
 class FakeGitHub:
@@ -69,8 +76,14 @@ class FakeGitHub:
             return 200, []
         if method == "GET" and "/commits/" in path:
             sha = path.split("/commits/")[1].split("/")[0]
-            return 200, {"statuses": [{"context": c, "state": s} for c, s in
-                                      self.statuses.get(sha, {}).items()]}
+            if not path.split("?")[0].endswith("/statuses"):
+                return 404, {}
+            size, page = (int(v.split("=")[1]) for v in
+                          path.split("?")[1].split("&"))
+            got = self.statuses.get(sha, [])
+            if isinstance(got, dict):
+                got = [status(c, s) for c, s in got.items()]
+            return 200, got[(page - 1) * size:page * size]
         if method == "POST" and path.endswith("/reviews"):
             return 200, {"id": 1}
         return 404, {}
@@ -288,6 +301,70 @@ class Ticking(Case):
         self.assertEqual(self.gh.did("POST", "/reviews"), [])
         self.assertEqual(self.gh.pulls[7]["labels"], set())
         self.assertEqual(self.records(), {})
+        self.assertEqual(self.out, ["RED #7 aaaaaaaaaa: vm/mac; disarmed"])
+
+    def waits(self, listed, project=None):
+        self.gh.statuses[SHA] = listed
+        self.assertEqual(self.run_tool("--tick", project=project), 0)
+        self.assertEqual(self.gh.did("POST", "/reviews"), [])
+        self.assertIn("7", self.records())
+
+    def test_a_green_that_says_not_run_is_waited_past_and_said_once(self):
+        listed = [status("vm/mac", "success", paths.NOT_RUN),
+                  status("vm/mac", "pending"), status(MAIN, "success")]
+        self.waits(listed)
+        self.assertEqual(self.out, [
+            "NOT-RUN #7 aaaaaaaaaa: vm/mac left this head out; waiting"])
+        self.waits(listed)
+        self.assertEqual(self.out, [])
+        self.gh.statuses[SHA] = [status("vm/mac", "success")] + listed
+        self.run_tool("--tick")
+        self.assertEqual(self.out, ["APPROVED #7 aaaaaaaaaa"])
+
+    def test_a_verdict_before_not_run_still_counts(self):
+        left = [status("vm/mac", "success", paths.NOT_RUN),
+                status("vm/mac", "pending")]
+        self.gh.statuses[SHA] = left + [status("vm/mac", "failure"),
+                                        status(MAIN, "success")]
+        self.run_tool("--tick")
+        self.assertEqual(self.gh.did("POST", "/reviews"), [])
+        self.assertEqual(self.out, ["RED #7 aaaaaaaaaa: vm/mac; disarmed"])
+
+    def test_the_newest_status_counts(self):
+        self.waits([status("vm/mac", "pending"), status("vm/mac", "success"),
+                    status(MAIN, "success")])
+
+    def test_only_the_posters_status_counts_for_the_heads_context(self):
+        self.waits([status(MAIN, "success", by=LOGIN),
+                    status("vm/mac", "success")])
+
+    def test_an_instances_context_counts_by_its_own_poster(self):
+        data = example()
+        data.setdefault("labels", {})["armed"] = LABEL
+        data["machinery"]["MacPoster"] = {"app_id": 106,
+                                          "installation_id": 206}
+        data["checks"]["instances"] = {"mac": {
+            "context": "vm/mac", "poster": "MacPoster",
+            "steps": [{"name": "test", "run": ["make"]}]}}
+        mac = config.Project(data, str(EXAMPLE))
+        self.waits([status("vm/mac", "success"), status(MAIN, "success")],
+                   mac)
+        self.gh.statuses[SHA] = [
+            status("vm/mac", "success", by=mac.bot_login("MacPoster")),
+            status(MAIN, "success")]
+        self.run_tool("--tick", project=mac)
+        self.assertEqual(self.out, ["APPROVED #7 aaaaaaaaaa"])
+
+    def test_a_context_the_configuration_doesnt_name_counts_by_anyone(self):
+        self.gh.statuses[SHA] = [status("vm/mac", "success", by="other[bot]"),
+                                 status(MAIN, "success")]
+        self.run_tool("--tick")
+        self.assertEqual(self.out, ["APPROVED #7 aaaaaaaaaa"])
+
+    def test_a_status_past_the_first_page_is_found(self):
+        self.gh.statuses[SHA] = [status("alive", "success")] * 150 + [
+            status("vm/mac", "failure"), status(MAIN, "success")]
+        self.run_tool("--tick")
         self.assertEqual(self.out, ["RED #7 aaaaaaaaaa: vm/mac; disarmed"])
 
     def test_a_moved_head_disarms_without_approving(self):

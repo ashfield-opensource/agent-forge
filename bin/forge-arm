@@ -45,10 +45,15 @@ records:
 - every one of them is green: the approval is posted on that head
   (`APPROVE`, with the recorded body, `commit_id` the head), the label
   comes off and the record is dropped (APPROVED);
-- else it waits: a record with no comment yet (armed before the
+- else it waits, saying once which of them left the head out (NOT-RUN):
+  a record with no comment yet (armed before the
   comment was posted, designs/0072's migration) gets one (BOUND), and a
   label found missing is put on again (RELABELLED), so the two never
   drift.
+
+**Statuses are read as forge-merger reads them**
+(agent_forge/statuses.py): the newest verdict by the App that posts
+that check.
 
 **No judgment is the tool's.** It posts only what the reviewer armed,
 on the head the reviewer read, once the checks the reviewer named are
@@ -71,7 +76,8 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
-from agent_forge import config, github, locks, markers  # noqa: E402
+from agent_forge import config, github, locks, markers, \
+    statuses  # noqa: E402
 
 PROG = "forge-arm"
 DEFAULT_CONTEXT = "vm/build-and-test"
@@ -106,6 +112,24 @@ def head_context(project):
     return context
 
 
+def posters(project):
+    """{context: the login whose statuses count for it}, as
+    forge-merger counts them: the poster of the instance whose context
+    it is, else checks.poster, else the Merger."""
+    checks = project.section("checks")
+    usual = checks.get("poster",
+                       project.section("merge").get("merger", "Merger"))
+    got = {}
+    for block in (checks.get("instances") or {}).values():
+        if isinstance(block, dict) and block.get("context"):
+            got[block["context"]] = project.bot_login(
+                block.get("poster", usual))
+    for context in (checks.get("context", DEFAULT_CONTEXT),
+                    head_context(project)):
+        got[context] = project.bot_login(usual)
+    return got
+
+
 class Arm:
     """One agent's armed approvals on one project."""
 
@@ -114,6 +138,7 @@ class Arm:
         self.repo = project.repo
         self.label = project.section("labels").get("armed")
         self.context = head_context(project)
+        self.posters = posters(project)
         self.token, self.call, self.out = token, call, out
         self.login = project.bot_login(agent).lower()
         self.path = os.path.join(
@@ -224,11 +249,22 @@ class Arm:
         self.out("ARMED #%d %s" % (pr, sha[:10]))
         return 0
 
-    def states(self, sha):
-        """{context: state}, the newest status of each context on sha."""
-        _, got = self.api("GET", "/commits/%s/status" % sha)
-        return {s.get("context"): s.get("state")
-                for s in got.get("statuses") or []}
+    def states(self, sha, wanted):
+        """({context: state}, the contexts left out) for `wanted` on
+        `sha`, read as forge-merger reads them (agent_forge.statuses).
+        A context the configuration doesn't name counts whoever posted
+        it. One is left out when all it has is the green that says the
+        head wasn't run there."""
+        status, listed = github.paged(self.token, "/repos/%s/commits/%s/"
+                                      "statuses" % (self.repo, sha),
+                                      call=self.call)
+        if status != 200:
+            raise ArmError("GET %s's statuses: GitHub answered %s"
+                           % (sha[:10], status))
+        have = {c: statuses.newest_status(listed, c, self.posters.get(c))[0]
+                for c in wanted}
+        return have, [c for c in wanted if have[c] is None and any(
+            s.get("context") == c and statuses.not_run(s) for s in listed)]
 
     def tick(self):
         records = self.load()
@@ -248,7 +284,7 @@ class Arm:
                          % (pr, sha[:10], (head or "unknown")[:10]))
                 continue
             wanted = [self.context] + list(record.get("also") or [])
-            have = self.states(sha)
+            have, left_out = self.states(sha, wanted)
             red = [c for c in wanted if have.get(c) in RED]
             if red:
                 if labelled:
@@ -266,6 +302,11 @@ class Arm:
                 del records[key]
                 self.out("APPROVED #%d %s" % (pr, sha[:10]))
                 continue
+            if left_out != record.get("left_out", []):
+                if left_out:
+                    self.out("NOT-RUN #%d %s: %s left this head out; waiting"
+                             % (pr, sha[:10], ", ".join(left_out)))
+                record["left_out"] = left_out
             if not record.get("bound"):
                 # Armed before the comment was posted: bind it now, and
                 # before the label goes back on (designs/0072).
