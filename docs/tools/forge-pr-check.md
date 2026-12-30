@@ -361,8 +361,9 @@ and, from the Merger's `ahead.json` `spent_tops`, why its train changed
 train's length; `cause=unknown`, with no length, when the Merger
 doesn't say. With `retry_red`, a prediction's red steps run once more in
 the same slot on the same tree before the red stands (`RETRIED
-AHEAD`); green the second time, the run is green, and the verdict
-records `retried`.
+AHEAD`); green the second time, the steps the red kept from running run
+(the scoped ones, and with `stop_on_red` those after it), and once they
+are green the run is. The verdict records `retried`.
 
 With `urgent_spare`
 ([designs/0070](../designs/0070-an-urgent-pull-request-rides-a-spare-train.md)),

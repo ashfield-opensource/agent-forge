@@ -8,6 +8,7 @@ changes since its merge base.
 import datetime
 import os
 import pathlib
+import time
 import types
 import unittest
 from unittest import mock
@@ -509,6 +510,117 @@ class Predictions(ScopedCase):
         top = self.predict(one)
         self.work_ahead(top, {"f" * 40: ["Check:slow"]})
         self.assertEqual(self.ran(), ["fast"])
+
+
+class AfterARetry(ScopedCase):
+    """A red step that turns green on its retry (retry_red): the scoped
+    steps it kept from running run before the verdict (agent-forge
+    #1031)."""
+
+    predict, work_ahead = Predictions.predict, Predictions.work_ahead
+
+    def go(self, stop, **red):
+        """A prediction's (exit code, steps run, record), each step in
+        `red` red its first that many runs."""
+        def step(name):
+            # Green once `order` has it more often than that.
+            return self.step(name, then="[ $(grep -cx %s %s) -gt %d ] &&"
+                             " exit 0;"
+                             % (name, self.order, red.get(name, 0)), rc=1)
+        self.use([(n, step(n), None) for n in ("fast", "slow", "later",
+                                               "slower")],
+                 {"slow": (("corpus/*",), None),
+                  "slower": (("corpus/*",), None)})
+        for name, value in (("RETRY_RED", True), ("STOP_ON_RED", stop)):
+            patch = mock.patch.object(pc, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        if os.path.exists(self.order):
+            os.unlink(self.order)
+        top = self.predict(self.pull_request({"corpus/x": "x\n"}))
+        code = self.work_ahead(top)
+        return code, self.ran(), self.state()["results"][top]
+
+    RAN = {"slow": "ran: changes corpus/x", "slower": "ran: changes corpus/x"}
+
+    def test_the_scoped_steps_run_before_it_is_green(self):
+        for stop, order in (
+                (False, ["fast", "later", "fast", "slow", "slower"]),
+                (True, ["fast", "fast", "later", "slow", "slower"])):
+            with self.subTest(stop_on_red=stop):
+                code, ran, record = self.go(stop, fast=1)
+                self.assertEqual((code, ran), (0, order))
+                self.assertEqual((record["ok"], record["scoped"]),
+                                 (True, self.RAN))
+                self.assertEqual(record["retried"],
+                                 {"steps": ["fast"], "ok": True})
+                self.assertIn("so the red was a flake; now the steps it "
+                              "kept from running: %sslow, slower"
+                              % ("later, " if stop else ""),
+                              "\n".join(self.lines))
+
+    def test_a_scoped_step_red_twice_is_red(self):
+        for stop, order in (
+                (False, ["fast", "later", "fast", "slow", "slower", "slow"]),
+                (True, ["fast", "fast", "later", "slow", "slow"])):
+            with self.subTest(stop_on_red=stop):
+                code, ran, record = self.go(stop, fast=1, slow=2)
+                self.assertEqual((code, ran), (1, order))
+                self.assertEqual(
+                    (record["ok"], record["failed"], record["retried"]),
+                    (False, ["slow"], {"steps": ["fast", "slow"],
+                                       "ok": False}))
+
+    def test_a_scoped_step_red_once_leaves_none_unrun(self):
+        # With stop_on_red its own red stopped the scoped one after it.
+        for reds in ({"slow": 1}, {"fast": 1, "slow": 1}):
+            for stop in (False, True):
+                with self.subTest(reds=reds, stop_on_red=stop):
+                    code, ran, record = self.go(stop, **reds)
+                    self.assertEqual(code, 0)
+                    self.assertEqual(ran.count("slow"), 2)
+                    self.assertEqual(ran.count("slower"), 1)
+                    self.assertEqual(record["scoped"], self.RAN)
+
+    def test_none_runs_while_another_step_is_red(self):
+        for stop in (False, True):
+            with self.subTest(stop_on_red=stop):
+                code, ran, record = self.go(stop, fast=1, later=2)
+                self.assertEqual(code, 1)
+                self.assertNotIn("slow", ran)
+                self.assertEqual(record["scoped"], dict.fromkeys(
+                    self.RAN, "skipped: an earlier step failed"))
+
+    def test_they_keep_their_budget(self):
+        for stop, reds, over in ((False, {"fast": 1}, ["slow", "slower"]),
+                                 (True, {"fast": 1}, ["slow"]),
+                                 # The budget the first began goes on.
+                                 (True, {"slow": 1}, ["slower"])):
+            with self.subTest(stop_on_red=stop, reds=reds):
+                real, given = pc.check, []
+
+                def check(*args, deadline=None, **how):
+                    names = [s[0] for s in how["steps"]]
+                    given.append((names, deadline))
+                    if names[0] == over[0]:
+                        deadline -= 3600
+                    got = real(*args, deadline=deadline, **how)
+                    if names == ["slow", "slower"]:
+                        time.sleep(1)
+                    return got
+                with mock.patch.object(pc, "check", check):
+                    code, _, record = self.go(stop, **reds)
+                self.assertEqual((code, record["failed"]), (1, over))
+                for name in over:
+                    self.assertEqual(record["scoped"][name], pc.OVER_BUDGET)
+                for names, deadline in given:
+                    if "fast" in names or "later" in names:
+                        self.assertIsNone(deadline)
+                if "slow" in reds:
+                    # The retry's own time isn't the budget's; the
+                    # second before it is.
+                    first, last = given[1][1], given[-1][1]
+                    self.assertTrue(first < last < first + 0.9)
 
 
 class ChangedPaths(unittest.TestCase):

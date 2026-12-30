@@ -220,8 +220,9 @@ merges lost on one red batch).
 **With `merge.test_ahead.retry_red`, a prediction's red steps run once
 more** (designs/0035, amendment of 2026-11-10). In the same slot, on
 the same tree, only the steps that were red, except one stopped by
-`checks.scoped_minutes`. Green the second time, the run is green;
-red again, the red stands. Logged `RETRIED AHEAD`, and the verdict
+`checks.scoped_minutes`. Green the second time, the steps the red kept
+from running run, the scoped ones included, and once they are green the
+run is; red again, the red stands. Logged `RETRIED AHEAD`, and the verdict
 records `retried` (the steps and how it ended). A pull request's own
 head is never run again this way. With `checks.flake_issue` (agent-forge
 #287), each step that turns green on its retry files an issue, titled
@@ -12762,9 +12763,11 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
                        and slot != LANE else None,
                        stop_on_red=stops_on_red(ahead, main, quick))
             ok, results = check(wt, env, run, steps=steps, **how)
+            scoped_until = None
             if scoped_steps and ok:
+                scoped_until = time.monotonic() + SCOPED_S
                 ok, more = check(wt, env, run, steps=scoped_steps,
-                                 deadline=time.monotonic() + SCOPED_S, **how)
+                                 deadline=scoped_until, **how)
                 results = results + more
             steps_took = time.monotonic() - steps_began
             red_at_ = red_at(results, steps_began, steps_took)
@@ -12840,9 +12843,12 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
         # tree, before the red stands. A red the second run doesn't repeat
         # was the steps' own flake, and a red top would otherwise send its
         # batch's members into a search that finds nothing.
-        # With `stop_on_red` (agent-forge #506), a retry that turns green
-        # leaves the steps the stop didn't run: they run now, and a red
-        # among them is retried in its turn.
+        # A retry that turns green leaves the steps the red kept from
+        # running: with `stop_on_red` (agent-forge #506) those after it,
+        # and always the scoped steps, which wait for every other to be
+        # green (agent-forge #1031). They run now, the scoped ones last
+        # and within their budget, and a red among them is retried in its
+        # turn. No prediction is green before they have run.
         retried = None
         first_red = []
         tried = []
@@ -12861,7 +12867,11 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
             first_red += [(r["name"], r.get("tail", ""), r.get("red_log"))
                           for r in results
                           if r["rc"] != 0 and r["name"] in named]
-            again_ok, again = check(wt, env, run, steps=subset, **how)
+            retry_began = time.monotonic()
+            _, again = check(wt, env, run, steps=subset, **how)
+            if scoped_until is not None:
+                # The retry has its steps' own timeouts, not the budget.
+                scoped_until += time.monotonic() - retry_began
             for r in again:
                 r["retried"] = True
                 out("  %-20s rc=%-3d %4ds (run again)"
@@ -12870,21 +12880,32 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
             results = [by.get(r["name"], r) for r in results]
             ok = all(r["rc"] == 0 for r in results)
             retried = {"steps": list(tried), "ok": ok}
+            ran = {r["name"] for r in results}
+            rest, scoped_rest = (
+                [step for step in applicable(wt, part) if step[0] not in ran]
+                for part in (planned, scoped_steps or []))
+            left = [step[0] for step in rest + scoped_rest]
             log(state_dir, "RETRIED AHEAD %s %s: %s red; run once more on "
                 "the same tree: %s" % (
                     name, sha[:10], ", ".join(named),
-                    "green, so the red was a flake and the run is green"
-                    if ok else "red again; the red stands"),
+                    "red again; the red stands" if not ok else
+                    "green, so the red was a flake%s" % (
+                        "; now the steps it kept from running: "
+                        + ", ".join(left) if left
+                        else " and the run is green")),
                 now_utc(), out)
-            ran = {r["name"] for r in results}
-            rest = [s for s in planned if s[0] not in ran]
-            if not ok or not rest or not how["stop_on_red"]:
-                break
-            ok, more = check(wt, env, run, steps=rest, **how)
-            for r in more:
-                out("  %-20s rc=%-3d %4ds (after the retry)"
-                    % (r["name"], r["rc"], r["seconds"]))
-            results = results + more
+            for part in (rest, scoped_rest):
+                if not part or not ok:
+                    continue
+                if part is scoped_rest and scoped_until is None:
+                    scoped_until = time.monotonic() + SCOPED_S
+                ok, more = check(wt, env, run, steps=part,
+                                 deadline=scoped_until
+                                 if part is scoped_rest else None, **how)
+                for r in more:
+                    out("  %-20s rc=%-3d %4ds (after the retry)"
+                        % (r["name"], r["rc"], r["seconds"]))
+                results = results + more
             retried["ok"] = ok
         not_run = []
         if how["stop_on_red"] and not ok:
