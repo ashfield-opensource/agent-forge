@@ -103,7 +103,8 @@ not mean the close. Code spans and fences in a body are skipped for
 this.
 
 **With `--pr N`** it reads the pull request's commits, title, body,
-commit count and `closingIssuesReferences` from GitHub, and refuses:
+commit count, base and `closingIssuesReferences` from GitHub, and
+refuses:
 
 * a commit-message keyword closing an issue the pull request doesn't
   declare (commit bodies; subjects too with `--include-subject`). At one
@@ -134,6 +135,18 @@ check and still close an issue its author said to leave open.
 keyword in the body but `closingIssuesReferences` doesn't list it yet,
 the refusal says to wait and run again. That field can lag a body edit
 by minutes. Nothing needs rewording.
+
+**A pull request into another branch,** such as a stack's layer: GitHub
+lists nothing in `closingIssuesReferences` for it, however long one
+waits, and the Merger asks this tool before it retargets the layer. So
+the body's own keywords that name an open issue are its declaration
+there, and the output says so. Everything else is refused as usual, a
+denial included.
+
+Only what a reader of the description sees counts there: nothing in a
+comment, in code, in a tag or in a link's definition, the reference on
+the keyword's own line, and `[#N]` only as a link to that issue. A
+keyword left out that way refuses for now (3), as before.
 
 **Without `--pr`** it reads commit messages from the range in the
 checkout and reports what they close, but compares them with no

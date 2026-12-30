@@ -48,9 +48,9 @@ def full_shas(log):
     return ["c0ffee%02d%s" % (i, "0" * 32) for i, _p in enumerate(parts(log))]
 
 
-def pr_payload(declared=(), title="t", body="", commits=1):
+def pr_payload(declared=(), title="t", body="", commits=1, into="main"):
     return {"data": {"repository": {"pullRequest": {
-        "title": title, "body": body, "commits": {"totalCount": commits},
+        "title": title, "body": body, "baseRefName": into, "commits": {"totalCount": commits},
         "closingIssuesReferences": {
             "nodes": [{"number": n} for n in declared]}}}}}
 
@@ -494,6 +494,108 @@ class AFieldThatLagsTheBody(unittest.TestCase):
             {1})
 
 
+class StackedLayer(unittest.TestCase):
+    """A pull request into another branch: GitHub lists no closing
+    reference for it, and the Merger asks before it retargets it
+    (agent-forge #1029)."""
+
+    LOG = "one\n\nfixes #1816\x00two\n\nnone\x00"
+
+    def run_main(self, body, log=None, title="t", into="feature", **kw):
+        world = the_branch(log or self.LOG, facts={
+            "title": title, "body": body, "commits": 2, "into": into},
+            **kw.pop("world", {}))
+        return world.main(("a..b", "--pr", "1819", "--include-subject"), **kw)
+
+    def test_the_body_declares(self):
+        for log, title in ((None, "t"),
+                           ("Fixes #1816\n\nx\x00two\n\nnone\x00", "t"),
+                           ("one\n\nnone\x00two\n\nnone\x00",
+                            "t (Fixes #1816)")):
+            with self.subTest(log=log, title=title):
+                code, out, err = self.run_main("Fixes #1816\n", log, title)
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("the pull request declares:   #1816\n    in "
+                              "its body; GitHub lists none for a pull "
+                              "request into feature", out)
+                self.assertIn("will close on merge:         #1816", out)
+
+    def test_into_the_default_branch_it_still_waits_for_github(self):
+        code, out, _ = self.run_main("Fixes #1816\n", into="main")
+        self.assertEqual(code, 3)
+        self.assertNotIn("in its body", out)
+        trunk = project(dict(example(), default_branch="trunk"))
+        self.assertEqual(self.run_main(
+            "Fixes #1816\n", into="trunk",
+            the_project=trunk)[0], 3)
+        self.assertEqual(self.run_main(
+            "Fixes #1816\n", into="main",
+            the_project=trunk)[0], 0)
+
+    def test_what_the_body_does_not_say_is_refused(self):
+        for body in ("nothing here", "quoting `Fixes #1816` only",
+                     "Fixes #1817"):
+            with self.subTest(body=body):
+                code, _, err = self.run_main(body)
+                self.assertEqual(code, 1)
+                self.assertIn("#1816 will close on merge", err)
+
+    # What stands in a body and GitHub doesn't act on, or may not.
+    UNSEEN = (
+        "<!-- Fixes #1816 -->",
+        "<!--\ntemplate\nFixes #1816\n-->\ntext",
+        "text\n<!-- left open\n\nFixes #1816",
+        "Closes [#1816]",
+        "Closes [#1816](https://github.com/example/other/issues/1816)",
+        "Closes [#1816](https://github.com/example/widget/issues/7)",
+        "text\n\n    Fixes #1816",
+        "text\n\n\tFixes #1816",
+        "text\r\n\r\n    Fixes #1816\r\n",
+        "[//]: # (Fixes #1816)",
+        "<a title='Fixes #1816'>x</a>",
+        "<pre>\nFixes #1816\n</pre>",
+        "Fixes\n#1816",
+        "fix <a href='x'>#1816</a>",
+        "Fixes <!-- not --> #1816",
+        "Fixes `x` #1816",
+        "<!-- ` --> `Fixes #1816`",
+        "<!-- ` --> Fixes #1816 `",
+        "`foo\n<!-- ` Fixes #1816 -->",
+        "```\nFixes #1816\n```")
+
+    def test_what_a_reader_does_not_see_declares_nothing(self):
+        for body in self.UNSEEN:
+            with self.subTest(body=body):
+                self.assertEqual(tool.body_declares(body), set())
+                self.assertNotEqual(self.run_main(body)[0], 0)
+
+    def test_what_a_reader_sees_declares(self):
+        for body in ("Fixes #1816", "This fixes: #1816.", "- closes #1816",
+                     "<!-- a template's line -->\nFixes #1816\n",
+                     "<!-- a template's line --> Fixes #1816",
+                     "<!--\n    indented\n    -->\nFixes #1816",
+                     "**Fixes #1816**, <b>closes #1816</b>",
+                     "Fixes example/widget#1816",
+                     "Fixes https://github.com/example/widget/issues/1816",
+                     "Closes [#1816](https://github.com/example/widget/"
+                     "issues/1816)",
+                     "`a` <!-- b --> Fixes #1816 `c`"):
+            with self.subTest(body=body):
+                self.assertEqual(tool.body_declares(body), {1816})
+        self.assertEqual(tool.body_declares(None), set())
+
+    def test_a_denial_in_the_body_is_refused(self):
+        code, _, err = self.run_main("This does not close #1816.\n")
+        self.assertEqual(code, 1)
+        self.assertIn("denies it", err)
+
+    def test_only_an_open_issue_is_declared(self):
+        _, out, _ = self.run_main(
+            "Fixes #1816, fixes #5, fixes #6, fixes #7\n",
+            world={"kinds": {1816: "issue", 5: "pr", 6: "closed"}})
+        self.assertIn("the pull request declares:   #1816\n", out)
+
+
 class NegatedClosers(unittest.TestCase):
 
     def test_the_instance_that_happened(self):
@@ -603,7 +705,8 @@ class PrFacts(unittest.TestCase):
     def test_title_body_and_count_are_read(self):
         facts = tool.pr_facts(1, answering(200, pr_payload(
             declared=[7], title="T", body="B", commits=3)))
-        self.assertEqual(facts, {"declared": {7}, "title": "T", "body": "B",
+        self.assertEqual(facts, {"declared": {7}, "into": None,
+                                 "title": "T", "body": "B",
                                  "commits": 3})
 
     def test_the_old_shape_still_declares(self):

@@ -70,7 +70,10 @@ that cannot be looked up is exit 2, since
 treating it as either would be wrong in one direction or the other.
 When the body declares an issue that `closingIssuesReferences` does not
 list yet, the refusal says to wait and run again: that field lags a
-body edit by minutes.
+body edit by minutes. For a pull request into another branch than the
+default one the field stays empty, so there the body's own keywords are
+the declaration: a stack's layer is judged as it will be once the
+Merger has retargeted it.
 
 **Without `--pr` this does not pretend to have read one**: findings
 are reported as half a comparison, and the summary says what was not
@@ -125,6 +128,7 @@ PROG = "forge-closing-keywords"
 # The repository whose issues a keyword can close from here.
 REPO_NAME = "example/widget"
 # The commits to judge when neither a range nor `--pr` names any.
+DEFAULT_BRANCH = "main"
 DEFAULT_RANGE = "origin/main..HEAD"
 # What refuses a pull request this check fails, and how to run it again.
 DEFAULT_ENFORCED_BY = "the Merger"
@@ -159,10 +163,11 @@ def configure(project):
     """Set the module's settings from `project`, a loaded configuration:
     `repo`, `default_branch`, and the `closing_keywords` section's
     `enforced_by` and `rerun`."""
-    global REPO_NAME, DEFAULT_RANGE, CLOSING_RE, ENFORCED_BY, RERUN
+    global REPO_NAME, DEFAULT_BRANCH, DEFAULT_RANGE, CLOSING_RE, ENFORCED_BY, RERUN
     section = project.section("closing_keywords")
     REPO_NAME = project.repo
-    DEFAULT_RANGE = "origin/%s..HEAD" % project.default_branch
+    DEFAULT_BRANCH = project.default_branch
+    DEFAULT_RANGE = "origin/%s..HEAD" % DEFAULT_BRANCH
     CLOSING_RE = closing_re(REPO_NAME)
     ENFORCED_BY = section.get("enforced_by", DEFAULT_ENFORCED_BY)
     RERUN = section.get("rerun", DEFAULT_RERUN)
@@ -193,6 +198,55 @@ def blank_code(text):
         return re.sub(r"[^\n]", " ", match.group(0))
 
     return CODE_SPAN_RE.sub(blank, CODE_FENCE_RE.sub(blank, text))
+
+
+# What a reader of the rendered description doesn't see, or sees as code:
+# an HTML comment (one left open runs to the end), a `<pre>` or `<code>`
+# element, any other tag with its attributes, a link's definition
+# (`[//]: # (...)` is a common way to hide a line), and, by INDENTED_RE,
+# a line indented as code.
+HIDDEN_RES = (
+    re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL),
+    re.compile(r"<(pre|code)\b.*?(?:</\1\s*>|\Z)",
+               re.DOTALL | re.IGNORECASE),
+    re.compile(r"</?[a-z][^<>]*>", re.IGNORECASE),
+    re.compile(r"^[ >]*\[[^\]\n]*\]:.*$", re.MULTILINE))
+INDENTED_RE = re.compile(r"^(?: {4}| {0,3}\t).*$", re.MULTILINE)
+
+
+def body_declares(text):
+    """The issues a body declares by itself, where GitHub lists none.
+
+    `refs` finds more than GitHub acts on, which is right while a find
+    only refuses. Here one permits, so this reads narrowly and, in doubt,
+    leaves a keyword out: only what stands in plain text (HIDDEN_RES,
+    INDENTED_RE, `blank_code`), with its reference on the same line, and `[#N]` only
+    as a link to that very issue."""
+    def blank(match):
+        return re.sub(r"[^\n]", " ", match.group(0))
+
+    text = (text or "").replace("\r\n", "\n")
+    shown = text
+    for pattern in HIDDEN_RES:
+        shown = pattern.sub(blank, shown)
+    # A backtick in a comment can pair with one outside it: what either
+    # reading takes for code is left out. The indent is the text's own,
+    # not what a blanked comment leaves. NUL and not a space stands for
+    # what is left out, so that it never joins a keyword to a number.
+    shown = "".join(a if a == b == c == d else "\0" for a, b, c, d in
+                    zip(text, blank_code(shown), blank_code(text),
+                        INDENTED_RE.sub(blank, text)))
+    found = set()
+    for line in shown.split("\n"):
+        for match in CLOSING_RE.finditer(line):
+            number = int(next(g for g in match.groups() if g))
+            if "[" in match.group(0) and not re.match(
+                    r"\]\(https?://github\.com/%s/issues/%d[)#]"
+                    % (re.escape(REPO_NAME), number),
+                    line[match.end():], re.IGNORECASE):
+                continue
+            found.add(number)
+    return found
 
 
 # Where a `--check-body` text is going. A code span disarms a keyword in
@@ -426,7 +480,7 @@ def subject_closers(messages):
 
 
 QUERY = ("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r)"
-         "{pullRequest(number:$n){title body commits{totalCount}"
+         "{pullRequest(number:$n){title body baseRefName commits{totalCount}"
          " closingIssuesReferences(first:50){nodes{number"
          " repository{nameWithOwner}}}}}}")
 
@@ -434,8 +488,13 @@ QUERY = ("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r)"
 def pr_facts(pr, github, repo=None):
     """What the pull request says about itself, or None if unreadable:
     {"declared": closingIssuesReferences' numbers (another repository's
-    left out), "title", "body",
-    "commits": the count, or None}."""
+    left out), "title", "body", "commits": the count, or None,
+    "into": the branch it is into, when that isn't the default one}.
+
+    GitHub lists no closing reference for a pull request into another
+    branch, however long one waits. Its body's own keywords that name an
+    open issue are what it declares then (`body_declares`), as they will
+    be once it is into the default branch."""
     owner, _, name = (repo or REPO_NAME).partition("/")
     status, doc = github.graphql(QUERY, {"o": owner, "r": name, "n": pr})
     if status != 200:
@@ -447,7 +506,13 @@ def pr_facts(pr, github, repo=None):
     except (KeyError, TypeError):
         return None
     commits = (node.get("commits") or {}).get("totalCount")
-    return {"declared": declared_,
+    into = node.get("baseRefName")
+    into = into if into and into != DEFAULT_BRANCH else None
+    if into:
+        declared_ |= {number for number in
+                      body_declares(node.get("body"))
+                      if is_issue(number, github, repo) is True}
+    return {"declared": declared_, "into": into,
             "title": node.get("title") or "",
             "body": node.get("body") or "",
             "commits": commits if isinstance(commits, int) else None}
@@ -926,6 +991,9 @@ def judge(argv=None, run=proc.sh, call=forge_github.api_call,
             err("could not read pull request %s's title and body, so what "
                 "the merge will close was not judged" % args.pr)
             return 2
+        if facts["into"] and known:
+            print("    in its body; GitHub lists none for a pull request "
+                  "into %s" % facts["into"])
         lagging = field_lags_body(facts)
     for number in sorted(undeclared):
         where = carriers.get(number)
