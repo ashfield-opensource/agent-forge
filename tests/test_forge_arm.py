@@ -361,6 +361,36 @@ class Ticking(Case):
         self.run_tool("--tick")
         self.assertEqual(self.out, ["APPROVED #7 aaaaaaaaaa"])
 
+    def test_the_quick_context_counts_by_the_checks_poster(self):
+        train = self.train_project({"context": "vm/check-head"})
+        self.waits([status("vm/check-head", "success", by=LOGIN),
+                    status("vm/mac", "success")], train)
+
+    def test_a_merger_by_another_name_is_the_poster(self):
+        data = example()
+        data.setdefault("labels", {})["armed"] = LABEL
+        data["machinery"]["Lander"] = data["machinery"].pop("Merger")
+        data["merge"]["merger"] = "Lander"
+        del data["checks"]["poster"]
+        lander = config.Project(data, str(EXAMPLE))
+        self.waits([status(MAIN, "success"), status("vm/mac", "success")],
+                   lander)
+        self.gh.statuses[SHA] = [
+            status(MAIN, "success", by=lander.bot_login("Lander")),
+            status("vm/mac", "success")]
+        self.run_tool("--tick", project=lander)
+        self.assertEqual(self.out, ["APPROVED #7 aaaaaaaaaa"])
+
+    def test_a_check_with_a_verdict_before_not_run_isnt_said(self):
+        self.waits([status("vm/mac", "success", paths.NOT_RUN),
+                    status("vm/mac", "success"), status(MAIN, "pending")])
+        self.assertEqual(self.out, [])
+
+    def test_only_the_context_that_was_not_run_is_said(self):
+        self.waits([status("vm/other", "success", paths.NOT_RUN),
+                    status(MAIN, "success")])
+        self.assertEqual(self.out, [])
+
     def test_a_status_past_the_first_page_is_found(self):
         self.gh.statuses[SHA] = [status("alive", "success")] * 150 + [
             status("vm/mac", "failure"), status(MAIN, "success")]

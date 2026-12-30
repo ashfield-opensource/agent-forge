@@ -141,7 +141,8 @@ With [`train_merge`](config.md) the required approvals must be 0. A
 train goes in as a pull request of its own, which the Merger opens and
 nobody reviews: its members are what was approved. GitHub refuses it
 while the branch requires any approval, and then each member merges on
-its own, so trains save nothing; the Merger then tries one less and less
+its own, so trains save nothing (with `merge.gate_tier` "train" nothing
+merges until it takes one); the Merger then tries one less and less
 often, and messages the agents `merge.stall_alert` names once. With 0,
 GitHub lets anyone with Contents: write merge a green pull request that
 nobody has reviewed, and the agents' Apps have it. So restrict who can

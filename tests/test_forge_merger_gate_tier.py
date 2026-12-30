@@ -227,6 +227,19 @@ class TickTrains(RepoCase):
         self.assertEqual([(d["action"], d.get("train"))
                           for d in record["decisions"]], [("MERGE", True)])
 
+    def test_after_any_other_refusal_its_member_is_updated(self):
+        # Only a refusal for want of a review keeps it as it is (#979).
+        self.advance_main("later.txt", "later\n")
+        self.quick_tick([self.item()])
+        [entry] = self.entries()
+        record, _ = self.quick_tick(
+            [self.item()], minutes=1, check_state={"results": {
+                entry["sha"]: {"tree": entry["tree"], "ok": True}}},
+            refuse=lambda method, path: "HTTP 409: try again"
+            if path.endswith("/merge") else None)
+        self.assertEqual([(d["action"], d["pr"])
+                          for d in record["decisions"]], [("UPDATE", 5)])
+
     def test_without_a_quick_green_nothing_is_predicted(self):
         record, _ = self.tick([self.item()], conclusions=(), live=True,
                               run=self.run_git)

@@ -10072,9 +10072,8 @@ def train_merge(repo, state_dir, entries, queue, main_tip, check_state,
         # request too, which no owner gives it: it would be refused
         # (agent-forge #459). Not a failure, so no TRAIN-MERGE line.
         out("TRAIN-SKIP %s: %s changes code-owned paths, whose owner's "
-            "review GitHub requires on the train's pull request; each "
-            "member merges on its own"
-            % (span, ", ".join("#%d" % n for n in owned)))
+            "review GitHub requires on the train's pull request; %s"
+            % (span, ", ".join("#%d" % n for n in owned), members_alone()))
         return [], numbers
     if gated is not None:
         kept = gated(entries)

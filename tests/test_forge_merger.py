@@ -1372,6 +1372,16 @@ class TrainCodeOwned(TrainSetup):
             ["git", "-C", self.repo.origin, "rev-parse", "-q", "--verify",
              "forge/train-5-6"], capture_output=True).returncode, 0)
 
+    def test_it_says_what_becomes_of_the_members(self):
+        self.owners(True, [("g.txt", ["@owner"])])
+        self.merge()
+        self.assertTrue(self.lines[-1].endswith(
+            "; each member merges on its own"), self.lines)
+        with mock.patch.object(m, "GATE_TIER", "train"):
+            self.merge()
+        self.assertTrue(self.lines[-1].endswith(
+            "; its members wait for a train"), self.lines)
+
     def test_unowned_members_still_merge_as_a_train(self):
         self.owners(True, [("docs/", ["@owner"])])
         self.assertEqual(self.merge(), ([5, 6], []))
@@ -15379,6 +15389,21 @@ class TrainUncleared(RepoCase):
         self.assertEqual(sent, ["LeadDev"])
         self.assertFalse(any(w[1].endswith("/pulls")
                              for w in self.github.writes))
+
+    def test_a_refused_trains_member_behind_main_is_updated(self):
+        # agent-forge #979: with merge.gate_tier "head" it merges alone,
+        # so it doesn't wait for a train GitHub doesn't take.
+        m.configure(project(test_ahead=dict(self.AHEAD, trains="live")))
+        item = self.member(7, self.old, [("c.txt", "c\n")])
+        prs = [item, self.member(8, self.old, [("d.txt", "d\n")])]
+        self.tick(prs, conclusions=(None,), live=True)
+        self.green_tick(
+            prs, self.ahead_json()["entries"][-1],
+            refuse=lambda method, path: TrainReviewRequired.SAYS
+            if path.endswith("/merge") else None)
+        self.assertEqual([w[1] for w in self.github.writes
+                          if w[1].endswith("/update-branch")],
+                         [SLUG + "/pulls/7/update-branch"])
 
     def test_a_member_that_needs_an_owner_there_is_left_out(self):
         # No ruleset asks for the owner's review, and the state directory
