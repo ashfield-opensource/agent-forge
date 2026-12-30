@@ -18,7 +18,7 @@ import unittest
 import urllib.error
 from unittest import mock
 
-from agent_forge import config
+from agent_forge import config, markers
 from agent_forge import rules_default as rules
 from tests.helpers import example, load_tool
 
@@ -1183,6 +1183,160 @@ class StateCase(unittest.TestCase):
     def wakes(self):
         with open(os.path.join(self.dir, "wakes.jsonl")) as handle:
             return [json.loads(line) for line in handle]
+
+
+class UncountedArm(StateCase):
+    """Rule 29 (agent-forge #956): the build check said that the armed
+    label isn't counted on this head, so a reviewer has the turn."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(rules, "ARMED", "Review:armed")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def note(self, at=T1, sha=HEAD, who=MERGER, cid=701):
+        return comment(who, at, markers.uncounted_start("Review:armed", sha)
+                       + " it is too old. It waits.\n\nArm it again.\n\n"
+                       "Written by a tool.", cid)
+
+    def node(self, *comments, state="PENDING", labels=("Review:armed",),
+             **kw):
+        return pr_node(labels=list(labels), comments=list(comments),
+                       statuses=[status(state)], **kw)
+
+    def decide(self, *comments, on=ROSTER, **kw):
+        prs, _ = r.fetch(FakeGitHub(response([self.node(*comments, **kw)],
+                                             [])))
+        return rules.route_pr(prs[0], on, NOW)
+
+    def test_a_reviewer_is_woken_with_the_reason_and_the_remedy(self):
+        for state in ("PENDING", "SUCCESS"):
+            d = self.decide(self.note(), state=state)
+            PullRequestRules.assertTurn(self, d, "Reviewer", 29, T1)
+            self.assertEqual(d["line"], (
+                "#41 its armed label isn't counted at 5b257c8 (comment 701): "
+                "it is too old. It waits. Arm it again."))
+
+    def test_the_check_and_the_router_agree_on_the_note(self):
+        pc = load_tool("forge-pr-check")
+        for name, value in (("ARMED_LABEL", "Review:armed"),
+                            ("REVIEWER_LOGINS", frozenset({"x"}))):
+            patcher = mock.patch.object(pc, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for why in ("stale", "unbound", "not-reviewer"):
+            d = self.decide(comment(MERGER, T1,
+                                    pc.uncounted_text(HEAD, why, "x")))
+            self.assertEqual((d["who"], d["rule"]), ("Reviewer", 29), why)
+
+    def test_nobody_without_a_note_for_this_head(self):
+        for comments in ((), (self.note(sha=OLD),),
+                         (self.note(who=LEADDEV),)):
+            d = self.decide(*comments)
+            self.assertEqual((d["who"], d["rule"]), (None, 5))
+            d = self.decide(*comments, state="SUCCESS")
+            self.assertEqual((d["who"], d["rule"]), (None, 8))
+
+    def test_nobody_once_a_reviewer_has_answered(self):
+        again = comment(REVIEWER, T2, markers.armed_text(HEAD), 702)
+        self.assertEqual(self.decide(self.note(), again)["rule"], 5)
+        # What it said before the note is no answer to it.
+        d = self.decide(comment(REVIEWER, T0, markers.armed_text(HEAD), 700),
+                        self.note())
+        self.assertEqual((d["who"], d["rule"]), ("Reviewer", 29))
+        # The author's comment isn't one either.
+        d = self.decide(self.note(), comment(LEADDEV, T2, "ping", 702))
+        self.assertEqual((d["who"], d["rule"]), ("Reviewer", 29))
+
+    def armed_at(self, node, *times, label="Review:armed"):
+        """`node` whose `label` was put on at each of `times`."""
+        node["labelEvents"] = {"nodes": [
+            {"createdAt": at, "label": {"name": label}} for at in times]}
+        return node
+
+    def test_arming_again_ends_the_turn_without_a_new_comment(self):
+        # forge-arm posts no second `Armed at` comment for a head it has
+        # named: it only takes the label off and puts it on anew.
+        named = comment(REVIEWER, T0, markers.armed_text(HEAD), 700)
+
+        def rule(state, *times, **kw):
+            prs, _ = r.fetch(FakeGitHub(response([self.armed_at(self.node(
+                named, self.note(), state=state), *times, **kw)], [])))
+            d = rules.route_pr(prs[0], ROSTER, NOW)
+            return d["who"], d["rule"]
+        self.assertEqual(rule("PENDING", T0), ("Reviewer", 29))
+        self.assertEqual(rule("PENDING", T0, T2), (None, 5))
+        self.assertEqual(rule("SUCCESS", T0, T2), (None, 8))
+        # Another label is no arm.
+        self.assertEqual(rule("PENDING", T2, label="Bug"), ("Reviewer", 29))
+
+    def test_a_run_while_the_label_is_off_wakes_nobody_twice(self):
+        named = comment(REVIEWER, T0, markers.armed_text(HEAD), 700)
+        nodes = [self.armed_at(self.node(named, self.note()), T0),
+                 self.armed_at(self.node(named, self.note(), labels=()), T0),
+                 self.armed_at(self.node(named, self.note()), T0, T2)]
+        for hours, node in enumerate(nodes):
+            self.run_router([node],
+                            when=NOW + datetime.timedelta(hours=hours))
+        self.assertEqual([who for who, _ in self.posts], ["WidgetReviewer"])
+
+    def test_a_note_by_an_instances_own_poster_counts(self):
+        note = self.note(who=HELPER)
+        self.assertEqual(self.decide(note)["rule"], 5)
+        data = example()
+        data["checks"]["instances"] = {"mac": {
+            "host": "mac1", "context": "mac/x", "poster": "Helper",
+            "steps": data["checks"]["steps"]}}
+        data.setdefault("labels", {})["armed"] = "Review:armed"
+        self.addCleanup(r.configure, config.Project(example(), None))
+        r.configure(config.Project(data, None))
+        self.assertEqual(self.decide(note)["rule"], 29)
+        self.assertEqual(self.decide(self.note())["rule"], 29)
+        self.assertEqual(self.decide(self.note(who=LEADDEV))["rule"], 5)
+
+    def test_nobody_once_reviewed_or_with_the_label_off(self):
+        d = self.decide(self.note(at=T2),
+                        reviews=[review(REVIEWER, "APPROVED", T1)])
+        self.assertEqual((d["who"], d["rule"]), (None, 5))
+        self.assertEqual(self.decide(self.note(), labels=())["rule"], 5)
+        with mock.patch.object(rules, "ARMED", None):
+            self.assertEqual(self.decide(self.note())["rule"], 5)
+
+    def test_a_red_head_is_still_its_authors(self):
+        d = self.decide(self.note(), state="FAILURE")
+        self.assertEqual((d["who"], d["rule"]), ("LeadDev", 4))
+
+    def test_the_reviewer_that_armed_this_head_is_the_one_woken(self):
+        other = TWO.login_of("RenderReviewer")
+        self.assertEqual(self.decide(self.note(), on=TWO)["who"], "Reviewer")
+        d = self.decide(comment(other, T0, markers.armed_text(HEAD), 700),
+                        self.note(), on=TWO)
+        self.assertEqual((d["who"], d["rule"]), ("RenderReviewer", 29))
+
+    def test_the_authors_own_arm_goes_to_another_reviewer(self):
+        d = self.decide(comment(REVIEWER, T0, markers.armed_text(HEAD), 700),
+                        self.note(), on=TWO, author=REVIEWER)
+        self.assertEqual((d["who"], d["rule"]), ("RenderReviewer", 29))
+
+    def test_once_a_head_across_runs(self):
+        def run(hours, *comments, **kw):
+            before = len(self.posts)
+            self.run_router([self.node(*comments, **kw)],
+                            when=NOW + datetime.timedelta(hours=hours))
+            return [who for who, _ in self.posts[before:]]
+        self.assertEqual(run(0), [])
+        self.assertEqual(run(1, self.note()), ["WidgetReviewer"])
+        for hours in (2, 5, 30):
+            self.assertEqual(run(hours, self.note()), [])
+        # A new head, whose arm isn't counted either.
+        new = "c" * 40
+        head = {"head": new, "commits": ((HEAD, 1), (new, 1))}
+        self.assertEqual(run(31, self.note(), **head), [])
+        self.assertEqual(run(32, self.note(), self.note(T3, new, cid=703),
+                             **head), ["WidgetReviewer"])
+        self.assertEqual(run(33, self.note(), self.note(T3, new, cid=703),
+                             **head), [])
 
 
 class Wakes(StateCase):

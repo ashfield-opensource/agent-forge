@@ -26,6 +26,8 @@ class ExampleRules(unittest.TestCase):
                      "lookups", "sweep", "recheck", "summary"):
             self.assertTrue(hasattr(rules, part), part)
         self.assertIn("mergeable", rules.graphql["PullRequest"])
+        # What rule 29 reads is in the copy too (agent-forge #956).
+        self.assertIn("labelEvents", rules.graphql["PullRequest"])
         # Its recheck is its decide, so the engine re-fetches nothing.
         self.assertIs(rules.recheck, rules.decide)
 

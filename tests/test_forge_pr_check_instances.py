@@ -1033,6 +1033,11 @@ class ReviewedHeads(ReviewedCase):
             "on before `" % base.SHA_A), body)
         self.assertIn("and before the comment naming it", body)
         self.assertIn("run `forge-arm` again", body)
+        # The Router reads the head, the reason and the remedy (#956).
+        sha, reason, remedy = markers.uncounted(body)
+        self.assertEqual(sha, base.SHA_A)
+        self.assertTrue(reason.startswith("it was put on before"), reason)
+        self.assertTrue(remedy.startswith("To arm this commit"), remedy)
         # It names no head as armed itself, and is no review.
         self.assertEqual(markers.armed_shas(body), set())
         self.assertTrue(markers.is_not_a_review(body))

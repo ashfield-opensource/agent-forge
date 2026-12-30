@@ -2961,14 +2961,11 @@ def load_armed(state_dir):
     return known
 
 
-def uncounted_start(sha):
-    """How `uncounted_text` starts, by which any instance's tick knows
-    that the head was told."""
-    return "%s`%s` isn't counted on %s:" % (NOT_A_REVIEW, ARMED_LABEL, sha)
-
-
 def uncounted_text(sha, why, by):
-    """The comment an armed label that isn't counted gets (#954)."""
+    """The comment an armed label that isn't counted gets (#954). Its
+    start tells any instance's tick that the head was told; its first
+    two paragraphs, the reason and the remedy, are what the Router says
+    to a reviewer (`markers.uncounted`, #956)."""
     again = ("To arm this commit, run `forge-arm` again: it names the "
              "commit in a comment, then puts the label on anew. By hand, "
              "take the label off, post the comment, and put the label on "
@@ -2987,8 +2984,8 @@ def uncounted_text(sha, why, by):
         else:
             again = "To make it count, take it off and put it on again."
     return ("%s %s. Until it counts, this commit waits as one nobody has "
-            "reviewed.\n\n%s\n\n%s" % (uncounted_start(sha), reason, again,
-                                     signature()))
+            "reviewed.\n\n%s\n\n%s" % (markers.uncounted_start(ARMED_LABEL, sha),
+                                     reason, again, signature()))
 
 
 def finish_uncounted(todo, state_dir, token, run=sh, out=print, when=None):
@@ -3005,7 +3002,8 @@ def finish_uncounted(todo, state_dir, token, run=sh, out=print, when=None):
         comments = read_comments(pr, token, run)
         if comments is None:
             continue
-        if not any(str(c.get("body") or "").startswith(uncounted_start(sha))
+        start = markers.uncounted_start(ARMED_LABEL, sha)
+        if not any(str(c.get("body") or "").startswith(start)
                    for c in comments):
             got = gh(["-X", "POST", "repos/%s/issues/%d/comments"
                       % (REPO_SLUG, pr), "-f",

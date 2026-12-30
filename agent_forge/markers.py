@@ -11,6 +11,10 @@
   agent's comment (`forge-arm` writes it, after `Not-a-review.`): the
   head that reviewer armed its approval for, so that `labels.armed`
   counts for that head only (designs/0072).
+* "`<label>` isn't counted on <sha>: <reason>", opening a comment of the
+  build check's after `Not-a-review`: the label `labels.armed` names is
+  on, but arms nothing at that head (`forge-pr-check`, #954), so
+  `forge-router` gives a reviewer the turn (#956).
 
 Only prose counts: a marker quoted in a fenced or indented code block
 is not one, so a comment can explain the markers without setting them.
@@ -29,6 +33,8 @@ DEFER_RE = re.compile(r"^Defer-until:[ \t]*(.+?)[ \t]*$",
                       re.MULTILINE | re.IGNORECASE)
 ARMED_RE = re.compile(r"\bArmed at ([0-9a-f]{40})(?![0-9A-Za-z])",
                       re.IGNORECASE)
+UNCOUNTED_RE = re.compile(r"\ANot-a-review\n\n`[^`\n]+` isn't counted on "
+                          r"([0-9a-f]{40}): ([^\n]+)\n\n([^\n]+)")
 DEFER_FORMATS = ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M%z", "%Y-%m-%d")
 
 
@@ -61,6 +67,20 @@ def armed_text(sha):
     """The comment `forge-arm` posts for an approval armed at `sha`."""
     return ("Not-a-review. Armed at %s: approval follows when the checks "
             "are green." % sha)
+
+
+def uncounted_start(label, sha):
+    """How the build check's note opens that says `label` on the head
+    `sha` isn't counted as an arm."""
+    return "Not-a-review\n\n`%s` isn't counted on %s:" % (label, sha)
+
+
+def uncounted(text):
+    """(sha, reason, remedy) of a note that opens with `uncounted_start`,
+    the reason and the remedy as it words them, or None for any other
+    text. Who wrote it is the caller's to check."""
+    found = UNCOUNTED_RE.match((text or "").replace("\r\n", "\n"))
+    return found.groups() if found else None
 
 
 def parse_time(value):

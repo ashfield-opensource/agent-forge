@@ -93,6 +93,16 @@ Then:
    `checks.approved_first` an unreviewed head runs only when no
    approved one waits, so without a review it could get neither. The
    event is the pending status, so it is said once a head;
+29. with `labels.armed` on, before rule 27, green or not: the build
+   check has said on the pull request that the label isn't counted on
+   this head (its note, or an instance's, agent-forge #954,
+   `markers.uncounted`), no review covers the head, and since the note
+   no reviewer has commented or reviewed and the label wasn't put on
+   again (its newest `LabeledEvent`): a reviewer's, "its armed label
+   isn't counted", with the note's reason and remedy (agent-forge
+   #956). Whose: the one that named this head in an `Armed at` comment,
+   else the pull request's reviewer. The event is the note, one a head, so it is said once a
+   head, never reminded;
 23. with `merge.mode` `manual` (agent-forge #274), after rule 5: green,
    and nothing it names holds it (a `Blocked-by:` item open, a
    `Defer-until:` to come, a `Status:waiting-*` label): the author's,
@@ -437,7 +447,7 @@ import hashlib
 import os
 import re
 
-from agent_forge import locks, nightly, references, state
+from agent_forge import locks, markers, nightly, references, state
 from agent_forge.router import (ONCE, Action, AddLabel, Decision, Lookup,
                                  Reminder)
 
@@ -530,6 +540,9 @@ NIGHTLY_WAKE = None
 MANUAL = False
 # `labels.armed`, set by setup: an armed pull request is no reviewer's turn.
 ARMED = None
+# Rule 29: the logins, without "[bot]", the build check and each of
+# checks.instances comment as. Set by setup.
+NOTE_POSTERS = frozenset()
 GREEN_APPROVES = False
 # `router.issue_blocked_by`: "body" (the default), or "agents": an
 # issue's `Blocked-by:` lines may be in a comment by the owner or an
@@ -549,7 +562,9 @@ PROJECT = None
 # the process's.
 ENVIRON = None
 
-# What the rules read of each open item, besides its number.
+# What the rules read of each open item, besides its number. A pull
+# request's `labelEvents` are asked for with or without `labels.armed`
+# (rule 29): a project's own rules copy this before `configure` runs.
 graphql = {
     "PullRequest": """isDraft headRefOid author { login } body
         baseRefName headRefName createdAt lastEditedAt
@@ -572,6 +587,9 @@ graphql = {
           nodes { commit { oid committedDate
             status { contexts { context state createdAt
                                 creator { login } } } } }
+        }
+        labelEvents: timelineItems(last:50, itemTypes:[LABELED_EVENT]) {
+          nodes { ... on LabeledEvent { createdAt label { name } } }
         }""",
     "Issue": """title author { login } body createdAt lastEditedAt
         labels(first:30) { nodes { name } }
@@ -621,6 +639,13 @@ def configure(project, merger_tool):
     PROJECT = project
     labels = project.section("labels")
     ARMED = labels.get("armed")
+    global NOTE_POSTERS
+    checks = project.section("checks")
+    main_poster = checks.get("poster", merger.ACT_AS)
+    NOTE_POSTERS = frozenset(project.slug(name) for name in [main_poster] + [
+        block.get("poster", main_poster)
+        for block in (checks.get("instances") or {}).values()
+        if isinstance(block, dict)])
     MERGER = merger.ACT_AS
     OWNER = project.owner.lower()
     WAITING_OWNER = labels.get("waiting_on_owner", "Status:waiting-owner")
@@ -1085,6 +1110,16 @@ def route_pr_rules(pr, roster, when=None):
         return turn(n, author, 4, status.get("createdAt") or head,
                     "%s is %s at %s" % (status.get("context")
                                         or HEAD_CONTEXT, state, head[:7]))
+    # Rule 29 (agent-forge #956): the build check doesn't count the
+    # armed label on this head, so nobody's approval is on its way.
+    if ARMED and ARMED in labels:
+        found = uncounted_arm(pr, comments, theirs, roster)
+        if found:
+            who, note, reason, remedy = found
+            return turn(n, who, 29, note.get("createdAt") or head,
+                        "its armed label isn't counted at %s (comment %s): "
+                        "%s %s" % (head[:7], note.get("databaseId"), reason,
+                                   remedy), reminder=ONCE)
     # Rule 27 (designs/0063): an unreviewed head whose check has waited
     # the cap is its reviewer's, to arm, so it can go with the approved.
     if state == "pending" and REVIEW_WAITING is not None:
@@ -1355,6 +1390,47 @@ def merger_hold(handed, head, spoke, when):
     if when - since >= merger.ROW_FOR:
         return None
     return newest
+
+
+def uncounted_arm(pr, comments, theirs, roster):
+    """Rule 29: (reviewer, note, reason, remedy) when the build check
+    said last on `pr`'s head that its armed label isn't counted there
+    (`markers.uncounted`), no review of `theirs` covers the head, no
+    reviewer has said anything since and the label wasn't put on again
+    since: `forge-arm` says nothing more on a head it named before.
+    Else None."""
+    head = pr.get("headRefOid") or ""
+    author = strip_bot(author_of(pr))
+    notes = [(c, markers.uncounted(c.get("body"))) for c in comments
+             if strip_bot(author_of(c)) in NOTE_POSTERS]
+    notes = [(c, said) for c, said in notes if said and said[0] == head]
+    if not notes:
+        return None
+    note, (_, reason, remedy) = max(
+        notes, key=lambda found: found[0].get("createdAt") or "")
+    if any(at_head(r, pr) or (r.get("state") == "APPROVED"
+                              and covers_head(r, pr)) for r in theirs):
+        return None
+    reviewers = {name: strip_bot(roster.login_of(name))
+                 for name in roster.reviewers()}
+    reviewers = {name: login for name, login in reviewers.items()
+                 if login != author}
+    since = note.get("createdAt") or ""
+    if any(((e or {}).get("label") or {}).get("name") == ARMED
+           and (e.get("createdAt") or "") > since
+           for e in (pr.get("labelEvents") or {}).get("nodes") or ()):
+        return None
+    if any(strip_bot(author_of(said)) in reviewers.values()
+           and (said.get(stamp) or "") > since
+           for said, stamp in [(c, "createdAt") for c in comments]
+           + [(r, "submittedAt") for r in theirs]):
+        return None
+    armed = {strip_bot(author_of(c)) for c in comments
+             if head in markers.armed_shas(c.get("body"))}
+    who = next((name for name, login in reviewers.items() if login in armed
+                and roster.stand_in(name) == name), None) \
+        or roster.reviewer_for(pr)
+    return (who, note, reason, remedy) if who else None
 
 
 def waiting_unreviewed(pr, status, theirs, roster, when):

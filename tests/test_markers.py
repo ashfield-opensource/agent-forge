@@ -102,6 +102,19 @@ class Armed(unittest.TestCase):
             "```\nArmed at %s\n```\n    Armed at %s" % (self.SHA, self.SHA)),
             set())
 
+    def test_an_uncounted_note_is_read_back(self):
+        # agent-forge #956.
+        text = markers.uncounted_start("Review:armed", self.SHA) \
+            + " it is old. It waits.\n\nArm it again.\n\nsigned"
+        self.assertEqual(markers.uncounted(text), (
+            self.SHA, "it is old. It waits.", "Arm it again."))
+        self.assertEqual(markers.uncounted(text.replace("\n", "\r\n")),
+                         markers.uncounted(text))
+        self.assertTrue(markers.is_not_a_review(text))
+        for other in (None, "", "> " + text, "See:\n\n" + text,
+                      text.replace(self.SHA, self.SHA[:10])):
+            self.assertIsNone(markers.uncounted(other))
+
     def test_upper_case_is_read_as_lower(self):
         self.assertEqual(markers.armed_shas("armed at " + self.SHA.upper()),
                          {self.SHA})
