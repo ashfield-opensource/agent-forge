@@ -57,7 +57,9 @@ App fields of `FORGE_AGENT` (see
 App. On a repository a person owns, the owner is the repository's own
 `owner.login`, read from GitHub. On one an organization owns, it is the
 configuration's [`owner`](../config.md#keys), so there the tool must run
-with a configuration that sets it, `--repo` or not.
+with a configuration that sets it, `--repo` or not. From
+[`merge.pin_decisions.repo`](../config.md#mergepin_decisions) it knows
+the repository where a decision's text is final.
 
 ## What it does
 
@@ -100,6 +102,14 @@ edit time only in GitHub's GraphQL API, which needs a token. So with
 `--answering body` and no token, or one that couldn't be minted, a
 comment by the owner is exit 2, not a yes.
 
+**In a repository of decisions, the text is final.** That is the one
+[`merge.pin_decisions.repo`](../config.md#mergepin_decisions) names.
+Nobody edits a decision's title or body there once it is posted: an ask
+that was ever edited, before the answer or after it, has no decision,
+and the tool exits 2 with `TEXT-EDITED`. It says so before there is an
+answer, too, so that nobody answers in vain. To change the text, ask
+again in a new issue.
+
 For each decision found, it prints:
 
     decision: comment 5696741234 by example-owner at 2026-10-02T09:15:00Z
@@ -116,7 +126,7 @@ writes to GitHub.
 | --- | --- |
 | 0 | A decision of record exists; each is printed. |
 | 1 | None does. |
-| 2 | It could not tell: the configuration was unreadable and there was no `--repo`, an organization owns the repository and no `owner` is configured, the API failed, the named comment is not on that item, a candidate was edited, the ask was edited after every decision, no token could read whether the body was edited, or a usage error (including an `--answering` that is neither a number nor `body`). A failure never reads as "no". |
+| 2 | It could not tell: the configuration was unreadable and there was no `--repo`, an organization owns the repository and no `owner` is configured, the API failed, the named comment is not on that item, a candidate was edited, the ask was edited after every decision, or at all in a repository of decisions (`TEXT-EDITED`), no token could read whether the body was edited, or a usage error (including an `--answering` that is neither a number nor `body`). A failure never reads as "no". |
 
 ## See also
 

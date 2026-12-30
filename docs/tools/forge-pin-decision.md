@@ -61,8 +61,8 @@ to go back to an older version, or to a commit no decision names.
 1. The description has one `Decision: <number>` line, outside code.
 2. That issue's body names the new commit, all 40 characters of it.
 3. The owner answered, by [forge-decision](forge-decision.md)'s rules: a
-   comment of their own, not edited, newer than the issue and its last
-   edit.
+   comment of their own, not edited, newer than the issue. The issue's
+   title and body were never edited: a change takes a new issue.
 4. A reviewer whose newest verdict approves the change quotes the id of
    the owner's **newest** such comment in that review. A later "stop"
    thus undoes an earlier yes, and after any later comment the reviewer

@@ -51,6 +51,7 @@ class PinDecision(unittest.TestCase):
         self.issue = {"created_at": "2026-10-01T00:00:00Z",
                       "body": "May %s go in?" % self.new}
         self.edited, self.author = None, "leaddevwidgetagent[bot]"
+        self.renamed = []
         self.answers = [answer(777)]
         self.reviews = [review(1, REVIEWER, self.head, body="Read 777.")]
         self.fail, self.tokens, self.minted = None, {}, "ghs_reader"
@@ -113,7 +114,10 @@ class PinDecision(unittest.TestCase):
             theirs + "/issues/12": (200, self.issue),
             theirs + "/issues/12/comments": (200, self.answers),
             "/graphql": (200, {"data": {"repository": {
-                "issueOrPullRequest": {"lastEditedAt": self.edited}}}}),
+                "issueOrPullRequest": {
+                    "lastEditedAt": self.edited, "timelineItems": {
+                        "nodes": [{"createdAt": at}
+                                  for at in self.renamed]}}}}}),
         }.get(path, (404, {}))
 
     def run_tool(self, base=None, head=None):
@@ -203,8 +207,12 @@ class PinDecision(unittest.TestCase):
         self.answers = [answer(777, updated="2026-10-03T00:00:00Z")]
         self.refused("was edited")
         self.answers = [answer(777)]
-        self.edited = "2026-10-03T00:00:00Z"
-        self.refused("edited")
+        # The text is final there: an edit before the answer counts too.
+        for when in "2026-10-01T12:00:00Z", "2026-10-03T00:00:00Z":
+            self.edited, self.renamed = when, []
+            self.refused("TEXT-EDITED: the text of decision 12 was edited")
+            self.edited, self.renamed = None, [when]
+            self.refused("TEXT-EDITED")
 
     def test_the_review_quotes_the_newest_answer(self):
         self.answers.append(answer(778, "2026-10-03T00:00:00Z"))

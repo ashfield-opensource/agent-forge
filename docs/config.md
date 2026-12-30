@@ -1266,7 +1266,7 @@ the pull request, when they have decided on that commit elsewhere
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `repo` | required | The repository of decisions, `owner/name`. |
+| `repo` | required | The repository of decisions, `owner/name`. A decision's text is final there: one whose title or body was ever edited counts for nothing, for [forge-decision](tools/forge-decision.md) too. |
 | `app` | required | The `machinery` App that reads it. It needs *Issues: read* there and nothing else. |
 | `url` | `forge-install`'s | Where agent-forge is fetched from, when the installation is run with another `--url`. |
 

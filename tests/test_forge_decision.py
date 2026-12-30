@@ -17,11 +17,12 @@ def comment(cid, at, login=OWNER, kind="User", assoc="OWNER", updated=None,
 
 class FakeGitHub:
     def __init__(self, comments, owner=OWNER, opened="2026-10-01T00:00:00Z",
-                 fail=None, org=None, membership=None, body_edited=None):
+                 fail=None, org=None, membership=None, body_edited=None,
+                 renamed=()):
         self.comments, self.owner, self.opened, self.fail = \
             comments, owner, opened, fail
         self.org, self.membership = org, membership
-        self.body_edited = body_edited
+        self.body_edited, self.renamed = body_edited, renamed
         self.tokens = set()
 
     def __call__(self, url, token, scheme="Bearer", method="GET", body=None):
@@ -30,8 +31,12 @@ class FakeGitHub:
         if self.fail and self.fail in path:
             return 502, {}
         if path == "/graphql":
-            return 200, {"data": {"repository": {"issueOrPullRequest": {
-                "lastEditedAt": self.body_edited}}}}
+            item = {"lastEditedAt": self.body_edited}
+            if "RENAMED_TITLE_EVENT" in body["query"]:
+                item["timelineItems"] = None if self.renamed is None else {
+                    "nodes": [{"createdAt": at} for at in self.renamed]}
+            return 200, {"data": {"repository": {
+                "issueOrPullRequest": item}}}
         if path.startswith("/repos/example/widget/issues/7/comments"):
             page = int(path.rsplit("page=", 1)[1])
             return 200, self.comments[(page - 1) * 100:page * 100]
@@ -126,6 +131,11 @@ class Decisions(unittest.TestCase):
         gh = FakeGitHub([ask, comment(2, "2026-10-05T00:00:00Z")])
         self.assertEqual(self.run_tool(gh), 0)
 
+    def test_a_new_title_doesnt_matter_in_an_ordinary_repository(self):
+        gh = FakeGitHub([comment(2, "2026-10-02T00:00:00Z")],
+                        renamed=["2026-10-03T00:00:00Z"])
+        self.assertEqual(self.run_tool(gh, "body"), 0)
+
     def test_an_unreadable_edit_time_is_2(self):
         yes = comment(2, "2026-10-02T00:00:00Z")
         self.assertEqual(self.run_tool(
@@ -172,6 +182,62 @@ class Decisions(unittest.TestCase):
             import io
             with contextlib.redirect_stderr(io.StringIO()):
                 self.run_tool(FakeGitHub([]), "bdoy")
+
+
+class FinalText(unittest.TestCase):
+    """In the repository `merge.pin_decisions.repo` names, a decision's
+    text isn't edited once it is posted."""
+
+    YES = comment(2, "2026-10-03T00:00:00Z")
+
+    def run_tool(self, gh, answering="body", repo="Example/Widget",
+                 environ=None):
+        data = example()
+        data["merge"]["pin_decisions"] = {"repo": repo, "app": "Merger"}
+        self.out, self.err = [], []
+        return tool.main(["--issue", "7", "--answering", answering],
+                         self.out.append, self.err.append, gh,
+                         lambda: config.Project(data, str(EXAMPLE)),
+                         {"GH_TOKEN": "t"} if environ is None else environ)
+
+    def test_a_text_never_edited(self):
+        self.assertEqual(self.run_tool(FakeGitHub([self.YES])), 0)
+        self.assertEqual(self.run_tool(FakeGitHub([])), 1)
+
+    def test_any_edit_of_body_or_title_before_or_after_the_answer(self):
+        for when in ("2026-10-01T00:00:01Z", "2026-10-02T23:59:00Z",
+                     "2026-10-04T00:00:00Z"):
+            for edit in ({"body_edited": when}, {"renamed": [when]}):
+                for comments in ([self.YES], []):
+                    with self.subTest(edit=edit, comments=len(comments)):
+                        gh = FakeGitHub(comments, **edit)
+                        self.assertEqual(self.run_tool(gh), 2)
+                        self.assertIn("TEXT-EDITED: the text of example/"
+                                      "widget#7 was edited at " + when,
+                                      self.err[0])
+                        self.assertEqual(self.out, [])
+
+    def test_an_edited_comment_as_the_ask(self):
+        ask = dict(Decisions.ASK, updated_at="2026-10-02T12:00:00Z")
+        self.assertEqual(self.run_tool(FakeGitHub([ask, self.YES]), "1"), 2)
+        self.assertIn("TEXT-EDITED", self.err[0])
+        # The item's own text isn't what was asked there.
+        self.assertEqual(self.run_tool(FakeGitHub(
+            [Decisions.ASK, self.YES], body_edited="2026-10-02T12:00:00Z"),
+            "1"), 0)
+
+    def test_edits_that_cant_be_read_are_2(self):
+        for gh in (FakeGitHub([self.YES], renamed=None),
+                   FakeGitHub([self.YES], renamed=[None]),
+                   FakeGitHub([self.YES], fail="/graphql")):
+            self.assertEqual(self.run_tool(gh), 2)
+            self.assertIn("cannot read whether", self.err[0])
+        self.assertEqual(self.run_tool(FakeGitHub([self.YES]), environ={}), 2)
+        self.assertIn("needs a token", self.err[0])
+
+    def test_another_repository_is_as_before(self):
+        gh = FakeGitHub([self.YES], body_edited="2026-10-02T00:00:00Z")
+        self.assertEqual(self.run_tool(gh, repo="example/decisions"), 0)
 
 
 class Organization(unittest.TestCase):

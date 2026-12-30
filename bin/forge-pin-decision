@@ -18,7 +18,8 @@ verdict of the configuration's `owner` there is an approval.
    an issue in that repository;
 2. the issue's body names the new commit in full;
 3. the owner answered it, by forge-decision's rules: a comment of
-   their own, not edited, newer than the issue and its last edit;
+   their own, not edited, newer than the issue, whose title and body
+   were never edited;
 4. a reviewer whose newest verdict approves this change quotes, in
    that review, the id of the owner's newest such comment. Whether its
    words are a yes is the reviewer's to read, never this tool's;
@@ -162,8 +163,7 @@ def check_decision(project, setting, pull, reviews, pins, args, old, new,
         # the Merger may post; forge-app-token says it by hand.
         raise Unknown("no token could be minted for the App that reads the "
                       "decisions") from None
-    # The body before the answer: an edit in between is then seen as one
-    # after the answer.
+    # The body before its edits are asked for: one in between is seen.
     status, issue = github.rest(token, "GET", "/repos/%s/issues/%d"
                                 % (repo, number), call=call)
     if status != 200:
@@ -174,7 +174,7 @@ def check_decision(project, setting, pull, reviews, pins, args, old, new,
     notes = []
     try:
         found = decision.decisions(repo, number, "body", token, call,
-                                   project.owner, notes)
+                                   project.owner, notes, final=True)
     except decision.Unreadable as err:
         raise Unknown(err) from None
     except decision.DecisionError as err:
