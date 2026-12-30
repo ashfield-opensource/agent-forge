@@ -9583,13 +9583,15 @@ def tree_of(wt, sha, run=sh):
 def flakes_of(state, sha, record):
     """The commits whose red verdict, on this host and step list, this
     green record's identical tree contradicts: a red that was not the
-    tree's. Nothing for a record without a tree. Only a run of the same
+    tree's. Nothing for a record without a tree, and a red only in steps
+    that nothing ran there (`still_red`) is none. Only a run of the same
     tier (designs/0055) ran the same steps."""
     if not record["ok"] or not record.get("tree"):
         return []
     return sorted(other for other, r in state["results"].items()
                   if other != sha and not r.get("ok")
-                  and not r.get("still_red")
+                  and set(r.get("failed") or [""])
+                  - set(r.get("still_red") or ())
                   and r.get("tree") == record["tree"]
                   and r.get("host") == record["host"]
                   and r.get("steps") == record["steps"]
@@ -13027,8 +13029,7 @@ def run_worker(repo, state_dir, sha, pr, run=sh, out=print, clock=now_utc,
         # Those of the default branch's red scoped steps this run left
         # out: a run of only the stale steps, or one red before them.
         still = {n: since for n, since in still.items()
-                 if n not in {r["name"] for r in results}
-                 and n not in reused}
+                 if n not in {r["name"] for r in results}}
         for r in results:
             if "results_dropped" in r:
                 log(state_dir, "RESULTS-DROPPED %s %s: %s left %d bytes in "

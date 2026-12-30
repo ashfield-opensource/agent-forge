@@ -690,8 +690,11 @@ class RedOnTheDefaultBranch(ScopedCase):
     def test_a_red_nothing_ran_is_no_flake(self):
         record = {"ok": True, "tree": "T", "host": "h", "steps": "s"}
         red = dict(record, ok=False, failed=["slow"])
-        for more, flakes in (({}, ["b" * 40]),
-                             ({"still_red": {"slow": "c"}}, [])):
+        still = {"still_red": {"slow": "c"}}
+        for more, flakes in (({}, ["b" * 40]), (still, []),
+                             # Another step did run red beside it.
+                             (dict(still, failed=["fast", "slow"]),
+                              ["b" * 40])):
             self.assertEqual(pc.flakes_of({"results": {
                 "b" * 40: dict(red, **more)}}, "a" * 40, record), flakes)
 
