@@ -2141,15 +2141,17 @@ head differs in it from any of its merge bases. git reads the paths in
 the cron checkout as the Merger reads them (agent_forge/paths.py), so
 the two never judge a head differently; when git can't say, GitHub's
 list of the pull request's files. They are read once a head and kept in
-`scope.json` in the instance's state directory; a head left out is
-judged again if its merge bases change. A glob is matched by
+`scope.json` in the instance's state directory; a head is judged again
+if its merge bases change, as when a layer below it merges, unless its
+run has started. A glob is matched by
 `fnmatchcase` on the path from the repository's top, as a reviewer's
 `reviews` globs are, so `*` crosses `/` too: `desktop/mac/*` is
 everything under `desktop/mac`. A pull request GitHub lists 3,000 or
 more files for is run. One whose files can't be read waits until they
 can (`SCOPE-UNKNOWN`). A head left out says so once in `verdicts.log`
-(`OUT-OF-SCOPE`); if it had been queued here, while labelled or before
-`pull_requests` was set, its pending status is ended with a green `not
+(`OUT-OF-SCOPE`); if it had been queued or held here, while labelled,
+before `pull_requests` was set or before a lower layer merged, its
+pending status is ended with a green `not
 run: this pull request changes no path this check runs`. A label put on
 later queues the head on the next tick. Each judgment keeps a digest of
 the `paths` it was made under: when they change, every open head is

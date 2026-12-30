@@ -3320,7 +3320,7 @@ def globs_key(globs):
 
 
 def same_bases(pr, sha, was, main_tip, checkout, run=sh):
-    """Whether `was`, SCOPE_FILE's entry for a head left out, still
+    """Whether `was`, SCOPE_FILE's entry for a head, still
     holds: its merge bases are those it was judged by. They can change
     only when the default branch moves, so git is asked only then, and
     `was` is given the tip it was asked at. An entry without bases is
@@ -3340,7 +3340,7 @@ def same_bases(pr, sha, was, main_tip, checkout, run=sh):
 
 
 def in_scope(heads, state_dir, token, run=sh, out=print, when=None,
-             checkout=None, outside=None):
+             checkout=None, outside=None, going=None):
     """`heads`, less the pull requests' heads this instance doesn't run
     (PULL_REQUESTS, designs/0034): one is run when its pull request
     carries the label, or changes a path the globs match. A draft, and
@@ -3352,11 +3352,14 @@ def in_scope(heads, state_dir, token, run=sh, out=print, when=None,
     Merger reads them, so the two never judge a head differently
     (#598); GitHub's list is the fallback. A judgment made
     under other paths than today's is made again, so a head widened
-    paths now match is queued (#576), and so is one left out whose merge
+    paths now match is queued (#576), and so is one whose merge
     bases with the default branch have changed since, or were never
-    kept: the Merger asks again every tick, and would wait for a run
-    that never came. A head left out is said once, in
-    verdicts.log. Returns (heads kept, [(pr, sha)] newly
+    kept, since the Merger asks again every tick: left out, it may now
+    be one the Merger waits for; in scope, it may have been so only by a
+    lower layer that has merged since (#1034). `going()` gives the heads
+    whose run has started, asked only then: such a one stays, since a
+    head left out here has its run stopped. A head left out is said
+    once, in verdicts.log. Returns (heads kept, [(pr, sha)] newly
     left out); `outside`, a list, gets every head left out because it
     changes none of the paths, newly or not (#615)."""
     if PULL_REQUESTS is None and TIER != "train":
@@ -3403,8 +3406,9 @@ def in_scope(heads, state_dir, token, run=sh, out=print, when=None,
         # ones configured now; widened or narrowed, the head is judged
         # again (#576).
         if "in" in was and was.get("globs") == key and (
-                was["in"] or labelled or not globs
-                or same_bases(pr, sha, was, main_tip, checkout, run)):
+                labelled or not globs
+                or same_bases(pr, sha, was, main_tip, checkout, run)
+                or was["in"] and going is not None and sha in going()):
             entry["in"] = was["in"]
             entry["globs"] = key
             entry.update((k, was[k]) for k in ("bases", "tip") if k in was)
@@ -3414,7 +3418,7 @@ def in_scope(heads, state_dir, token, run=sh, out=print, when=None,
             paths, bases = git_changed_paths(pr, sha, checkout, run)
             if paths is None:
                 paths = changed_paths(pr, token, run)
-            elif not touches(paths, globs):
+            else:
                 entry["bases"] = bases
                 if main_tip:
                     entry["tip"] = main_tip
@@ -8650,16 +8654,31 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     # An instance runs only the pull requests its block names; to the
     # rest of the tick, the others aren't open (designs/0034).
     outside = []
+    slots = slots or slots_from_env()
+    lane = FAST_LANE_S is not None and bool(checkout)
+    every_slot = list(range(1, slots + 1)) + ([LANE] if lane else []) \
+        + quick_slots()
+
+    def going():
+        """The heads whose run has started, here or on a helper."""
+        waiting = load(state_dir)
+        return {got[1] for got in (holder_fields(running(state_dir, slot))
+                                   for slot in every_slot) if got} \
+            | claimed_elsewhere(waiting, when) \
+            | {sha for sha, entry in waiting["waiting"].items()
+               if just_started(entry, when)}
     heads, dropped = in_scope(heads, state_dir, token, run, out, when,
-                              checkout, outside)
+                              checkout, outside, going)
+    # Those of them held for a release (designs/0064) have a pending
+    # status, which `reviewed` below forgets with them.
+    known = load_reviewed(state_dir) if dropped and REVIEWED_HEADS else {}
+    held_out = {sha for _, sha in dropped
+                if isinstance(known.get(sha), dict)
+                and known[sha].get("held") and known[sha].get("posted")}
     if post is not None:
         finish_early_outside(early_outside(outside), state_dir, token, run,
                              out, when)
-    slots = slots or slots_from_env()
-    lane = FAST_LANE_S is not None and bool(checkout)
-    holders = {slot: running(state_dir, slot)
-               for slot in list(range(1, slots + 1)) + ([LANE] if lane else [])
-               + quick_slots()}
+    holders = {slot: running(state_dir, slot) for slot in every_slot}
     fields = {slot: holder_fields(h) for slot, h in holders.items()}
     busy = {f[1] for f in fields.values() if f}
     head_of_main = main_head(checkout, run) \
@@ -8759,9 +8778,10 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             # land after the rerun's pending and stand over the run.
             held = [item for item in held
                     if not (item[2] == "carried" and item[1] in uncarried)]
-        # One left out after it was queued here has a pending status
-        # that would otherwise never end.
-        unrun = [(pr, sha) for pr, sha in dropped if sha in state["waiting"]]
+        # One left out after it was queued or held here has a pending
+        # status that would otherwise never end.
+        unrun = [(pr, sha) for pr, sha in dropped
+                 if sha in state["waiting"] or sha in held_out]
         # designs/0073: a red train's suspects' own heads, queued early.
         # With none (or the switch off) a moved cover still goes back.
         suspects_own(state, heads, suspects, busy, when)

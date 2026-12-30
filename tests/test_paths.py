@@ -180,6 +180,33 @@ class BothTools(tfm.RepoCase):
                 self.repo.path, tfm.pr(6, tfm.T1, head=head),
                 self.repo.main_tip(), {}, globs, None), applies)
 
+    def test_a_layer_in_scope_by_the_one_below_is_out_once_that_merged(self):
+        """agent-forge #1034: both tools change their answer together."""
+        self.start("below")
+        lower = self.repo.commit("mac/x.txt", "x\n", "lower")
+        self.start("above", lower)
+        plain = self.repo.commit("upper.txt", "upper\n", "upper")
+        self.start("own", lower)
+        own = self.repo.commit("mac/y.txt", "y\n", "upper, in scope")
+        self.missing, self.fetches, self.fetched = set(), True, 0
+
+        def asked(head, state_dir):
+            merger = m.in_scope(
+                self.repo.path, tfm.pr(6, tfm.T1, head=head),
+                self.repo.main_tip(), {}, ("mac/*",), None)
+            self.assertIs(self.scoped(head, state_dir), merger)
+            return merger
+        with tempfile.TemporaryDirectory() as one, \
+                tempfile.TemporaryDirectory() as two:
+            self.assertTrue(asked(plain, one))
+            self.assertTrue(asked(own, two))
+            self.start("main")
+            self.repo.commit("z.txt", "z\n", "on main")
+            self.repo.merge(lower)
+            self.repo.push("main")
+            self.assertFalse(asked(plain, one))
+            self.assertTrue(asked(own, two))
+
     def test_a_step_leaves_the_upper_layer_out(self):
         head = self.upper_layer()
         with mock.patch.object(pc, "SCOPED", {

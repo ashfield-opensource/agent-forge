@@ -524,6 +524,79 @@ class PullRequestsFromGit(PullRequests):
         self.tick(head, diff={8: "desktop/mac/App.swift\n"})
         self.assertEqual(sorted(self.state()["waiting"]), [base.SHA_B])
 
+    LOWER = {8: "desktop/mac/App.swift\nweb/src/app.ts\n"}
+
+    def lower_merges(self):
+        self.main_tip, self.bases = "a" * 40, ("c" * 40,)
+
+    def test_a_head_in_scope_only_by_a_merged_layer_is_left_out(self):
+        # agent-forge #1034.
+        head, posts = [(8, base.SHA_B, "false", [])], []
+        with mock.patch.object(pc.quiet, "live", lambda *a: ["hold"]), \
+                mock.patch.object(pc.quiet, "describe", lambda h: h), \
+                mock.patch.object(pc, "QUIET_DIR", "/quiet"):
+            # Queued, not started: a hold on the host.
+            self.tick(head, diff=self.LOWER)
+            self.assertEqual(sorted(self.state()["waiting"]), [base.SHA_B])
+            self.main_tip = "f" * 40
+            self.tick(head, diff=self.LOWER)
+            self.assertEqual(self.git_calls("diff"), [])
+            self.assertEqual(sorted(self.state()["waiting"]), [base.SHA_B])
+            self.lower_merges()
+            self.tick(head, post=lambda *a: posts.append(a) or True)
+        self.assertEqual(self.state()["waiting"], {})
+        self.assertEqual(posts, [(base.SHA_B, "success",
+                                  pc.OUT_OF_SCOPE_TEXT)])
+        self.assertEqual(sum("OUT-OF-SCOPE" in l for l in self.lines), 1)
+
+    def unstarted(self, sha, **marks):
+        """The head waits still, with `marks` on its entry."""
+        state = self.state()
+        state["waiting"][sha].pop("started", None)
+        state["waiting"][sha].update(marks)
+        self.write_state(state)
+
+    def test_a_head_in_scope_by_its_own_files_stays(self):
+        head = [(7, base.SHA_A, "false", [])]
+        self.tick(head)
+        self.unstarted(base.SHA_A)
+        self.lower_merges()
+        self.tick(head)
+        self.assertEqual(sorted(self.state()["waiting"]), [base.SHA_A])
+        self.assertEqual(len(self.git_calls("diff")), 1)
+        self.unstarted(base.SHA_A)
+        # Judged by the new bases now, and not asked again under them.
+        self.tick(head)
+        self.assertEqual(self.git_calls("merge-base"), [])
+
+    def test_one_whose_run_has_started_is_left_alone(self):
+        head = [(8, base.SHA_B, "false", [])]
+        stopped = []
+        line = "#8 %s %s pid=4242" % (base.SHA_B, pc.iso(T0))
+        mark = {"until": pc.iso(T0 + datetime.timedelta(minutes=5)),
+                "host": "other"}
+        for how in ("a slot", "just started", "a helper"):
+            with self.subTest(how=how):
+                self.main_tip, self.bases = "d" * 40, ("e" * 40,)
+                path = os.path.join(self.state_dir, pc.SCOPE_FILE)
+                if os.path.exists(path):
+                    os.unlink(path)
+                self.tick(head, diff=self.LOWER)
+                self.unstarted(base.SHA_B, **{
+                    "just started": {"started": pc.iso(T0)},
+                    "a helper": {"claimed": mark}}.get(how, {}))
+                self.lower_merges()
+                with mock.patch.object(
+                        pc, "running", lambda d, slot=1: line
+                        if how == "a slot" else None), \
+                        mock.patch.object(pc.os, "killpg",
+                                          lambda *a: stopped.append(a)):
+                    self.tick(head)
+                self.assertIn(base.SHA_B, self.state()["waiting"])
+        self.assertEqual(stopped, [])
+        self.assertFalse(any("OUT-OF-SCOPE" in l or "SUPERSEDED" in l
+                             for l in self.lines))
+
     def test_an_answer_from_an_older_version_is_judged_again(self):
         self.tick([(8, base.SHA_B, "false", [])])
         path = os.path.join(self.state_dir, pc.SCOPE_FILE)
@@ -1667,6 +1740,21 @@ class EarlyLabelOutOfScope(ReviewedCase):
         self.assertEqual([s[1] for s in self.spawned], [base.SHA_A])
         self.assertEqual(self.calls(is_comment), [])
         self.assertEqual(self.said("EARLY-OUTSIDE"), [])
+
+    def test_a_held_head_left_out_later_is_not_left_pending(self):
+        # agent-forge #1034: in scope by a lower layer that has merged.
+        head = [(7, base.SHA_A, "false", [])]
+        self.tick(head)
+        self.assertEqual([p[:2] for p in self.posts],
+                         [(base.SHA_A, "pending")])
+        self.posts.clear()
+        pc.configure(config.Project(reviewed_mac(
+            {"early_label": "run-early"}, pull_requests=dict(
+                SCOPE, paths=["other/*"])), None), "mac")
+        for _ in range(2):
+            self.tick(head)
+        self.assertEqual(self.posts, [(base.SHA_A, "success",
+                                       pc.OUT_OF_SCOPE_TEXT)])
 
     def test_a_draft_is_left_alone(self):
         self.tick([(8, base.SHA_B, "true", ["run-early"])])
