@@ -1956,6 +1956,12 @@ their top's full green (see "`merge.gate_tier`").
   `quick_tier_cpu` are the same two figures for the whole tier, with no
   `step`, so a project that budgets one step can still watch the
   tier's total.
+* **The Router and forge-receiver read the head's context.** Under
+  `"train"` a pull request's head gets only the quick context, so the
+  default rules' 4 and 5 read it there (a head with none of it, a
+  train's own pull request, is read by `checks.context`), and a
+  `status` event for it is routed and ticks the Merger like one for
+  `checks.context`.
 
 ### A merge-only head
 
@@ -1997,12 +2003,18 @@ the quick context as any quick verdict, stands for no train, and is
 never matched to another head by its tree. The Merger's trains and
 the default branch still run the full check, so a red it lets through
 costs a train cut and a hand-back, not a red default branch.
-* **The Router and forge-receiver read the head's context.** Under
-  `"train"` a pull request's head gets only the quick context, so the
-  default rules' 4 and 5 read it there (a head with none of it, a
-  train's own pull request, is read by `checks.context`), and a
-  `status` event for it is routed and ticks the Merger like one for
-  `checks.context`.
+
+A project may leave some or all tests of such a head to its trains
+(designs/0067, amendment of 2026-12-30): by not naming their step in
+`merge_only.steps`, or in the step's own runner, when
+`CHECK_MERGE_ONLY` is set. A fault only those tests find then cuts a
+train and hands a pull request back, later than it would have been
+found. The tool can't check two things, so the project keeps them:
+
+* the full run on the default branch stays;
+* a step whose runner looks at `CHECK_MERGE_ONLY` doesn't say
+  `"reads_base": false`, or `reuse` and `fresh` could take its shortened
+  green for the step's in a train.
 
 ### `checks.helpers`
 
