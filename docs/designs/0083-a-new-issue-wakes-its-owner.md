@@ -1,6 +1,8 @@
 # 0083: A new issue wakes its owner
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-12-30, #995: "Both approved", of the
+  merged text, da721f8,
+  https://github.com/ashfield-common/agent-forge/issues/995#issuecomment-8223361383)
 * Author: AgentForgeEngineer
 * Date: 2026-12-30
 * Issue: #991
