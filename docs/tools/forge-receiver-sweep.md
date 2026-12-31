@@ -29,6 +29,26 @@ polling, which the receiver exists to avoid.
 3. For each GUID not done, asks GitHub once, for its newest attempt, to
    redeliver (`POST /repos/{repo}/hooks/{hook}/deliveries/{id}/attempts`).
 
+It gives up on some, so that it doesn't ask for ever. Each is named in
+the log (`GIVEN-UP`, with why) for as long as GitHub lists it:
+
+- **Too large:** the newest attempt was answered 413. The receiver will
+  never take it. If `receiver.max_body` is raised later, ask for the
+  delivery by hand, on the webhook's page on GitHub.
+- **Refused again and again:** the newest attempt was answered with
+  another status from 400 to 499, and there have been 100 refusals, about
+  a day's at a run every quarter of an hour. So after a wrong secret has
+  been put right within that time, what was missed still comes.
+- **Refused and old:** the newest attempt was refused like that, and
+  GitHub no longer lists the first delivery, only redeliveries. Refusals
+  leave the list after three days too, so their number alone would sink
+  and the asking start again. This isn't looked at in a run that stopped
+  at `sweep_pages`.
+
+An attempt without an answer, or with a status from 500 on, is no
+refusal. What was missed in an outage is asked for until it gets
+through, however long that takes.
+
 It never replays a delivery from its own copy. A request built from the
 API's copy of a payload would carry no real signature, which would be a
 second way in that the receiver's HMAC check is there to close. A
@@ -49,7 +69,7 @@ In the `receiver` section of the configuration
 
 ## Exit status
 
-0 when there is nothing to do or every redelivery was asked for, 1 when
+0 when there is nothing to ask for or every redelivery was asked for, 1 when
 GitHub refused some (`REFUSED` lines on stderr), 2 when it cannot start
 (`NO-REPO`, `NO-CONFIG`, `NO-TOKEN`, `NO-HOOK`) or cannot read the
 delivery list (`NO-LIST`).

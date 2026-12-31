@@ -152,6 +152,102 @@ class Main(unittest.TestCase):
         self.assertEqual(self.run_main(), 0)
         self.assertEqual(self.posted, [])
 
+    def refused(self, code, times, first=True):
+        """`times` attempts of one GUID, newest first, the first of them
+        the original unless GitHub no longer lists it."""
+        self.deliveries = [
+            dict(delivery(n % 60, "a", "failed"), id=n, status_code=code,
+                 redelivery=not (first and n == 1))
+            for n in range(times, 0, -1)]
+
+    def test_one_that_is_too_large_is_named_and_not_asked_for(self):
+        self.refused(413, 1)
+        self.deliveries.append(delivery(5, "b", "failed"))
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(len(self.posted), 1)
+        self.assertIn("/deliveries/9000000000000000005/", self.posted[0])
+        self.assertIn("  GIVEN-UP 1 issues/opened code=413 "
+                      "2026-12-04T07:00:01: too large for the receiver, not "
+                      "asked for again", self.lines)
+        self.assertIn("2 deliveries in the window, 2 GUIDs, 1 to redeliver",
+                      self.lines)
+
+    def test_only_the_newest_attempt_says_that_it_is_too_large(self):
+        self.refused(413, 2)
+        self.deliveries[0]["status_code"] = 401
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(len(self.posted), 1)
+
+    def test_one_that_is_refused_is_asked_for_up_to_the_limit(self):
+        for code in (400, 401, 499):
+            for times, asked in ((1, 1), (sw.ATTEMPTS - 1, 1),
+                                 (sw.ATTEMPTS, 0)):
+                with self.subTest(code=code, times=times):
+                    self.posted, self.lines = [], []
+                    self.refused(code, times)
+                    self.assertEqual(self.run_main(), 0)
+                    self.assertEqual(len(self.posted), asked)
+                    self.assertEqual(
+                        any("refused 100 times, not asked" in l
+                            for l in self.lines), not asked)
+
+    def test_attempts_during_an_outage_are_no_refusals(self):
+        self.refused(401, sw.ATTEMPTS + 5)
+        for d in self.deliveries[1:7]:
+            d["status_code"] = 502
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(len(self.posted), 1)
+        # Nor does one end the asking, after however many refusals.
+        self.refused(401, sw.ATTEMPTS + 5)
+        self.deliveries[0]["status_code"] = 502
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(len(self.posted), 2)
+
+    def test_each_delivery_has_its_own_count(self):
+        self.refused(401, sw.ATTEMPTS)
+        self.deliveries.insert(0, dict(delivery(5, "b", "failed"),
+                                       status_code=401, redelivery=False))
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(len(self.posted), 1)
+        self.assertIn("/deliveries/9000000000000000005/", self.posted[0])
+
+    def test_an_outage_has_no_limit(self):
+        for code in (0, None, 500, 502):
+            with self.subTest(code=code):
+                self.posted = []
+                self.refused(code, sw.ATTEMPTS + 5)
+                self.assertEqual(self.run_main(), 0)
+                self.assertEqual(len(self.posted), 1)
+
+    def test_an_outage_may_outlast_githubs_list(self):
+        self.refused(502, 280, first=False)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(len(self.posted), 1)
+
+    def test_one_refused_whose_first_delivery_is_gone_is_given_up(self):
+        self.refused(401, 3, first=False)
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(self.posted, [])
+        self.assertTrue(self.lines[1].endswith(
+            ": refused, and its first delivery is too old for GitHub's list, "
+            "not asked for again"), self.lines)
+
+    def test_but_not_when_the_first_may_lie_beyond_the_pages_read(self):
+        self.data["receiver"]["sweep_pages"] = 1
+        self.write()
+        self.refused(401, 101)
+        for d in self.deliveries[5:]:
+            d["status_code"] = 502
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(len(self.posted), 1)
+
+    def test_the_log_names_ten_given_up(self):
+        self.deliveries = [dict(delivery(n, "g%d" % n, "failed"),
+                                status_code=413) for n in range(12)]
+        self.assertEqual(self.run_main(), 0)
+        self.assertEqual(sum("GIVEN-UP" in l for l in self.lines), 10)
+        self.assertIn("  ... and 2 more given up", self.lines)
+
     def test_dry_run_asks_for_none(self):
         self.deliveries = [delivery(3, "a", "failed")]
         self.assertEqual(self.run_main("--dry-run"), 0)

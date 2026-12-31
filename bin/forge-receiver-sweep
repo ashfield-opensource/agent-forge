@@ -32,6 +32,23 @@ delivery but its answer was lost. For each GUID not done, it asks
 GitHub once, for the newest attempt, to redeliver
 (`POST .../deliveries/{id}/attempts`).
 
+**What it gives up on**, so that it doesn't ask for ever, and names in
+its log as `GIVEN-UP` for as long as GitHub lists it:
+
+* a GUID whose newest attempt was answered 413: too large for the
+  receiver, which will never take it;
+* one refused (400 to 499) in its newest attempt, after ATTEMPTS
+  refusals. Not at the first: after a wrong secret is put right, a
+  redelivery is just what is needed;
+* one refused in its newest attempt whose first delivery GitHub no longer
+  lists. Refusals leave that list too, so their number alone would sink
+  and the asking start again. Not when the run stopped at `sweep_pages`,
+  since the first may lie beyond.
+
+An attempt that got no answer, or a failure of the server (500 on), is no
+refusal. What was missed in an outage is asked for until it gets through,
+however long that takes.
+
 **It never replays its own copy.** A delivery's payload is in the API's
 answer, but a request built from it would carry no real signature: a
 second way in that the HMAC is there to close. A redelivery comes from
@@ -42,7 +59,7 @@ redelivery of one already handled changes nothing. But it is a safety
 net, not a listener: how often it runs bounds how long a missed
 delivery waits, and running it every minute would be polling.
 
-Exit 0 when there is nothing to do or every redelivery was asked for,
+Exit 0 when there is nothing to ask for or every redelivery was asked for,
 1 when GitHub refused some, 2 when it cannot start or cannot read the
 delivery list.
 """
@@ -64,6 +81,9 @@ DEFAULT_PAGES = 10
 PER_PAGE = 100
 # How many deliveries the log names one by one.
 SHOWN = 10
+# How many refusals end the asking: about a day's, at one run every quarter
+# of an hour.
+ATTEMPTS = 100
 # A pause between redeliveries: a burst is what a rate limit is for.
 PAUSE_S = 0.3
 
@@ -96,6 +116,26 @@ def to_redeliver(deliveries, seen):
         picked.add(guid)
         todo.append(d)
     return todo
+
+
+def give_up(d, deliveries, cut):
+    """Why not to ask for `d` again, the newest attempt of its GUID, or
+    None. `cut` says that older deliveries weren't read."""
+    def refused(one):
+        code = one.get("status_code")
+        return isinstance(code, int) and 400 <= code < 500
+
+    if d.get("status_code") == 413:
+        return "too large for the receiver"
+    tries = [o for o in deliveries if o.get("guid") == d["guid"]]
+    if not refused(d):
+        return None
+    refusals = sum(map(refused, tries))
+    if refusals >= ATTEMPTS:
+        return "refused %d times" % refusals
+    if not cut and all(o.get("redelivery") is True for o in tries):
+        return "refused, and its first delivery is too old for GitHub's list"
+    return None
 
 
 def hook_of(token, repo, path, call=forge_github.api_call):
@@ -173,10 +213,20 @@ def main(argv=None, out=None, err=None, environ=None,
     seen = load_seen(os.path.join(
         locks.state_dir(project.name, "receiver", environ, create=False),
         SEEN_FILE))
-    todo = to_redeliver(deliveries, seen)
+    todo, given_up = [], []
+    for d in to_redeliver(deliveries, seen):
+        why = give_up(d, deliveries, cut)
+        if why:
+            given_up.append((d, why))
+        else:
+            todo.append(d)
     out("%d deliveries in the window, %d GUIDs, %d to redeliver"
         % (len(deliveries), len({d.get("guid") for d in deliveries}),
            len(todo)))
+    for d, why in given_up[:SHOWN]:
+        out("  GIVEN-UP %s: %s, not asked for again" % (line(d), why))
+    if len(given_up) > SHOWN:
+        out("  ... and %d more given up" % (len(given_up) - SHOWN))
     for d in todo[:SHOWN]:
         out("  REDELIVER %s" % line(d))
     if len(todo) > SHOWN:
