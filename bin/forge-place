@@ -54,6 +54,7 @@ import argparse
 import contextlib
 import ctypes
 import datetime
+import errno
 import fcntl
 import json
 import os
@@ -125,6 +126,8 @@ DOCKER_WAIT_S = 60
 END_TRIES, END_WAIT_S = 3, 1
 POLL_S = 0.5
 OPEN_POLL_S = 15
+# How long a job that has ended may add up the size of its kept folder.
+MEASURE_S = 20
 # How long a command has between SIGTERM and SIGKILL. forge-queue gives
 # this whole program ten seconds when a job is cancelled.
 KILL_WAIT_S = 3
@@ -696,6 +699,11 @@ def do_list(settings, env, done, out):
             .replace("\n", " "))
     if not found:
         out("no jobs")
+    if not done:
+        for line in folder_lines(settings, {
+                ticket for state, ticket, _, _ in found
+                if state == "running"}):
+            out(visible(line).replace("\n", " "))
 
 
 def do_log(settings, env, ticket, tail, out):
@@ -825,6 +833,92 @@ def remove_tree(path):
     return not os.path.lexists(path)
 
 
+def folder_size(path, until):
+    """(bytes on the disk, whether that is all of it) of `path`: a file
+    with two names counts once, and adding up stops at `until`, by the
+    monotonic clock."""
+    total, whole_of_it, seen, todo = 0, True, set(), [path]
+    while todo:
+        try:
+            with os.scandir(todo.pop()) as entries:
+                for entry in entries:
+                    if time.monotonic() >= until:
+                        return total, False
+                    got = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(got.st_mode):
+                        todo.append(entry.path)
+                    elif got.st_nlink > 1:
+                        if (got.st_dev, got.st_ino) in seen:
+                            continue
+                        seen.add((got.st_dev, got.st_ino))
+                    total += got.st_blocks * 512
+        except OSError:
+            whole_of_it = False
+    return total, whole_of_it
+
+
+def folder_note(handle):
+    """What a kept folder's lock file says of it: `ticket`, the last job
+    in it, and `bytes`, `all` and `at`, its size at that time. {} when it
+    says nothing."""
+    handle.seek(0)
+    try:
+        note = json.loads(handle.read(4096))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return note if isinstance(note, dict) else {}
+
+
+def note_folder(handle, **said):
+    """Add `said` to what the lock file says. It is for `list` alone, so
+    a disk that is full doesn't fail the job."""
+    with contextlib.suppress(OSError):
+        mark(handle, json.dumps(dict(folder_note(handle), **said)))
+
+
+def folder_lines(settings, running, free=free_gb):
+    """What `list` says of the kept folders, those that would go first
+    on top, and of the disk; nothing when there is no folder. It takes
+    no lock: a job that starts just then would find the folder in use."""
+    base, found = os.path.join(settings["state_dir"], "kept"), []
+    with contextlib.suppress(OSError):
+        for agent in os.listdir(base):
+            with contextlib.suppress(OSError):
+                for name in os.listdir(os.path.join(base, agent)):
+                    folder = os.path.join(base, agent, name)
+                    if not (re.fullmatch("[0-9]+", name)
+                            and os.path.isdir(folder)):
+                        continue
+                    with contextlib.suppress(OSError):
+                        with open(folder + ".lock",
+                                  encoding="utf-8") as handle:
+                            found.append((os.fstat(handle.fileno()).st_mtime,
+                                          agent + "/" + name,
+                                          folder_note(handle)))
+    lines = []
+    for used, name, note in sorted(found, key=lambda one: one[:2]):
+        size = "size not known yet"
+        if whole(note.get("bytes"), 0) and note["bytes"] < 1e18:
+            size = "%s%.1f GB at %s" % (
+                "" if note.get("all") is True else "at least ",
+                note["bytes"] / 1e9, note.get("at"))
+        lines.append("%-10s %s  %s; last used %s%s" % (
+            "kept", name, size, time_text(used),
+            "".join("; in use by " + t for t in running
+                    if t == note.get("ticket"))))
+    if lines:
+        lines.append("%-10s %.0f GB free; under %s GB the kept folders go, "
+                     "the longest unused first" % (
+                         "disk", free(settings["state_dir"]),
+                         settings.get("min_free_gb")))
+    return lines
+
+
+def time_text(seconds):
+    return datetime.datetime.fromtimestamp(
+        seconds, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def kept_folder(settings, agent):
     """(lock, folder): the first of `agent`'s kept folders that no job
     is using, made when there is none."""
@@ -863,6 +957,13 @@ def clear_disk(settings, out, free=free_gb):
                 continue
             with contextlib.closing(held):
                 gone = remove_tree(folder)
+                with contextlib.suppress(OSError):
+                    # Its time stays: what couldn't be deleted is still
+                    # the longest unused.
+                    was = os.fstat(held.fileno())
+                    mark(held, "")
+                    os.utime(held.fileno(),
+                             ns=(was.st_atime_ns, was.st_mtime_ns))
             out("%s: deleted the kept folder %s to make room%s" % (
                 PROG, os.path.relpath(folder, base),
                 "" if gone else ", but not all of it could be"))
@@ -885,10 +986,13 @@ def take_place(settings, sleep=time.sleep):
 
 def mark(place, ticket):
     """Write into the locked file of a place whose job is in it: found
-    there by the next job, its containers may still be."""
-    place.truncate(0)
-    place.write(ticket)
-    place.flush()
+    there by the next job, its containers may still be. Unbuffered: what a
+    full disk refuses would otherwise be written again, and fail again, as
+    the file is closed."""
+    os.ftruncate(place.fileno(), 0)
+    text = ticket.encode()
+    if os.write(place.fileno(), text) != len(text):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
 
 
 def supervise(settings, command, env, sink, clock=now_utc, sleep=time.sleep):
@@ -986,6 +1090,7 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
             mark(place, ticket)
             os.sched_setaffinity(0, cpu_set(settings["cpus"][number]))
             kept, folder = kept_folder(settings, agent)
+            note_folder(kept, ticket=ticket)
             while True:
                 if paused(settings, clock()):
                     text = "waits for the places to open at %s" % clock_text(
@@ -1010,6 +1115,11 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
         note("")
         started = True
         code, why = supervise(settings, command, env, sink, clock, sleep)
+        if not why:
+            size, all_of_it = folder_size(folder,
+                                          time.monotonic() + MEASURE_S)
+            note_folder(kept, bytes=size, all=all_of_it,
+                        at=time_text(clock().timestamp()))
         os.utime(kept.fileno())
         if why:
             out("%s: %s" % (PROG, why))

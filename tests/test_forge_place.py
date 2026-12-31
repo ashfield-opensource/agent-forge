@@ -8,6 +8,7 @@ import datetime
 import io
 import json
 import os
+import resource
 import shutil
 import signal
 import subprocess
@@ -725,6 +726,18 @@ class Gate(Place):
         self.assertEqual(json.loads(self.gate("log " + ticket)[0])["name"],
                          ("-n  h  " + "x" * 100)[:60])
 
+    def test_the_list_ends_with_the_kept_folders(self):
+        os.makedirs(os.path.join(self.state, "kept", "Two", "0"))
+        lock = os.path.join(self.state, "kept", "Two", "0.lock")
+        with open(lock, "w") as handle:
+            json.dump({"bytes": 81300000000, "all": True, "at": "x\x1b"},
+                      handle)
+        none, kept, disk = self.gate("list")
+        self.assertEqual(none, "no jobs")
+        self.assertIn("Two/0  81.3 GB at x\\x1b; last used ", kept)
+        self.assertTrue(disk.startswith("disk "), disk)
+        self.assertEqual(self.gate("list --done"), ["no jobs"])
+
     def test_a_job_that_waits_for_the_places_is_listed_as_waiting(self):
         ticket = self.submit("sleep", "60")
         job = os.path.join(self.state, "queue", "build", ticket)
@@ -1033,6 +1046,110 @@ class Run(Place):
                 fp.clear_disk(dict(got, min_free_gb=unset),
                               self.lines.append, lambda path: 0)
         self.assertTrue(os.path.exists(kept))
+
+    def listed(self, *running):
+        return fp.folder_lines(self.load(), set(running), lambda path: 934.6)
+
+    def test_a_job_notes_the_size_of_its_folder_for_the_list(self):
+        self.assertEqual(self.listed(), [])
+        write = ("import os; os.chdir(os.environ['FORGE_PLACE_CACHE']); "
+                 "os.mkdir('d'); open('d/f', 'wb').write(b'x' * 3000000); "
+                 "os.link('d/f', 'g'); os.symlink('/', 'h')")
+        self.assertEqual(self.go(sys.executable, "-c", write), 0)
+        size, all_of_it = fp.folder_size(
+            os.path.join(self.state, "kept", "One", "0"),
+            time.monotonic() + 60)
+        self.assertTrue(all_of_it)
+        self.assertTrue(3000000 <= size < 3200000, size)
+        kept, disk = self.listed()
+        self.assertRegex(kept, r"^kept       One/0  0\.0 GB at "
+                         r"2026-12-31T12:00:00Z; last used "
+                         r"20[-0-9]{8}T[0-9:]{8}Z$")
+        self.assertEqual(disk, "disk       935 GB free; under 1 GB the kept "
+                         "folders go, the longest unused first")
+        self.assertTrue(self.listed(TICKET)[0].endswith(
+            "; in use by " + TICKET))
+        with open(os.path.join(self.state, "kept", "One", "0.lock")) as lock:
+            self.assertEqual(fp.folder_note(lock)["bytes"], size)
+
+    def test_a_job_that_is_ended_leaves_the_size_from_before(self):
+        self.assertEqual(self.go("true"), 0)
+        before = self.listed()[0].split(";")[0]
+        self.save(limit_minutes=1)
+        with mock.patch.object(fp, "supervise", return_value=(
+                fp.ENDED_EARLY, "ended")), mock.patch.object(
+                    fp, "folder_size") as measured:
+            self.now = at("12:30")
+            self.assertEqual(self.go("true"), fp.ENDED_EARLY)
+        measured.assert_not_called()
+        self.assertEqual(self.listed()[0].split(";")[0], before)
+
+    def test_a_note_that_cant_be_written_doesnt_fail_the_job(self):
+        real = fp.mark
+
+        def full(handle, text):
+            if text.startswith("{"):
+                raise OSError(28, "No space left on device")
+            real(handle, text)
+        with mock.patch.object(fp, "mark", full):
+            self.assertEqual(self.go("true"), 0)
+        self.assertIn("One/0  size not known yet;", self.listed()[0])
+
+    def test_nor_does_a_disk_that_is_full_as_the_job_ends(self):
+        limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_FSIZE, limits)
+
+        def full(folder, until):
+            resource.setrlimit(resource.RLIMIT_FSIZE, (0, limits[1]))
+            return 5, True
+        with mock.patch.object(fp, "folder_size", full):
+            code = self.go("sh", "-c", "exit 7")
+        resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+        self.assertEqual(code, 7)
+        self.assertIn("One/0  size not known yet;", self.listed()[0])
+        self.assertEqual(self.go("true"), 0)
+
+    def test_what_is_written_in_part_is_an_error(self):
+        with fp.lock(os.path.join(self.state, "l")) as handle, \
+                mock.patch.object(fp.os, "write", return_value=2):
+            with self.assertRaises(OSError):
+                fp.mark(handle, "abc")
+
+    def test_a_size_that_isnt_whole_says_at_least(self):
+        with mock.patch.object(fp, "MEASURE_S", -1):
+            self.assertEqual(self.go(
+                "sh", "-c", 'echo > "$FORGE_PLACE_CACHE/f"'), 0)
+        self.assertIn("One/0  at least 0.0 GB at ", self.listed()[0])
+
+    def test_the_folders_are_listed_as_they_would_go(self):
+        self.folder("One", 0, 30)
+        self.folder("Two", 1, 10)
+        for name, text in (("One/0", "[" * 4096), ("Two/1", json.dumps(
+                {"ticket": ["x"], "bytes": 10 ** 400}))):
+            path = os.path.join(self.state, "kept", name + ".lock")
+            used = os.stat(path).st_mtime
+            with open(path, "w") as handle:
+                handle.write(text)
+            os.utime(path, (used, used))
+        self.assertEqual(self.listed(TICKET)[:2], [
+            "kept       Two/1  size not known yet; last used "
+            "1970-01-01T00:00:10Z",
+            "kept       One/0  size not known yet; last used "
+            "1970-01-01T00:00:30Z"])
+
+    def test_a_folder_that_went_leaves_no_size(self):
+        folder = self.folder("Two", 0, 5)
+        with open(folder + ".lock", "w") as handle:
+            json.dump({"bytes": 5, "all": True, "at": "then"}, handle)
+        os.utime(folder + ".lock", (5, 5))
+        room = iter([0.5, 1.5])
+        self.assertTrue(fp.clear_disk(self.load(), self.lines.append,
+                                      lambda path: next(room)))
+        self.assertEqual(self.listed(), [])
+        # What couldn't be deleted stays the first to go.
+        self.assertEqual(os.stat(folder + ".lock").st_mtime, 5)
+        os.makedirs(folder)
+        self.assertIn("Two/0  size not known yet", self.listed()[0])
 
     def test_without_room_the_job_ends_unstarted(self):
         self.save(min_free_gb=10 ** 9)

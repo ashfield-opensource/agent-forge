@@ -113,6 +113,22 @@ before a job starts, the longest unused first. A folder an earlier job
 filled may therefore be empty, and a file a container made as root can't
 be deleted: run containers as the user (`--user "$(id -u):$(id -g)"`).
 
+After the jobs, `list` names each kept folder by its agent and number,
+in the order they would go, with its size, its last use and the job that
+is using it, and then the disk's free space:
+
+    kept       One/0  81.3 GB at 2026-12-31T11:02:10Z; last used
+        2026-12-31T11:02:10Z
+    disk       935 GB free; under 200 GB the kept folders go, the longest
+        unused first
+
+(Each is one line.) A job adds up its folder's size as it ends, for 20
+seconds at most. Until then the job keeps its place, and `wait` returns
+that much later. When the time was too short, or a part couldn't be
+read, `list` says `at least`. A job that is
+cancelled, or ended by its time limit or the pause, leaves the size from
+before.
+
 **The pause.** From `from` on no job starts, at `stop` those still
 running are ended, and so is every container but those in
 `keep_containers`; at `open` the places open again. A job whose turn
