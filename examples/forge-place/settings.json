@@ -1,0 +1,21 @@
+{
+  "state_dir": "~/.local/state/forge-place",
+  "queue_program": "/usr/local/bin/forge-queue",
+  "queue_config": "/etc/forge-place/queue.json",
+  "repos": {
+    "widget": {
+      "url": "git@github.com:example/widget.git",
+      "key": "~/.ssh/widget-read-only"
+    }
+  },
+  "cpus": ["0-7", "8-15", "16-23", "24-31"],
+  "limit_minutes": 240,
+  "min_free_gb": 200,
+  "max_log_mb": 100,
+  "max_request_kb": 64,
+  "max_waiting": 5,
+  "docker": "/usr/bin/docker",
+  "docker_host": "unix:///run/docker.sock",
+  "keep_containers": "none",
+  "pause": {"from": "02:45", "stop": "03:10", "open": "08:00"}
+}

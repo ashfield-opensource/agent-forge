@@ -45,7 +45,12 @@ class Tools(unittest.TestCase):
             with self.subTest(tool=path.name):
                 self.assertTrue(os.access(path, os.X_OK))
                 text = path.read_text()
-                self.assertEqual(text.splitlines()[0], "#!/usr/bin/env python3")
+                # forge-place runs where builds write to its user's home,
+                # and loads nothing from there (designs/0084).
+                self.assertEqual(
+                    text.splitlines()[0], "#!/usr/bin/env -S python3 -I"
+                    if path.name == "forge-place"
+                    else "#!/usr/bin/env python3")
                 doc = ast.get_docstring(ast.parse(text))
                 self.assertTrue(doc and doc.splitlines()[0].strip())
 

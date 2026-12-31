@@ -1,0 +1,14 @@
+{
+  "project": "build-places",
+  "repo": "example/widget",
+  "owner": "example-owner",
+  "agents": {
+    "LeadDev": {"slug": "lead-dev"},
+    "Tester": {"slug": "tester"}
+  },
+  "queue": {
+    "queues": {
+      "build": {"slots": 4, "timeout_minutes": 600}
+    }
+  }
+}

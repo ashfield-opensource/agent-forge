@@ -2516,6 +2516,8 @@ own.
 | `FORGE_PR_CHECK_HOST` | `forge-pr-check` | With `checks.helpers`: this host's name, instead of its hostname, when working out whether it is the home host or a helper. |
 | `FORGE_PR_CHECK_WORKER_SCOPE` | `forge-pr-check` | `off` starts each check worker as a plain child instead of in a user scope of its own (#607). |
 | `FORGE_ROUTER_RELAY`, `FORGE_ROUTER_REMIND` | `forge-router`, `forge-queue` | `relay.url` and `relay.remind_seconds`. |
+| `FORGE_PLACE` | `forge-place` | The build machine, as ssh knows it, instead of `--to`. |
+| `FORGE_PLACE_CPUS`, `FORGE_PLACE_LABEL`, `FORGE_PLACE_CACHE`, `FORGE_PLACE_TICKET` | set by `forge-place` for a job | The place's processors, the label for the job's containers, the agent's kept folder, and the ticket ([forge-place](tools/forge-place.md#what-a-job-gets)). |
 | `FORGE_RECEIVER_PORT`, `FORGE_RECEIVER_SECRET_FILE` | `forge-receiver` | `receiver.port` and `receiver.secret_file`. |
 | `FORGE_HOST_NAME` | `forge-host-settings` | The host's short name (default `hostname -s`). |
 | `FORGE_UNATTRIBUTED_DOMAIN` | `forge-commit-identity` | `identity.unattributed_domain`. |

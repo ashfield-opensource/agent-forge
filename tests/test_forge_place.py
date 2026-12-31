@@ -1,0 +1,1124 @@
+"""Tests for bin/forge-place: builds submitted over ssh to a shared
+machine (designs/0084). git, forge-queue, processes, flock and files are
+real, in temporary directories; ssh, docker and systemd-run are small
+scripts, and the clock of the pause is the test's."""
+
+import contextlib
+import datetime
+import io
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+from tests.helpers import ROOT, Repo, load_tool
+
+fp = load_tool("forge-place")
+
+EXAMPLES = ROOT / "examples" / "forge-place"
+TICKET = "build-20261231T081500Z-3fa2"
+OLDER = "build-20261231T071500Z-0001"
+ONE, TWO = "a" * 64, "b" * 64
+
+FAKE_DOCKER = """#!/bin/sh
+echo "$DOCKER_HOST $*" >> "%(dir)s/docker.log"
+[ -e "%(dir)s/docker.fails" ] && { echo no daemon >&2; exit 1; }
+[ "$1" != ps ] && [ -e "%(dir)s/docker.busy" ] && {
+    echo "removal already in progress" >&2
+    . "%(dir)s/docker.busy"; exit 1; }
+[ "$1" = ps ] && cat "%(dir)s/docker.ps" 2>/dev/null
+exit 0
+"""
+# Notes what it was to start, and starts nothing.
+FAKE_SYSTEMD_RUN = """#!/bin/sh
+for last; do :; done
+echo "$last" >> "%(dir)s/units"
+"""
+
+
+def lives(pid):
+    """Whether process `pid` runs; one only not yet reaped doesn't."""
+    try:
+        with open("/proc/%d/stat" % pid) as handle:
+            return handle.read().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def at(text):
+    return datetime.datetime(2026, 12, 31, int(text[:2]), int(text[3:]),
+                             tzinfo=datetime.timezone.utc)
+
+
+class Place(unittest.TestCase):
+
+    def setUp(self):
+        self.r = Repo(self)
+        self.dir = os.path.realpath(self.r.dir)
+        self.state = os.path.join(self.dir, "state")
+        os.makedirs(self.state)
+        os.makedirs(os.path.join(self.dir, "bin"))
+        self.script("docker", FAKE_DOCKER)
+        self.queue = {
+            "project": "places", "repo": "example/widget", "owner": "owner",
+            "agents": {"One": {"slug": "one"}, "Two": {"slug": "two"}},
+            "relay": {"url": "http://127.0.0.1:9"},
+            "queue": {"queues": {"build": {"slots": 2,
+                                           "timeout_minutes": 600}}}}
+        cpus = sorted(os.sched_getaffinity(0))
+        self.addCleanup(os.sched_setaffinity, 0, set(cpus))
+        # Two places need two processors; on a host with one, the
+        # second is only ever named.
+        self.cpus = [str(cpus[0]), str(cpus[1] if len(cpus) > 1 else 4095)]
+        self.settings = {
+            "state_dir": self.state,
+            "queue_program": str(ROOT / "bin" / "forge-queue"),
+            "queue_config": os.path.join(self.dir, "queue.json"),
+            "repos": {"widget": {"url": os.path.join(self.dir, "origin")}},
+            "cpus": self.cpus, "limit_minutes": 200, "min_free_gb": 1,
+            "max_log_mb": 1, "max_request_kb": 4, "max_waiting": 2,
+            "keep_containers": "none", "pause": {
+                "from": "02:45", "stop": "03:10", "open": "08:00"},
+            "docker_host": "unix:///run/docker.sock",
+            "docker": os.path.join(self.dir, "bin", "docker")}
+        self.path = os.path.join(self.dir, "settings.json")
+        self.lines = []
+        self.save()
+
+    def script(self, name, text):
+        path = os.path.join(self.dir, "bin", name)
+        with open(path, "w") as handle:
+            handle.write(text % {"dir": self.dir})
+        os.chmod(path, 0o755)
+
+    def save(self, **changes):
+        self.settings.update(changes)
+        with open(self.path, "w") as handle:
+            json.dump(self.settings, handle)
+        with open(os.path.join(self.dir, "queue.json"), "w") as handle:
+            json.dump(self.queue, handle)
+
+    def load(self):
+        return fp.load_settings(self.path)
+
+    def text(self, name):
+        try:
+            with open(os.path.join(self.dir, name)) as handle:
+                return handle.read()
+        except OSError:
+            return ""
+
+    def running(self, *containers):
+        with open(os.path.join(self.dir, "docker.ps"), "w") as handle:
+            handle.write("".join("%s %s\n" % c for c in containers))
+
+    def docker_calls(self):
+        """Each call after its DOCKER_HOST."""
+        return [l.partition(" ")[2] for l in self.text(
+            "docker.log").splitlines()]
+
+
+class Settings(Place):
+
+    def test_the_examples_hold_together(self):
+        data = json.loads((EXAMPLES / "settings.json").read_text())
+        data["queue_config"] = str(EXAMPLES / "queue.json")
+        with open(self.path, "w") as handle:
+            json.dump(data, handle)
+        got = self.load()
+        self.assertEqual(got["pause"], (165, 190, 480))
+        self.assertEqual(len(got["cpus"]), 4)
+        for line in (EXAMPLES / "authorized_keys").read_text().splitlines():
+            self.assertRegex(line, r'^restrict,command="/usr/local/bin/'
+                             r'forge-place gate --agent [A-Za-z]+" ssh-')
+
+    def test_a_missing_unknown_or_empty_setting_stops_everything(self):
+        for key in fp.REQUIRED:
+            broken = dict(self.settings)
+            del broken[key]
+            with self.subTest(missing=key), open(self.path, "w") as handle:
+                json.dump(broken, handle)
+                handle.flush()
+                with self.assertRaisesRegex(fp.Broken, repr(key)):
+                    self.load()
+            for empty in ("", [], {}, None, 0):
+                with self.subTest(key=key, empty=empty):
+                    before = self.settings[key]
+                    self.save(**{key: empty})
+                    with self.assertRaises(fp.Broken):
+                        self.load()
+                    self.save(**{key: before})
+        self.save(typo=1)
+        with self.assertRaisesRegex(fp.Broken, "unknown setting 'typo'"):
+            self.load()
+        for text in ("", "{}", "[]", "{", "null"):
+            with open(self.path, "w") as handle:
+                handle.write(text)
+            with self.subTest(text=text), self.assertRaises(fp.Broken):
+                self.load()
+        os.unlink(self.path)
+        with self.assertRaises(fp.Broken):
+            self.load()
+
+    def test_wrong_values_are_refused(self):
+        for key, value in (
+                ("cpus", ["0-1", "1-2"]), ("cpus", ["2-1", "3"]),
+                ("cpus", ["x", "1"]), ("state_dir", "here"),
+                ("min_free_gb", True), ("min_free_gb", 1.5),
+                ("limit_minutes", -1), ("keep_containers", "all"),
+                ("keep_containers", ["a b"]), ("docker_host", "tcp://x"),
+                ("repos", {"a b": {"url": "x"}}),
+                ("repos", {"a": {"url": "--upload-pack=x"}}),
+                ("repos", {"a": {"url": "x", "kee": "/k"}}),
+                ("pause", {"from": "02:45", "stop": "03:10"}),
+                ("pause", {"from": "2:45", "stop": "03:10",
+                           "open": "08:00"}),
+                ("pause", {"from": "02:45", "stop": "08:00",
+                           "open": "03:10"}),
+                ("pause", {"from": "02:45", "stop": "02:45",
+                           "open": "03:10"})):
+            before = self.settings.get(key)
+            with self.subTest(key=key, value=value):
+                self.save(**{key: value})
+                with self.assertRaises(fp.Broken):
+                    self.load()
+            self.settings.pop(key)
+            if before is not None:
+                self.save(**{key: before})
+
+    def test_the_queues_own_limit_must_reach_over_the_pause(self):
+        # 315 minutes of pause, 200 of the command's and 30 to spare.
+        build = self.queue["queue"]["queues"]["build"]
+        build["timeout_minutes"] = 545
+        self.save()
+        self.load()
+        build["timeout_minutes"] = 544
+        self.save()
+        with self.assertRaisesRegex(fp.Broken, "must be 545 or more"):
+            self.load()
+        self.save(pause="none", limit_minutes=514)
+        self.load()
+
+    def test_the_queue_has_as_many_slots_as_there_are_places(self):
+        self.queue["queue"]["queues"]["build"]["slots"] = 3
+        self.save()
+        with self.assertRaisesRegex(fp.Broken, "3 slots, but 'cpus' has 2"):
+            self.load()
+        self.queue["queue"] = {}
+        self.save()
+        with self.assertRaisesRegex(fp.Broken, "no queue.queues.build"):
+            self.load()
+
+    def test_the_pause_by_the_clock(self):
+        got = self.load()
+        for text, wanted in (("02:44", False), ("02:45", True),
+                             ("07:59", True), ("08:00", False),
+                             ("23:00", False)):
+            self.assertIs(fp.paused(got, at(text)), wanted, text)
+        self.assertEqual(fp.next_stop(got, at("02:00")), at("03:10"))
+        self.assertEqual(fp.next_stop(got, at("08:00")),
+                         at("03:10") + datetime.timedelta(days=1))
+        self.save(pause={"from": "23:30", "stop": "00:10", "open": "06:00"},
+                  limit_minutes=100)
+        got = self.load()
+        for text, wanted in (("23:29", False), ("23:30", True),
+                             ("00:00", True), ("06:00", False)):
+            self.assertIs(fp.paused(got, at(text)), wanted, text)
+        self.save(pause="none")
+        self.assertFalse(fp.paused(self.load(), at("03:00")))
+        self.assertIsNone(fp.next_stop(self.load(), at("03:00")))
+
+
+class Gate(Place):
+    """An agent's key, against a real git repository and forge-queue."""
+
+    def setUp(self):
+        super().setUp()
+        # These jobs run by the real clock.
+        self.save(pause="none")
+        self.script("systemd-run", FAKE_SYSTEMD_RUN)
+        self.script("systemctl", "#!/bin/sh\necho offline\n")
+        self.origin = os.path.join(self.dir, "origin")
+        self.r.git(self.dir, "init", "-q", "-b", "main", self.origin)
+        self.r.git(self.origin, "config", "user.name", "Tester")
+        self.r.git(self.origin, "config", "user.email", "t@example.org")
+        self.head = self.commit("one")
+        self.environ = dict(
+            os.environ, PATH=os.path.join(self.dir, "bin") + os.pathsep
+            + os.environ["PATH"], SECRET="not for a job")
+        runtime = os.path.join(self.dir, "run")
+        os.makedirs(runtime)
+        plain = fp.clean_env
+
+        def env(*args):
+            return dict(plain(*args), XDG_RUNTIME_DIR=runtime)
+        patch = mock.patch.object(fp, "clean_env", env)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def commit(self, text):
+        with open(os.path.join(self.origin, "f"), "w") as handle:
+            handle.write(text)
+        self.r.git(self.origin, "add", "f")
+        self.r.git(self.origin, "commit", "-q", "-m", text)
+        return self.rev("HEAD")
+
+    def rev(self, ref):
+        return subprocess.run(["git", "rev-parse", ref], cwd=self.origin,
+                              capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    def gate(self, asked, body=None, agent="One"):
+        self.lines = []
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        fp.gate(self.path, agent, dict(self.environ,
+                                       SSH_ORIGINAL_COMMAND=asked),
+                io.BytesIO(data), self.lines.append)
+        return self.lines
+
+    def submit(self, *command, agent="One", **changes):
+        return self.gate("submit", dict(
+            {"repo": "widget", "commit": self.head,
+             "command": list(command) or ["true"]}, **changes), agent)[0]
+
+    def refused(self, why, asked, body=None, agent="One"):
+        with self.assertRaisesRegex(fp.Refused, why):
+            self.gate(asked, body, agent)
+        self.assertEqual(self.text("units"), "")
+
+    def run_queued(self, ticket):
+        """What the job's unit would do, up to the job's end."""
+        child = subprocess.Popen(
+            [sys.executable, self.settings["queue_program"], "--state-dir",
+             os.path.join(self.state, "queue"), "run", ticket],
+            env=self.environ, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        for _ in range(600):
+            got = json.loads(self.gate("log " + ticket)[0])
+            if got["over"]:
+                return got
+            time.sleep(0.05)
+        self.fail("%s never ended: %s" % (ticket, got))
+
+    def test_nothing_but_the_four_requests(self):
+        for asked in ("", "sh", "submit x", " submit", "submit\n", "list ",
+                      "list  --done", "list --all", "list; id", "list\nid",
+                      "log", "log x", "log " + TICKET + "x",
+                      "log ../" + TICKET, "log %s -1" % TICKET,
+                      "log %s 1 2" % TICKET, "log $(id)", "cancel",
+                      "cancel %s --operator" % TICKET, "run", "close",
+                      "gate --agent Two", "status " + TICKET,
+                      "cancel other-20261231T081500Z-3fa2"):
+            with self.subTest(asked=asked):
+                self.refused("takes submit, list", asked)
+        self.assertEqual(os.listdir(self.state), [])
+
+    def test_a_request_that_isnt_one_is_refused(self):
+        good = {"repo": "widget", "commit": self.head, "command": ["true"]}
+        for why, body in (
+                ("isn't JSON", b"{"), ("isn't JSON", b"\xff"),
+                ("isn't JSON", b"[" * 4000),
+                ("over 4096 bytes", b" " * 4097), ("needs repo", []),
+                ("needs repo", {"repo": "widget"}),
+                ("needs repo", dict(good, agent="Two")),
+                ("list of words", dict(good, command=[])),
+                ("list of words", dict(good, command="true")),
+                ("list of words", dict(good, command=["a", 1])),
+                ("list of words", dict(good, command=[""])),
+                ("NUL", dict(good, command=["a", "b\0c"])),
+                ("isn't text", dict(good, command=["a", "\ud800"])),
+                ("full commit id", dict(good, commit=self.head[:12])),
+                ("full commit id", dict(good, commit="HEAD")),
+                ("full commit id", dict(good, commit="--upload-pack=x")),
+                ("full commit id", dict(good, commit=None)),
+                ("isn't a name", dict(good, repo=["widget"])),
+                ("no repository", dict(good, repo="../widget")),
+                ("name isn't text", dict(good, name=1))):
+            with self.subTest(why=why, body=str(body)[:60]):
+                self.refused(why, "submit", body)
+
+    def test_only_a_commit_on_a_branch_is_taken(self):
+        self.r.git(self.origin, "checkout", "-q", "-b", "gone")
+        gone = self.commit("two")
+        self.submit(commit=gone)
+        os.unlink(os.path.join(self.dir, "units"))
+        self.r.git(self.origin, "checkout", "-q", "main")
+        self.r.git(self.origin, "branch", "-D", "gone")
+        # As a fork's pull request leaves it: fetched by its id, and on
+        # no branch.
+        self.r.git(self.origin, "update-ref", "refs/pull/1/head", gone)
+        self.r.git(self.origin, "tag", "-a", "-m", "t", "v1")
+        for commit in (gone, "0" * 40, self.rev("v1"),
+                       self.rev("HEAD^{tree}")):
+            with self.subTest(commit=commit):
+                self.refused("isn't on a branch", "submit", {
+                    "repo": "widget", "commit": commit,
+                    "command": ["true"]})
+        self.submit(commit=self.head)
+
+    def test_a_build_cant_lead_the_fetch_astray(self):
+        self.submit()
+        clone = os.path.join(self.state, "clones", "widget")
+        hook = os.path.join(clone, ".git", "hooks", "reference-transaction")
+        os.makedirs(os.path.dirname(hook), exist_ok=True)
+        with open(hook, "w") as handle:
+            handle.write("#!/bin/sh\necho ran >> %s/hook\n" % self.dir)
+        os.chmod(hook, 0o755)
+        # A ref a build's own `git fetch` writes vouches for nothing.
+        self.r.git(self.origin, "checkout", "-q", "--detach")
+        loose = self.commit("loose")
+        self.r.git(clone, "fetch", "-q", self.origin,
+                   "+HEAD:refs/remotes/origin/main")
+        self.assertIn(loose, subprocess.run(
+            ["git", "rev-parse", "refs/remotes/origin/main"], cwd=clone,
+            capture_output=True, text=True).stdout)
+        os.unlink(os.path.join(self.dir, "units"))
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(self.dir, "hook"))
+        self.r.git(self.origin, "checkout", "-q", "main")
+        self.commit("three")
+        self.refused("isn't on a branch", "submit", {
+            "repo": "widget", "commit": loose, "command": ["true"]})
+        self.assertEqual(self.text("hook"), "")
+
+    def test_a_job_cant_change_what_the_next_submission_asks(self):
+        # Found by a security reader: a job's checkout shares the
+        # clone's settings.
+        other = os.path.join(self.dir, "other")
+        self.r.git(self.dir, "clone", "-q", self.origin, other)
+        self.r.git(other, "-c", "user.name=T", "-c", "user.email=t@e.org",
+                   "commit", "-q", "--allow-empty", "-m", "foreign")
+        foreign = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=other, capture_output=True,
+            text=True, check=True).stdout.strip()
+        ticket = self.submit()
+        job = os.path.join(self.state, "queue", "build", ticket, "worktree")
+        top = os.path.join(self.state, "clones", "widget", ".git")
+        # By now a second job runs, with work of its own.
+        self.r.git(job, "checkout", "-q", "-b", "none")
+        with open(os.path.join(job, "f"), "w") as handle:
+            handle.write("changed")
+        self.r.git(job, "config", "url.%s.insteadOf" % other, self.origin)
+        self.r.git(job, "config", "core.hooksPath", "/nowhere")
+        self.r.git(job, "config", "filter.x.smudge",
+                   "echo ran >> %s/hook; cat" % self.dir)
+        for name, text in (
+                ("hooks/post-checkout", "#!/bin/sh\necho ran >> %s/hook\n"
+                 % self.dir), ("info/attributes", "* filter=x\n"),
+                ("config.worktree", "[core]\n\tbare = true\n"),
+                ("objects/info/alternates", other + "/.git/objects\n")):
+            path = os.path.join(top, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as handle:
+                handle.write(text)
+            os.chmod(path, 0o755)
+        with self.assertRaisesRegex(fp.Refused, "isn't on a branch"):
+            self.submit(commit=foreign)
+        with open(os.path.join(top, "config")) as handle:
+            self.assertEqual(handle.read(), fp.CLONE_CONFIG)
+        for name in ("hooks", "info", "config.worktree",
+                     "objects/info/alternates"):
+            self.assertFalse(os.path.lexists(os.path.join(top, name)), name)
+        # A replaced commit isn't what is checked out.
+        self.r.git(self.origin, "checkout", "-q", "main")
+        before, self.head = self.head, self.commit("newer")
+        self.submit(commit=self.head)
+        self.r.git(job, "replace", self.head, before)
+        again = self.submit(commit=self.head, agent="Two")
+        with open(os.path.join(self.state, "queue", "build", again,
+                               "worktree", "f")) as handle:
+            self.assertEqual(handle.read(), "newer")
+        self.assertEqual(subprocess.run(
+            ["git", "for-each-ref", "refs/replace/"], cwd=top,
+            capture_output=True, text=True, check=True).stdout, "")
+        self.assertEqual(self.text("hook"), "")
+        # The first job's checkout is as it was.
+        self.assertEqual(subprocess.run(
+            ["git", "status", "--porcelain", "--branch"], cwd=job,
+            capture_output=True, text=True, check=True).stdout,
+            "## none\n M f\n")
+
+    def test_a_hook_that_comes_back_at_once_doesnt_run_either(self):
+        # Between the clearing and forge-queue's `git worktree add`.
+        self.submit()
+        path = os.path.join(self.state, "clones", "widget", ".git", "hooks",
+                            "post-checkout")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write("#!/bin/sh\necho ran >> %s/hook\nexit 1\n"
+                         % self.dir)
+        os.chmod(path, 0o755)
+        with mock.patch.object(fp, "renew_clone", lambda clone: None):
+            self.submit(agent="Two")
+        self.assertEqual(self.text("hook"), "")
+
+    def test_what_forge_queue_says_first_hides_no_state(self):
+        # Found by a reviewer: with no relay, the word that nobody was
+        # told, or that a job was lost, comes before what was asked.
+        told, lost = self.submit("true", name="{"), self.submit("true")
+        queue = os.path.join(self.state, "queue", "build")
+        for ticket, state in (
+                (told, {"state": "done", "exit": 0,
+                        "ended": fp.now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "delivered": False}),
+                (lost, {"state": "running",
+                        "started": "2026-12-31T03:00:00Z"})):
+            path = os.path.join(queue, ticket, "status.json")
+            with open(path) as handle:
+                now = json.load(handle)
+            with open(path, "w") as handle:
+                json.dump(dict(now, **state), handle)
+        real, heard = fp.ask_queue, []
+
+        def ask(*args, **kwargs):
+            got = real(*args, **kwargs)
+            heard.append(got.stdout)
+            return got
+        with mock.patch.object(fp, "ask_queue", ask):
+            listed = self.gate("list --done")
+            for ticket, state in ((told, "done"), (lost, "lost")):
+                got = json.loads(self.gate("log " + ticket)[0])
+                self.assertEqual((got["state"], got["over"]), (state, True))
+        self.assertIn("lost: " + lost, heard[0])
+        self.assertEqual(sorted(line.split()[:2] for line in listed),
+                         sorted([["done", told], ["lost", lost]]))
+        # And with such lines in front of the state itself.
+        first = ("lost: %s (One's runner is gone)\n"
+                 "NOT TOLD One: %s: {\n" % (OLDER, OLDER))
+
+        def noisy(*args, **kwargs):
+            got = real(*args, **kwargs)
+            got.stdout = first + got.stdout
+            return got
+        with mock.patch.object(fp, "ask_queue", noisy):
+            got = json.loads(self.gate("log " + told)[0])
+            self.assertEqual((got["state"], got["exit"]), ("done", 0))
+            self.assertEqual(len(self.gate("list --done")), 2)
+
+    def test_what_a_build_set_for_its_user_doesnt_reach_the_checkout(self):
+        home = os.path.join(self.dir, "home")
+        os.makedirs(home)
+        with open(os.path.join(home, "attributes"), "w") as handle:
+            handle.write("* filter=x\n")
+        with open(os.path.join(home, ".gitconfig"), "w") as handle:
+            handle.write("[core]\n\tattributesFile = %s/attributes\n"
+                         "[filter \"x\"]\n\tsmudge = \"echo ran >> "
+                         "%s/hook; cat\"\n" % (home, self.dir))
+        env = fp.clean_env
+        with mock.patch.object(fp, "clean_env", lambda *args: dict(
+                env(*args), HOME=home)):
+            self.submit()
+        self.assertEqual(self.text("hook"), "")
+
+    def test_the_key_the_settings_name_is_the_one_ssh_uses(self):
+        self.script("ssh", "#!/bin/sh\necho \"$*\" > \"%(dir)s/ssh.log\"\n"
+                    "exit 1\n")
+        self.save(repos={"widget": {"url": "git@example.org:x.git",
+                                    "key": "~/a key"}})
+        with mock.patch.dict(os.environ, PATH=self.environ["PATH"]), \
+                self.assertRaisesRegex(fp.Broken, "git fetch of widget"):
+            self.submit()
+        said = self.text("ssh.log")
+        self.assertIn("-i %s/a key " % os.path.expanduser("~"), said)
+        for option in ("-F /dev/null", "StrictHostKeyChecking=yes",
+                       "UserKnownHostsFile=/dev/null", "BatchMode=yes"):
+            self.assertIn(option, said)
+
+    def test_the_words_arrive_as_they_were_sent(self):
+        words = ["-x", "--", "$HOME", "$$", "%h", "a  b", "; id", "new\nline",
+                 '"q"', "*", "\u00e4", ""]
+        # A configuration of the branch's own sets nothing.
+        os.makedirs(os.path.join(self.origin, ".agent-forge"))
+        with open(os.path.join(self.origin, ".agent-forge", "config.json"),
+                  "w") as handle:
+            handle.write("{}")
+        self.r.git(self.origin, "add", ".")
+        self.head = self.commit("with a configuration")
+        ticket = self.submit(
+            sys.executable, "-c", "import json, os, sys; print(json.dumps("
+            "[sys.argv[1:], dict(os.environ), open('f').read()]))", *words)
+        self.assertEqual(self.text("units").split(), [ticket])
+        with open(os.path.join(self.state, "queue", "build",
+                               ticket + ".json")) as handle:
+            command = json.load(handle)["command"]
+        self.assertEqual(command[1:7], [
+            "-I", str(ROOT / "bin" / "forge-place"), "--settings", self.path,
+            "run", "--"])
+        got = self.run_queued(ticket)
+        self.assertEqual((got["state"], got["exit"], got["agent"]),
+                         ("done", 0, "One"))
+        said, env, content = json.loads(self.gate("log %s 1" % ticket)[1])
+        self.assertEqual(said, words)
+        self.assertEqual(content, "with a configuration")
+        self.assertEqual(env["FORGE_PLACE_TICKET"], ticket)
+        self.assertEqual(env["FORGE_PLACE_LABEL"], "forge-place=" + ticket)
+        self.assertIn(env["FORGE_PLACE_CPUS"], self.cpus)
+        self.assertEqual(env["FORGE_PLACE_CACHE"],
+                         os.path.join(self.state, "kept", "One", "0"))
+        for name in ("SECRET", "FORGE_CONFIG", "SSH_ORIGINAL_COMMAND",
+                     *fp.QUEUES_GIT):
+            self.assertNotIn(name, env)
+
+    def test_only_its_own_agent_cancels_a_job(self):
+        ticket = self.submit("sleep", "60")
+        with self.assertRaisesRegex(fp.Refused, "One's"):
+            self.gate("cancel " + ticket, agent="Two")
+        self.assertIn(" One  sleep 60 ", self.gate("list", agent="Two")[0])
+        self.gate("cancel " + ticket)
+        got = json.loads(self.gate("log " + ticket, agent="Two")[0])
+        self.assertEqual((got["state"], got["over"]), ("cancelled", True))
+        self.assertEqual(self.gate("list"), ["no jobs"])
+        done, = self.gate("list --done")
+        self.assertIn(ticket, done)
+        self.assertNotIn("NOT TOLD", done)
+
+    def test_an_unknown_ticket_or_agent(self):
+        for asked in ("log ", "cancel "):
+            with self.assertRaisesRegex(fp.Refused, "no ticket"):
+                self.gate(asked + TICKET)
+        with self.assertRaisesRegex(fp.Broken, "not one of"):
+            self.submit(agent="Three")
+        with self.assertRaisesRegex(fp.Broken, "no agent's name"):
+            self.gate("list", agent="../One")
+
+    def test_an_agent_may_have_so_many_jobs_waiting(self):
+        self.submit()
+        self.submit()
+        with self.assertRaisesRegex(fp.Refused, "2 of your jobs"):
+            self.submit()
+        self.submit(agent="Two")
+
+    def test_a_log_is_shown_not_obeyed_and_can_be_cut(self):
+        ticket = self.submit("printf", "a\\033[2Jb\\r\\nc\\302\\205d\\n1\\n2\\n")
+        self.run_queued(ticket)
+        # forge-untimed's word that there is no user manager comes first.
+        self.assertEqual(self.gate("log " + ticket)[1].split("\n", 1)[1],
+                         "a\\x1b[2Jb\nc\\x85d\n1\n2")
+        self.assertEqual(self.gate("log %s 2" % ticket)[1], "1\n2")
+        self.assertEqual(len(self.gate("log %s 0" % ticket)), 1)
+        self.assertEqual(fp.visible("a\u202eb\tc"), "a\\u202eb\tc")
+
+    def test_a_name_holds_nothing_odd(self):
+        ticket = self.submit(name="-n %h\n\x1b" + "x" * 100)
+        self.assertEqual(json.loads(self.gate("log " + ticket)[0])["name"],
+                         ("-n  h  " + "x" * 100)[:60])
+
+    def test_a_job_that_waits_for_the_places_is_listed_as_waiting(self):
+        ticket = self.submit("sleep", "60")
+        job = os.path.join(self.state, "queue", "build", ticket)
+        with open(os.path.join(job, "status.json"), "w") as handle:
+            json.dump({"state": "running",
+                       "started": "2026-12-31T03:00:00Z"}, handle)
+        fp.write_json(os.path.join(job, "place.json"),
+                      {"text": "waits for the places", "waits": True})
+        # Its runner lives, by the lock forge-queue looks for.
+        with fp.lock(job + ".json"):
+            line, = self.gate("list")
+            got = json.loads(self.gate("log " + ticket)[0])
+        self.assertTrue(line.startswith("waiting "), line)
+        self.assertTrue(line.endswith("; waits for the places"), line)
+        self.assertNotIn("running", line)
+        self.assertEqual((got["state"], got["over"], got["note"]),
+                         ("waiting", False, "waits for the places"))
+
+
+class Run(Place):
+    """What a job runs in its place."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = at("12:00")
+        self.slept = []
+        self.sunk = b""
+        os.makedirs(os.path.join(self.state, "queue", "build", TICKET))
+        self.environ = dict(os.environ, FORGE_QUEUE_TICKET=TICKET,
+                            FORGE_AGENT="One", FORGE_CONFIG="/x")
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        if seconds == fp.OPEN_POLL_S:
+            self.now += datetime.timedelta(minutes=30)
+        else:
+            time.sleep(0.01)
+
+    def sink(self, data):
+        self.sunk += data
+
+    def go(self, *command):
+        return fp.run_job(self.path, list(command), self.environ,
+                          self.lines.append, self.sink, lambda: self.now,
+                          self.sleep)
+
+    def note(self):
+        return json.loads(self.text("state/queue/build/%s/place.json"
+                                    % TICKET))
+
+    def test_the_command_gets_its_place(self):
+        self.save(docker_host="unix:///run/other.sock")
+        self.environ.update(fp.QUEUES_GIT)
+        code = self.go(sys.executable, "-c", "import os; print(os.environ["
+                       "'FORGE_PLACE_CPUS'], sorted(os.sched_getaffinity(0)),"
+                       " 'FORGE_CONFIG' in os.environ or any(k.startswith("
+                       "'GIT_CONFIG') for k in os.environ))")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.sunk.decode(), "%s [%s] False\n" % (
+            self.cpus[0], self.cpus[0]))
+        self.assertEqual(self.text("docker.log").splitlines(), [
+            "unix:///run/other.sock ps --no-trunc --format {{.ID}} "
+            "{{.Names}} --all --filter label=forge-place=" + TICKET])
+
+    def test_the_exit_status_is_the_commands(self):
+        self.assertEqual(self.go("sh", "-c", "exit 7"), 7)
+        self.assertEqual(self.go("sh", "-c", "kill -9 $$"), 137)
+        self.assertEqual(self.go("no-such-program"), 127)
+        self.assertIn(b"no-such-program", self.sunk)
+
+    def test_what_it_left_running_is_ended_with_it(self):
+        pids = os.path.join(self.dir, "pids")
+        script = ("(setsid sh -c 'echo $$ >> %s; trap \"\" TERM; "
+                  "while :; do sleep 1; done' &); while ! [ -s %s ]; do "
+                  "sleep 0.05; done" % (pids, pids))
+        with mock.patch.object(fp, "KILL_WAIT_S", 0.3):
+            self.assertEqual(self.go("sh", "-c", script), 0)
+        self.assertFalse(lives(int(self.text("pids"))))
+
+    def test_its_containers_are_removed_at_the_end(self):
+        self.running((ONE, "mine"))
+        self.go("true")
+        self.assertEqual(self.docker_calls()[-1],
+                         "rm --force --volumes " + ONE)
+        self.assertEqual(self.text("state/places/0"), "")
+
+    def test_a_container_that_goes_by_itself_is_no_failure(self):
+        # docker refuses to remove what `docker run --rm` is removing.
+        self.running((ONE, "going"))
+        with open(os.path.join(self.dir, "docker.busy"), "w") as handle:
+            handle.write(': > "%s/docker.ps"' % self.dir)
+        fp.end_labelled(self.load(), TICKET)
+        self.assertEqual([c.split()[0] for c in self.docker_calls()],
+                         ["ps", "rm", "ps"])
+        # One that stays is one.
+        self.running((ONE, "stays"))
+        with open(os.path.join(self.dir, "docker.busy"), "w"):
+            pass
+        with self.assertRaisesRegex(fp.Broken, "in progress"):
+            fp.end_labelled(self.load(), TICKET)
+
+    def test_the_pause_ends_the_others_though_its_own_cant_be(self):
+        self.save(pause={"from": "03:05", "stop": "03:10", "open": "08:00"})
+        self.now = at("03:00")
+        self.running((ONE, "stays"))
+        with open(os.path.join(self.dir, "docker.busy"), "w"):
+            pass
+        plain = self.sink
+
+        def sink(data):
+            plain(data)
+            self.now = at("03:10")
+        self.sink = sink
+        with mock.patch.object(fp, "END_WAIT_S", 0):
+            self.assertEqual(self.go("sh", "-c", "echo x; exec sleep 60"),
+                             fp.ENDED_EARLY)
+        self.assertIn("containers may be left", "".join(self.lines))
+        self.assertEqual(self.docker_calls()[-1], "kill " + ONE)
+
+    def test_a_container_somebody_else_just_ended_is_no_failure(self):
+        # At the pause's second time the jobs and the timer end the same.
+        self.running((ONE, "stray"))
+        with open(os.path.join(self.dir, "docker.busy"), "w") as handle:
+            handle.write(': > "%s/docker.ps"' % self.dir)
+        with mock.patch.object(fp, "END_WAIT_S", 0):
+            self.assertEqual(fp.end_all(self.load()), ["stray"])
+            self.running((ONE, "stays"))
+            with open(os.path.join(self.dir, "docker.busy"), "w"):
+                pass
+            with self.assertRaisesRegex(fp.Broken, "in progress"):
+                fp.end_all(self.load())
+
+    def test_a_failing_disk_before_the_start_is_a_job_not_started(self):
+        with mock.patch.object(fp, "kept_folder",
+                               side_effect=OSError("no space left")):
+            self.assertEqual(self.go("echo", "ran"), fp.NOT_STARTED)
+        self.assertEqual(self.sunk, b"")
+        self.assertIn("no space left", self.note()["text"])
+
+    def test_its_place_names_it_while_it_runs(self):
+        self.go("cat", os.path.join(self.state, "places", "0"))
+        self.assertEqual(self.sunk.decode(), TICKET)
+
+    def test_a_pause_that_begins_while_room_is_made_is_kept(self):
+        self.now = at("02:40")
+
+        def clear(*_):
+            if self.now < at("02:45"):
+                self.now = at("02:50")
+            return True
+        with mock.patch.object(fp, "clear_disk", clear):
+            self.assertEqual(self.go("true"), 0)
+        self.assertGreaterEqual(self.now, at("08:00"))
+
+    def test_a_killed_jobs_containers_go_before_the_next_starts(self):
+        os.makedirs(os.path.join(self.state, "places"))
+        with open(os.path.join(self.state, "places", "0"), "w") as handle:
+            handle.write(OLDER)
+        self.running((ONE, "older"))
+        self.go("true")
+        calls = self.docker_calls()
+        self.assertIn("label=forge-place=" + OLDER, calls[0])
+        self.assertEqual(calls[1], "rm --force --volumes " + ONE)
+        # And when docker can't say, the job isn't started beside them.
+        with open(os.path.join(self.state, "places", "0"), "w") as handle:
+            handle.write(OLDER)
+        with open(os.path.join(self.dir, "docker.fails"), "w"):
+            pass
+        self.sunk = b""
+        self.assertEqual(self.go("echo", "ran"), fp.NOT_STARTED)
+        self.assertEqual(self.sunk, b"")
+        self.assertIn("no daemon", self.note()["text"])
+        self.assertEqual(self.text("state/places/0"), OLDER)
+
+    def test_containers_docker_cant_name_are_never_guessed_at(self):
+        for listed in ("short name\n", "\n", "%s -rf\n" % ONE, "error\n"):
+            with open(os.path.join(self.dir, "docker.ps"), "w") as handle:
+                handle.write(listed)
+            for act in (lambda: fp.end_labelled(self.load(), TICKET),
+                        lambda: fp.end_all(self.load())):
+                with self.subTest(listed=listed), \
+                        self.assertRaises(fp.Broken):
+                    act()
+        self.running((ONE, "stray"))
+        with self.assertRaises(fp.Broken):
+            fp.end_labelled(self.load(), "")
+        self.assertEqual({call.split()[0] for call in self.docker_calls()},
+                         {"ps"})
+
+    def test_one_due_in_the_pause_waits_longer_than_its_limit_and_runs(self):
+        # Five hours of waiting, and a command's limit of 200 minutes.
+        self.now = at("02:50")
+        notes = []
+        plain = fp.write_json
+        with mock.patch.object(fp, "write_json", lambda path, value: (
+                notes.append(value), plain(path, value))):
+            self.assertEqual(self.go("echo", "ran"), 0)
+        self.assertEqual(self.sunk, b"ran\n")
+        self.assertGreaterEqual(self.now, at("08:00"))
+        self.assertEqual(notes[0], {
+            "text": "waits for the places to open at 08:00Z", "waits": True})
+        self.assertEqual(self.note(), {"text": "", "waits": False})
+
+    def test_one_running_at_the_second_time_is_ended_with_every_container(
+            self):
+        self.save(keep_containers=["lasting"])
+        self.now = at("03:00")
+        self.save(pause={"from": "03:05", "stop": "03:10", "open": "08:00"})
+        self.running((ONE, "stray"), (TWO, "lasting"))
+
+        def later():
+            while not self.sunk:
+                time.sleep(0.01)
+            self.now = at("03:10")
+        clock = threading.Thread(target=later)
+        clock.start()
+        code = self.go("sh", "-c", "echo began; exec sleep 60")
+        clock.join()
+        self.assertEqual((code, self.sunk), (fp.ENDED_EARLY, b"began\n"))
+        self.assertEqual(self.note()["text"], "ended for the pause at 03:10Z")
+        self.assertEqual(self.docker_calls()[-1], "kill " + ONE)
+
+    def test_one_past_its_limit_is_ended(self):
+        got = self.load()
+        got["limit_minutes"] = 0.005
+        code, why = fp.supervise(got, ["sleep", "60"], dict(os.environ),
+                                 self.sink)
+        self.assertEqual(code, fp.ENDED_EARLY)
+        self.assertIn("time limit", why)
+
+    def test_a_log_past_its_size_is_cut_and_says_so(self):
+        self.assertEqual(self.go(
+            sys.executable, "-c", "print('x' * 3000000); print('end')"), 0)
+        self.assertEqual(self.sunk[:1000000], b"x" * 1000000)
+        self.assertEqual(self.sunk[1000000:].strip().decode(),
+                         "forge-place: the log is full at 1 MB; what comes "
+                         "after this is dropped")
+
+    def test_a_cancelled_job_ends_what_it_started(self):
+        self.running((ONE, "mine"))
+        self.save(pause="none")  # It goes by the real clock.
+        child = subprocess.Popen(
+            [sys.executable, "-I", str(ROOT / "bin" / "forge-place"),
+             "--settings", self.path, "run", "--", "sh", "-c",
+             "echo $$; exec sleep 60"], env=self.environ,
+            stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.stdout.close)
+        pid = int(child.stdout.readline())
+        child.send_signal(signal.SIGTERM)
+        self.assertEqual(child.wait(timeout=20), 143)
+        self.assertFalse(lives(pid))
+        self.assertEqual(self.note()["text"], "cancelled")
+        self.assertEqual(self.docker_calls()[-1],
+                         "rm --force --volumes " + ONE)
+
+    def test_two_jobs_of_one_agent_get_two_places_and_two_folders(self):
+        got = self.load()
+        first, second = fp.take_place(got), fp.take_place(got)
+        self.assertEqual((first[0], second[0]), (0, 1))
+        one, two = fp.kept_folder(got, "One"), fp.kept_folder(got, "One")
+        self.assertEqual([os.path.basename(k[1]) for k in (one, two)],
+                         ["0", "1"])
+        self.assertTrue(fp.kept_folder(got, "Two")[1].endswith("Two/0"))
+        for held in (first[1], second[1], one[0], two[0]):
+            held.close()
+        self.assertEqual(fp.kept_folder(got, "One")[1], one[1])
+
+    def folder(self, agent, n, used):
+        base = os.path.join(self.state, "kept", agent)
+        os.makedirs(os.path.join(base, str(n), "deep"))
+        with open(os.path.join(base, str(n), "deep", "f"), "w"):
+            pass
+        os.chmod(os.path.join(base, str(n), "deep"), 0o500)
+        path = os.path.join(base, "%d.lock" % n)
+        with open(path, "w"):
+            pass
+        os.utime(path, (used, used))
+        return os.path.join(base, str(n))
+
+    def test_the_longest_unused_folder_goes_first_and_one_in_use_never(self):
+        got = self.load()
+        busy, old, new = (self.folder(*one) for one in (
+            ("One", 0, 1), ("Two", 0, 2), ("One", 1, 3)))
+        in_use = fp.lock(busy + ".lock")
+        self.addCleanup(in_use.close)
+        room = iter([0.5, 1.5])
+        self.assertTrue(fp.clear_disk(got, self.lines.append,
+                                      lambda path: next(room)))
+        self.assertEqual([os.path.exists(p) for p in (busy, old, new)],
+                         [True, False, True])
+        self.assertEqual(self.lines, [
+            "forge-place: deleted the kept folder Two/0 to make room"])
+        # Not enough yet: the next goes, never the one in use.
+        self.assertFalse(fp.clear_disk(got, self.lines.append,
+                                       lambda path: 0.5))
+        self.assertEqual([os.path.exists(p) for p in (busy, new)],
+                         [True, False])
+        # Enough free: nothing goes.
+        kept = self.folder("Two", 1, 1)
+        self.assertTrue(fp.clear_disk(got, self.lines.append,
+                                      lambda path: 1))
+        self.assertTrue(os.path.exists(kept))
+        # Nothing said how much is to be free: nothing goes either.
+        for unset in (None, 0, ""):
+            with self.assertRaises(fp.Broken):
+                fp.clear_disk(dict(got, min_free_gb=unset),
+                              self.lines.append, lambda path: 0)
+        self.assertTrue(os.path.exists(kept))
+
+    def test_without_room_the_job_ends_unstarted(self):
+        self.save(min_free_gb=10 ** 9)
+        self.assertEqual(self.go("echo", "ran"), fp.NOT_STARTED)
+        self.assertEqual(self.sunk, b"")
+        self.assertIn("less than 1000000000 GB are free",
+                      self.note()["text"])
+
+    def test_it_runs_in_a_job_only(self):
+        for name in ("FORGE_QUEUE_TICKET", "FORGE_AGENT"):
+            env = dict(self.environ, **{name: "../x"})
+            with self.assertRaises(fp.Broken):
+                fp.run_job(self.path, ["true"], env, self.lines.append,
+                           self.sink)
+
+
+class Close(Place):
+
+    def close(self, when):
+        return fp.close(self.path, self.lines.append, lambda: at(when))
+
+    def test_it_ends_all_but_those_the_settings_keep(self):
+        self.save(keep_containers=["lasting"])
+        self.running((ONE, "stray"), (TWO, "lasting"))
+        self.assertEqual(self.close("03:10"), 0)
+        self.assertEqual(self.docker_calls()[-1], "kill " + ONE)
+        self.assertEqual(self.lines, ["forge-place: ended stray"])
+
+    def test_it_ends_nothing_while_the_places_are_open(self):
+        self.running((ONE, "stray"))
+        for when in ("03:09", "08:00", "12:00"):
+            with self.assertRaisesRegex(fp.Refused, "nothing is ended"):
+                self.close(when)
+        self.save(pause="none")
+        with self.assertRaises(fp.Refused):
+            self.close("04:00")
+        self.assertEqual(self.docker_calls(), [])
+
+    def test_an_empty_list_of_containers_ends_nothing(self):
+        self.close("04:00")
+        self.assertEqual(len(self.docker_calls()), 1)
+        self.assertEqual(self.lines, ["forge-place: ended no container"])
+
+    def test_an_empty_list_of_those_to_keep_ends_nothing(self):
+        self.running((ONE, "stray"))
+        self.save(keep_containers=[])
+        with self.assertRaisesRegex(fp.Broken, "keep_containers"):
+            self.close("04:00")
+        self.assertEqual(self.docker_calls(), [])
+
+
+class Client(unittest.TestCase):
+    """The agent's side, with a script in the place of ssh."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        path = os.path.join(self.dir, "ssh")
+        with open(path, "w") as handle:
+            handle.write(
+                "#!%s\nimport os, sys\nd = %r\n"
+                "open(d + '/asked', 'a').write(repr((sys.argv[1:], "
+                "sys.stdin.read())) + '\\n')\n"
+                "n = len(open(d + '/asked').readlines())\n"
+                "p = d + '/%%d' %% n\n"
+                "code, text = open(p).read().split('\\n', 1)\n"
+                "sys.stdout.write(text)\nsys.exit(int(code))\n"
+                % (sys.executable, self.dir))
+        os.chmod(path, 0o755)
+        patch = mock.patch.dict(os.environ, {
+            "PATH": self.dir + os.pathsep + os.environ["PATH"],
+            "FORGE_PLACE": "builds"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.answers = 0
+
+    def answer(self, code, text=""):
+        self.answers += 1
+        with open(os.path.join(self.dir, str(self.answers)), "w") as handle:
+            handle.write("%d\n%s" % (code, text))
+
+    def asked(self):
+        with open(os.path.join(self.dir, "asked")) as handle:
+            return [eval(line) for line in handle]  # noqa: S307
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = fp.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def state(self, state, over=False, **more):
+        return json.dumps(dict({"state": state, "over": over,
+                                "ticket": TICKET}, **more)) + "\n"
+
+    def test_submit_sends_the_full_commit_and_the_words(self):
+        subprocess.run(["git", "init", "-q", self.dir + "/repo"],
+                       check=True)
+        repo = self.dir + "/repo"
+        subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c",
+                        "user.email=t@example.org", "commit", "-q",
+                        "--allow-empty", "-m", "x"], check=True)
+        head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+        self.answer(0, TICKET + "\n")
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(repo)
+        code, out, _ = self.main("submit", "widget", "--name", "n", "--",
+                                 "make", "--", "-k", "a b")
+        self.assertEqual((code, out), (0, TICKET + "\n"))
+        (argv, body), = self.asked()
+        self.assertEqual(argv[-3:], ["--", "builds", "submit"])
+        # A machine that goes away mid-request ends it, with 255.
+        for option in ("ConnectTimeout=", "ServerAliveInterval=",
+                       "ServerAliveCountMax="):
+            self.assertRegex(" ".join(argv), "-o %s[0-9]+ " % option)
+        self.assertEqual(json.loads(body), {
+            "repo": "widget", "commit": head, "name": "n",
+            "command": ["make", "--", "-k", "a b"]})
+        for argv in (("submit", "widget"),
+                     ("submit", "widget", "--at", "nope", "--", "x")):
+            self.assertEqual(self.main(*argv)[0], fp.REFUSED)
+        self.assertEqual(len(self.asked()), 1)
+
+    def test_wait_ends_with_the_jobs_own_exit_status(self):
+        self.answer(0, self.state("waiting"))
+        self.answer(255)
+        self.answer(0, self.state("running"))
+        self.answer(0, self.state("done", True, exit=7))
+        self.answer(0, self.state("done", True, exit=7) + "the\x1b end\n")
+        code, out, err = self.main("wait", TICKET, "--tail", "5",
+                                   "--every", "0")
+        self.assertEqual(code, 7)
+        self.assertIn("the\\x1b end\n", out)
+        self.assertIn(TICKET + " running", err)
+        self.assertEqual([a[0][-1] for a in self.asked()],
+                         ["log %s 0" % TICKET] * 4 + ["log %s 5" % TICKET])
+
+    def test_a_job_that_didnt_run_to_its_end_is_never_a_success(self):
+        for state, ended, wanted in (
+                ("done", 0, 0), ("done", -9, 137), ("cancelled", None, 1),
+                ("cancelled", 0, 1), ("cancelled", -15, 143), ("lost", 0, 1),
+                ("timed-out", 143, 143), ("done", None, 1)):
+            with self.subTest(state=state, ended=ended):
+                with contextlib.suppress(OSError):
+                    os.unlink(os.path.join(self.dir, "asked"))
+                self.answers = 0
+                for _ in range(2):
+                    self.answer(0, self.state(state, True, exit=ended))
+                self.assertEqual(self.main("wait", TICKET, "--every", "0")[0], wanted)
+
+    def test_wait_gives_up_on_a_refusal_and_on_a_dead_machine(self):
+        self.answer(2)
+        self.assertEqual(self.main("wait", TICKET, "--every", "0")[0], 2)
+        os.unlink(os.path.join(self.dir, "asked"))
+        self.answers = 0
+        for _ in range(fp.WAIT_FAILURES):
+            self.answer(255)
+        self.assertEqual(self.main("wait", TICKET, "--every", "0")[0], fp.BROKEN)
+        self.assertEqual(len(self.asked()), fp.WAIT_FAILURES)
+
+    def test_the_other_requests(self):
+        for argv, wanted in ((["list"], "list"),
+                             (["list", "--done"], "list --done"),
+                             (["log", TICKET], "log " + TICKET),
+                             (["log", TICKET, "--tail", "3"],
+                              "log %s 3" % TICKET),
+                             (["cancel", TICKET], "cancel " + TICKET)):
+            self.answer(0, "said\n")
+            self.assertEqual(self.main(*argv)[:2], (0, "said\n"))
+            self.assertEqual(self.asked()[-1][0][-1], wanted)
+            self.assertRegex(wanted, fp.REQUEST_RE)
+        self.assertEqual(self.main("list", "--to=-oProxyCommand=x")[0],
+                         fp.REFUSED)
+        with self.assertRaises(SystemExit):
+            self.main("log", "x; id")
+        for argv in (("list", "--", "x"), ("wait", TICKET, "--every=-1"),
+                     ("log", TICKET, "--tail=-1")):
+            with self.assertRaises(SystemExit):
+                self.main(*argv)
+
+    def test_an_error_is_shown_not_obeyed(self):
+        with mock.patch.object(fp, "client_submit",
+                               side_effect=fp.Broken("a\033[2Jb")):
+            self.assertEqual(self.main("submit", "x", "--", "y")[2],
+                             "forge-place: a\\x1b[2Jb\n")
+
+    def test_it_loads_nothing_beside_itself(self):
+        # A build machine takes this one file.
+        copy = shutil.copy(str(ROOT / "bin" / "forge-place"), self.dir)
+        with open(os.path.join(self.dir, "json.py"), "w") as handle:
+            handle.write("raise SystemExit('a build left this')\n")
+        got = subprocess.run([copy, "--help"], capture_output=True,
+                             text=True, cwd=self.dir, env=dict(
+                                 os.environ, PYTHONPATH=self.dir))
+        self.assertEqual((got.returncode, got.stderr), (0, ""))
+
+
+if __name__ == "__main__":
+    unittest.main()

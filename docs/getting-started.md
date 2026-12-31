@@ -486,6 +486,7 @@ why merging is slow when it is.
 | Agents' memories shared between hosts | [forge-memory-sync](tools/forge-memory-sync.md), [memory-sync.md](memory-sync.md) |
 | Quiet on a host while something is timed | [forge-quiet](tools/forge-quiet.md), `quiet` |
 | Slow jobs queued, with a message when done | [forge-queue](tools/forge-queue.md), `queue` |
+| Slow jobs on a build machine shared by several hosts | [forge-place](tools/forge-place.md) |
 | A second build host (another OS) | [`checks.instances`](config.md#checksinstances) |
 | Your own rules for whose turn an item is | [router.md](router.md), `router.rules` |
 | Reviewers' armed approvals and `labels.armed` kept together | [forge-arm](tools/forge-arm.md) |

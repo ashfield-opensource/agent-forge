@@ -1,0 +1,1203 @@
+#!/usr/bin/env -S python3 -I
+"""Submit builds to a shared machine over ssh, and run them there.
+
+On an agent's own host:
+
+    forge-place submit --to HOST REPO [--at REF] -- make test
+    forge-place wait --to HOST TICKET
+    forge-place list --to HOST [--done]
+    forge-place log --to HOST TICKET [--tail N]
+    forge-place cancel --to HOST TICKET
+
+On the build machine, none of them typed by an agent:
+
+    forge-place gate --agent NAME     an ssh key's forced command
+    forge-place run -- COMMAND...     what a job runs in its place
+    forge-place close                 a timer's, at the pause's second time
+    forge-place check                 whether the settings hold together
+
+It stands in front of `forge-queue`, which keeps the queue, the logs and
+the exit codes (designs/0023, designs/0084). This is one file that needs
+nothing but Python's own library, git, ssh, docker and an installed
+forge-queue, so a machine can take it by itself. `python3 -I` keeps it
+from loading anything a build left in its home.
+
+**gate** reads the request from $SSH_ORIGINAL_COMMAND: `submit`, `list`,
+`list --done`, `log TICKET [N]` or `cancel TICKET`, in exactly that form.
+Nothing in it is ever given to a shell. `submit` reads one JSON object on
+standard input: `repo`, a name in the settings; `commit`, a full commit
+id; `command`, a list of words; and `name`, optional. The commit must be
+on a branch of the repository as it is now, and it is that id which is
+checked out. The key says who is asking, and only the agent that
+submitted a job can cancel it.
+
+**run** waits for the places to open, takes a place's processors and a
+kept folder, makes room on the disk, and runs the command with
+
+    FORGE_PLACE_CPUS    the place's processors, as in `0-7`
+    FORGE_PLACE_LABEL   a label, `forge-place=TICKET`
+    FORGE_PLACE_CACHE   a folder kept for this agent's next job
+    FORGE_PLACE_TICKET  the ticket
+
+A command that starts a container gives it the first two:
+`docker run --cpuset-cpus "$FORGE_PLACE_CPUS" --label "$FORGE_PLACE_LABEL"`.
+When the command ends, or is ended, so does everything it started, and
+every container with its label.
+
+Exit status: `wait` and `run` give the command's own (128 + N for a
+signal N); 124 when it was ended at its time limit or for the pause; 125
+when it was never started. Otherwise 2 for a request that is refused and
+3 for a failure of the machine.
+"""
+
+import argparse
+import contextlib
+import ctypes
+import datetime
+import fcntl
+import json
+import os
+import pwd
+import re
+import select
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+PROG = "forge-place"
+SETTINGS = "/etc/forge-place/settings.json"
+# The queue of forge-queue's that the places are.
+QUEUE = "build"
+TICKET = QUEUE + r"-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{4}"
+TICKET_RE = re.compile(TICKET)
+REQUEST_RE = re.compile(
+    r"(?:(?P<submit>submit)|(?P<list>list)(?P<done> --done)?|"
+    r"(?P<log>log) (?P<of>%s)(?: (?P<tail>[0-9]{1,6}))?|"
+    r"(?P<cancel>cancel) (?P<it>%s))" % (TICKET, TICKET))
+COMMIT_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+AGENT_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,63}")
+REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+CLOCK_RE = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
+CPUS_RE = re.compile(r"[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*")
+CONTAINER_RE = re.compile(r"[0-9a-f]{64}")
+CONTAINER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+# A job's name goes into lists and into a systemd unit's description.
+NAME_DROP_RE = re.compile(r"[^A-Za-z0-9 .,:/#@+()=_-]")
+NAME_MAX = 60
+# Where the fetched branches are kept: a name no git command a build
+# types writes to by itself.
+BRANCHES = "refs/forge-place/heads/"
+# The clone's own settings, written anew before each use: every job's
+# checkout is a worktree of it, so a plain `git config` in a job writes
+# there.
+CLONE_CONFIG = ("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n"
+                "\tbare = false\n")
+# For the git commands forge-queue runs in the clone: not the user's own
+# settings, no hooks, no replaced commits. A build could have left any.
+QUEUES_GIT = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_COUNT": "1",
+              "GIT_CONFIG_KEY_0": "core.hooksPath",
+              "GIT_CONFIG_VALUE_0": "/dev/null",
+              "GIT_NO_REPLACE_OBJECTS": "1"}
+# What a job is not given of the environment its forge-queue gets.
+NOT_THE_JOBS = {"FORGE_CONFIG", *QUEUES_GIT}
+REQUEST_KEYS = {"repo", "commit", "command", "name"}
+WAITING = ("queued", "waiting")
+ENDED = ("done", "timed-out", "cancelled", "lost", "failed")
+STATES = (*WAITING, "running", *ENDED)
+REFUSED, BROKEN, ENDED_EARLY, NOT_STARTED = 2, 3, 124, 125
+# What the queue's own time limit needs beyond the pause and the
+# command's limit: for clearing the disk and for ending a job.
+SPARE_MINUTES = 30
+REQUEST_WAIT_S = 60
+FETCH_WAIT_S = 600
+DOCKER_WAIT_S = 60
+END_TRIES, END_WAIT_S = 3, 1
+POLL_S = 0.5
+OPEN_POLL_S = 15
+# How long a command has between SIGTERM and SIGKILL. forge-queue gives
+# this whole program ten seconds when a job is cancelled.
+KILL_WAIT_S = 3
+# How often `wait` asks, and how often in a row it may fail to get
+# through before it gives up.
+WAIT_EVERY_S = 30
+WAIT_FAILURES = 40
+PR_SET_CHILD_SUBREAPER = 36
+DEFAULT_PATH = ("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:"
+                "/sbin:/bin")
+
+
+class Refused(Exception):
+    """The request isn't one this machine takes."""
+
+
+class Broken(Exception):
+    """The machine, or its settings, can't do what was asked."""
+
+
+class Stopped(BaseException):
+    """The job is being cancelled: SIGTERM from its runner."""
+
+
+def now_utc():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+# The settings.
+
+def need(ok, text, *args):
+    if not ok:
+        raise Broken(text % args if args else text)
+
+
+def whole(value, least):
+    return type(value) is int and value >= least
+
+
+def is_path(value):
+    return isinstance(value, str) and "\0" not in value and (
+        value.startswith("/") or value.startswith("~/"))
+
+
+def cpu_set(text):
+    """The processors in `text`, as in `0-3,8`."""
+    found = set()
+    for part in text.split(","):
+        low, _, high = part.partition("-")
+        found |= set(range(int(low), int(high or low) + 1))
+    return found
+
+
+def clock_minutes(text):
+    got = CLOCK_RE.fullmatch(text) if isinstance(text, str) else None
+    need(got, "a time in `pause` isn't of the form 02:45: %r", text)
+    return int(got.group(1)) * 60 + int(got.group(2))
+
+
+REQUIRED = ("state_dir", "queue_program", "queue_config", "repos", "cpus",
+            "limit_minutes", "min_free_gb", "max_log_mb", "max_request_kb",
+            "max_waiting", "docker_host", "keep_containers", "pause")
+OPTIONAL = ("docker",)
+
+
+def read_json(path, what):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as err:
+        raise Broken("%s %s can't be read: %s" % (what, path, err))
+    need(isinstance(data, dict) and data, "%s %s holds no settings", what,
+         path)
+    return data
+
+
+def load_settings(path):
+    """The settings in `path`, every one of them checked. One that is
+    missing, empty or unknown is an error, never a default that lets
+    more run or deletes more."""
+    data = read_json(path, "the settings file")
+    for key in sorted(set(data) - set(REQUIRED) - set(OPTIONAL)):
+        raise Broken("%s: unknown setting %r" % (path, key))
+    for key in REQUIRED:
+        need(key in data, "%s: no %r", path, key)
+    for key in ("state_dir", "queue_program", "queue_config"):
+        need(is_path(data[key]), "%s: %r isn't an absolute path", path, key)
+        data[key] = os.path.expanduser(data[key])
+    data.setdefault("docker", "/usr/bin/docker")
+    need(is_path(data["docker"]), "%s: 'docker' isn't an absolute path", path)
+    host = data["docker_host"]
+    need(isinstance(host, str) and re.fullmatch(r"unix:///[^\s\0]+", host),
+         "%s: 'docker_host' isn't of the form unix:///run/docker.sock", path)
+    for key in ("limit_minutes", "min_free_gb", "max_log_mb",
+                "max_request_kb", "max_waiting"):
+        need(whole(data[key], 1), "%s: %r isn't a whole number above 0",
+             path, key)
+    repos = data["repos"]
+    need(isinstance(repos, dict) and repos, "%s: 'repos' names none", path)
+    for name, repo in repos.items():
+        need(REPO_RE.fullmatch(name), "%s: %r is no name for a repository",
+             path, name)
+        need(isinstance(repo, dict) and set(repo) <= {"url", "key"}
+             and isinstance(repo.get("url"), str) and repo["url"]
+             and not repo["url"].startswith("-"),
+             "%s: repository %r needs a 'url', and may have a 'key'", path,
+             name)
+        need("key" not in repo or is_path(repo["key"]),
+             "%s: the 'key' of %r isn't an absolute path", path, name)
+    cpus = data["cpus"]
+    need(isinstance(cpus, list) and cpus
+         and all(isinstance(c, str) and CPUS_RE.fullmatch(c) and cpu_set(c)
+                 for c in cpus),
+         "%s: 'cpus' isn't a list with each place's processors, as in "
+         "[\"0-7\", \"8-15\"]", path)
+    need(len(set().union(*map(cpu_set, cpus))) == sum(
+        len(cpu_set(c)) for c in cpus),
+        "%s: two places in 'cpus' share a processor", path)
+    keep = data["keep_containers"]
+    need(keep == "none" or isinstance(keep, list) and keep
+         and all(isinstance(n, str) and CONTAINER_NAME_RE.fullmatch(n)
+                 for n in keep),
+         "%s: 'keep_containers' is a list of containers' names, or the word "
+         "\"none\"; an empty list says neither", path)
+    pause = data["pause"]
+    if pause != "none":
+        need(isinstance(pause, dict) and set(pause) == {"from", "stop",
+                                                        "open"},
+             "%s: 'pause' needs 'from', 'stop' and 'open', or is the word "
+             "\"none\"", path)
+        start, end, again = (clock_minutes(pause[k])
+                             for k in ("from", "stop", "open"))
+        need(0 < (end - start) % 1440 < (again - start) % 1440,
+             "%s: the times in 'pause' don't follow each other as from, "
+             "stop, open", path)
+        data["pause"] = (start, end, again)
+    else:
+        data["pause"] = None
+    check_queue(data)
+    return data
+
+
+def check_queue(settings):
+    """The queue's own configuration has to fit these settings."""
+    path = settings["queue_config"]
+    data = read_json(path, "the queue's configuration")
+    try:
+        queue = data["queue"]["queues"][QUEUE]
+        slots, limit = queue["slots"], queue["timeout_minutes"]
+    except (KeyError, TypeError):
+        raise Broken("%s: no queue.queues.%s with 'slots' and "
+                     "'timeout_minutes'" % (path, QUEUE))
+    need(slots == len(settings["cpus"]),
+         "%s: %r slots, but 'cpus' has %d places", path, slots,
+         len(settings["cpus"]))
+    pause = settings["pause"]
+    least = settings["limit_minutes"] + SPARE_MINUTES + (
+        (pause[2] - pause[0]) % 1440 if pause else 0)
+    need(whole(limit, 1) and limit >= least,
+         "%s: timeout_minutes is %r, and must be %d or more: the pause, "
+         "limit_minutes and %d to spare", path, limit, least, SPARE_MINUTES)
+
+
+# The pause.
+
+def minute_of(when):
+    return when.hour * 60 + when.minute
+
+
+def between(when, start, end):
+    """Whether `when`'s minute of the day is in [start, end), which may
+    reach over midnight."""
+    return (minute_of(when) - start) % 1440 < (end - start) % 1440
+
+
+def paused(settings, when):
+    pause = settings["pause"]
+    return pause is not None and between(when, pause[0], pause[2])
+
+
+def next_stop(settings, when):
+    """The pause's next second time after `when`, or None."""
+    pause = settings["pause"]
+    if pause is None:
+        return None
+    at = when.replace(hour=pause[1] // 60, minute=pause[1] % 60, second=0,
+                      microsecond=0)
+    return at if at > when else at + datetime.timedelta(days=1)
+
+
+def clock_text(minutes):
+    return "%02d:%02dZ" % divmod(minutes, 60)
+
+
+# Files and locks.
+
+def lock(path, wait=True):
+    """`path`'s exclusive lock, held while the returned file is open, or
+    None when somebody else has it and `wait` is false."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    handle = open(path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def write_json(path, value):
+    with open(path + ".tmp", "w", encoding="utf-8") as handle:
+        json.dump(value, handle)
+    os.replace(path + ".tmp", path)
+
+
+def shown_as(code):
+    return ("\\x%02x" if code < 256 else "\\u%04x") % code
+
+
+# Control characters, and those that turn the direction of writing.
+STEERING = {code: shown_as(code) for code in [
+    *range(9), *range(11, 32), *range(127, 160), *range(0x202a, 0x202f),
+    *range(0x2066, 0x206a)]}
+
+
+def visible(text):
+    """`text` with every character that could steer a terminal shown
+    instead: a log is whatever a build printed."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").translate(STEERING)
+
+
+# Containers.
+
+def docker(settings, *args):
+    # Its host by the settings, and never by ~/.docker/config.json, which
+    # a build can write.
+    env = {"PATH": os.environ.get("PATH") or DEFAULT_PATH,
+           "HOME": os.path.expanduser("~"), "DOCKER_CONFIG": "/nonexistent",
+           "DOCKER_HOST": settings["docker_host"]}
+    try:
+        got = subprocess.run(
+            [settings["docker"], *args], env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            errors="replace", timeout=DOCKER_WAIT_S)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise Broken("docker %s: %s" % (args[0], err))
+    need(got.returncode == 0, "docker %s: %s", args[0],
+         (got.stderr or got.stdout).strip()[-300:])
+    return got.stdout
+
+
+def containers(settings, *which):
+    """[(id, [name, ...])] of the containers `docker ps` lists with
+    `which`. A line that isn't one is an error, so that nothing is ended
+    on a guess."""
+    found = []
+    for line in docker(settings, "ps", "--no-trunc", "--format",
+                       "{{.ID}} {{.Names}}", *which).splitlines():
+        ident, _, names = line.partition(" ")
+        names = names.split(",")
+        need(CONTAINER_RE.fullmatch(ident) and all(
+            CONTAINER_NAME_RE.fullmatch(n.rpartition("/")[2])
+            for n in names), "docker ps said %r", line[:200])
+        found.append((ident, names))
+    return found
+
+
+def end_found(settings, find, *how):
+    """Do `how` to the containers `find()` gives, [(id, name)]; the names
+    of all it was done to. docker refuses for one that is going away by
+    itself or that somebody else has just ended, so they are listed
+    again, and only one still there after that is a failure."""
+    names = {}
+    for left in range(END_TRIES - 1, -1, -1):
+        found = find()
+        if not found:
+            break
+        names.update(found)
+        try:
+            docker(settings, *how, *[ident for ident, _ in found])
+            break
+        except Broken:
+            if not left:
+                raise
+        time.sleep(END_WAIT_S)
+    return list(names.values())
+
+
+def end_labelled(settings, ticket):
+    """End and remove the containers with `ticket`'s label."""
+    need(TICKET_RE.fullmatch(ticket or ""), "no ticket: %r", ticket)
+    end_found(settings, lambda: [(ident, names[0]) for ident, names in
+                                 containers(settings, "--all", "--filter",
+                                            "label=forge-place=" + ticket)],
+              "rm", "--force", "--volumes")
+
+
+def end_all(settings):
+    """End every running container but those the settings keep; the
+    names of those ended."""
+    keep = settings["keep_containers"]
+    need(keep == "none" or isinstance(keep, list) and keep,
+         "no 'keep_containers'")
+    kept = set() if keep == "none" else set(keep)
+    return end_found(settings, lambda: [
+        (ident, names[0]) for ident, names in containers(settings)
+        if not kept & set(names)], "kill")
+
+
+# The gate: what an ssh key may do.
+
+def clean_env(settings, agent, environ):
+    """The environment forge-queue and the job get: nothing of the
+    login's but its PATH."""
+    me = pwd.getpwuid(os.getuid())
+    env = {"HOME": me.pw_dir, "USER": me.pw_name, "LOGNAME": me.pw_name,
+           "SHELL": "/bin/sh", "LANG": "C.UTF-8",
+           "PATH": environ.get("PATH") or DEFAULT_PATH,
+           "DOCKER_HOST": settings["docker_host"], "FORGE_AGENT": agent,
+           "FORGE_CONFIG": settings["queue_config"], **QUEUES_GIT}
+    runtime = "/run/user/%d" % os.getuid()
+    if os.path.isdir(runtime):
+        env["XDG_RUNTIME_DIR"] = runtime
+    return env
+
+
+def queue_dir(settings):
+    return os.path.join(settings["state_dir"], "queue")
+
+
+def ask_queue(settings, env, *args, cwd="/"):
+    try:
+        return subprocess.run(
+            [settings["queue_program"], "--state-dir", queue_dir(settings),
+             *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            errors="replace")
+    except OSError as err:
+        raise Broken("forge-queue doesn't start: %s" % err)
+
+
+def read_request(stream, most):
+    """The submitted request, checked by itself."""
+    data = stream.read(most + 1)
+    if len(data) > most:
+        raise Refused("the request is over %d bytes" % most)
+    try:
+        asked = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise Refused("the request isn't JSON")
+    if not isinstance(asked, dict) or not {"repo", "commit", "command"} <= \
+            set(asked) or not set(asked) <= REQUEST_KEYS:
+        raise Refused("the request needs repo, commit and command, may have "
+                      "a name, and nothing else")
+    command = asked["command"]
+    if not isinstance(command, list) or not command \
+            or not all(isinstance(word, str) for word in command) \
+            or not command[0]:
+        raise Refused("the command isn't a list of words")
+    try:
+        if any("\0" in word or word.encode("utf-8") is None
+               for word in command):
+            raise Refused("a word of the command has a NUL character")
+    except UnicodeEncodeError:
+        raise Refused("a word of the command isn't text")
+    if not isinstance(asked["commit"], str) \
+            or not COMMIT_RE.fullmatch(asked["commit"]):
+        raise Refused("the commit isn't a full commit id")
+    if not isinstance(asked["repo"], str):
+        raise Refused("the repo isn't a name")
+    name = asked.get("name")
+    if name is not None and not isinstance(name, str):
+        raise Refused("the name isn't text")
+    asked["name"] = NAME_DROP_RE.sub(
+        " ", name or " ".join(command))[:NAME_MAX].strip() or "job"
+    return asked
+
+
+def git(args, cwd, key=None, wait=60):
+    """Run git without the user's own settings, which a build can write."""
+    env = {"PATH": os.environ.get("PATH") or DEFAULT_PATH,
+           "HOME": os.path.expanduser("~"), "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_TERMINAL_PROMPT": "0", "LANG": "C.UTF-8",
+           "GIT_NO_REPLACE_OBJECTS": "1",
+           "GIT_SSH_COMMAND": "ssh -F /dev/null -o BatchMode=yes -o "
+           "StrictHostKeyChecking=yes -o UserKnownHostsFile=/dev/null"
+           + ("" if key is None else " -o IdentitiesOnly=yes -i "
+              + shlex.quote(os.path.expanduser(key)))}
+    try:
+        return subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd,
+            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, errors="replace",
+            timeout=wait)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise Broken("git %s: %s" % (args[0], err))
+
+
+def renew_clone(clone):
+    """Put back what steers git in the clone, whatever a job has written
+    there: its settings, hooks, attributes, borrowed objects, replaced
+    commits and HEAD. The checkouts of running jobs are left alone; what
+    they had set for themselves in the shared settings is gone."""
+    top = os.path.join(clone, ".git")
+    for name in ("config.worktree", "index", "shallow",
+                 os.path.join("objects", "info", "alternates")):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(os.path.join(top, name))
+    for name in ("hooks", "info"):
+        path = os.path.join(top, name)
+        if os.path.islink(path):
+            os.unlink(path)
+        need(not os.path.lexists(path) or remove_tree(path),
+             "%s can't be cleared", path)
+    # HEAD on a branch that no job's own can be: were it born, the clone
+    # would look changed to forge-queue.
+    for name, text in (("config", CLONE_CONFIG),
+                       ("HEAD", "ref: refs/forge-place/none\n")):
+        path = os.path.join(top, name)
+        with open(path + ".forge-place", "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(path + ".forge-place", path)
+    got = git(["for-each-ref", "--format=%(refname)", "refs/replace/"],
+              clone)
+    need(got.returncode == 0, "git for-each-ref: %s",
+         got.stderr.strip()[-300:])
+    for ref in got.stdout.splitlines():
+        gone = git(["update-ref", "-d", ref], clone)
+        need(gone.returncode == 0, "git update-ref: %s",
+             gone.stderr.strip()[-300:])
+
+
+def have_commit(settings, name, commit):
+    """The machine's clone of repository `name`, once `commit` is known
+    to be on one of its branches as they are now. The clone has no files
+    checked out: forge-queue makes each job's own checkout from it."""
+    repo = settings["repos"].get(name)
+    if repo is None:
+        raise Refused("no repository %s here; there is %s" % (
+            visible(name)[:80], ", ".join(sorted(settings["repos"]))))
+    clone = os.path.join(settings["state_dir"], "clones", name)
+    if not os.path.isdir(os.path.join(clone, ".git")):
+        os.makedirs(clone, mode=0o700, exist_ok=True)
+        got = git(["init", "-q", "-b", "none"], clone)
+        need(got.returncode == 0, "git init: %s", got.stderr.strip()[-300:])
+    renew_clone(clone)
+    got = git(["fetch", "-q", "--prune", "--no-tags", "--no-write-fetch-head",
+               "--no-recurse-submodules", "--end-of-options", repo["url"],
+               "+refs/heads/*:%s*" % BRANCHES], clone, repo.get("key"),
+              FETCH_WAIT_S)
+    need(got.returncode == 0, "git fetch of %s: %s", name,
+         got.stderr.strip()[-300:])
+    kind = git(["cat-file", "-t", commit], clone)
+    if kind.returncode != 0 or kind.stdout.strip() != "commit":
+        raise Refused("%s isn't on a branch of %s: push it first"
+                      % (commit, name))
+    got = git(["for-each-ref", "--count=1", "--format=%(refname)",
+               "--contains", commit, BRANCHES], clone)
+    need(got.returncode == 0, "git for-each-ref: %s",
+         got.stderr.strip()[-300:])
+    if not got.stdout.startswith(BRANCHES):
+        raise Refused("%s isn't on a branch of %s: push it first"
+                      % (commit, name))
+    return clone
+
+
+def rows(settings, env, *extra):
+    """[(state, ticket, agent, the rest)] of forge-queue's list."""
+    got = ask_queue(settings, env, "list", QUEUE, *extra)
+    need(got.returncode == 0, "forge-queue list: %s",
+         (got.stderr or got.stdout).strip()[-300:])
+    found = []
+    for line in got.stdout.splitlines():
+        part = line.split(None, 3)
+        # Before its list it may say what became of older jobs.
+        if (len(part) >= 3 and part[0] in STATES
+                and TICKET_RE.fullmatch(part[1])):
+            found.append((part[0], part[1], part[2],
+                          part[3] if len(part) > 3 else ""))
+    return found
+
+
+def do_submit(settings, path, agent, env, stream, out):
+    signal.alarm(REQUEST_WAIT_S)
+    asked = read_request(stream, settings["max_request_kb"] * 1024)
+    signal.alarm(0)
+    with contextlib.closing(lock(os.path.join(settings["state_dir"],
+                                              "submit.lock"))):
+        waiting = sum(1 for state, _, who, _ in rows(settings, env)
+                      if who == agent and state in WAITING)
+        if waiting >= settings["max_waiting"]:
+            raise Refused("%d of your jobs are waiting already, and that is "
+                          "the most" % waiting)
+        clone = have_commit(settings, asked["repo"], asked["commit"])
+        got = ask_queue(
+            settings, env, "submit", QUEUE, "--at", asked["commit"],
+            "--agent", agent, "--name=" + asked["name"], "--",
+            sys.executable, "-I", os.path.realpath(__file__), "--settings",
+            path, "run", "--", *asked["command"], cwd=clone)
+    ticket = got.stdout.strip().splitlines()[-1:] or [""]
+    need(got.returncode == 0 and TICKET_RE.fullmatch(ticket[0]),
+         "forge-queue submit: %s", (got.stderr + got.stdout).strip()[-300:])
+    out(ticket[0])
+
+
+def place_note(settings, ticket):
+    """What `run` last said of the job, {} when nothing."""
+    try:
+        with open(os.path.join(queue_dir(settings), QUEUE, ticket,
+                               "place.json"), encoding="utf-8") as handle:
+            note = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return note if isinstance(note, dict) else {}
+
+
+def do_list(settings, env, done, out):
+    found = rows(settings, env, *(["--done"] if done else []))
+    for state, ticket, agent, rest in found:
+        # The machine has no chat, so that nobody was told is no news.
+        rest = re.sub(r", NOT TOLD: .*", "", rest)
+        note = place_note(settings, ticket)
+        if state == "running" and note.get("waits"):
+            state = "waiting"
+            rest = re.sub(r", running .*", "", rest) + "; " + str(
+                note.get("text"))
+        elif state in ENDED and note.get("text"):
+            rest += "; " + str(note["text"])
+        out(visible("%-10s %s  %s  %s" % (state, ticket, agent, rest))
+            .replace("\n", " "))
+    if not found:
+        out("no jobs")
+
+
+def do_log(settings, env, ticket, tail, out):
+    got = ask_queue(settings, env, "status", ticket)
+    if got.returncode == 2:
+        raise Refused("no ticket " + ticket)
+    # It may first say, a line each, what became of older jobs.
+    start = re.search(r"^\{$", got.stdout, re.MULTILINE)
+    try:
+        status = json.JSONDecoder().raw_decode(
+            got.stdout, start.start() if start else 0)[0]
+        shown = {key: status.get(key) for key in (
+            "ticket", "agent", "name", "commit", "state", "exit",
+            "submitted", "started", "ended")}
+    except (ValueError, AttributeError):
+        raise Broken("forge-queue status: %s"
+                     % (got.stderr or got.stdout).strip()[-300:])
+    note = place_note(settings, ticket)
+    if shown["state"] == "running" and note.get("waits"):
+        shown["state"] = "waiting"
+    if note.get("text"):
+        shown["note"] = str(note["text"])
+    shown["over"] = shown["state"] in ENDED
+    out(json.dumps(shown, sort_keys=True))
+    if tail == 0:
+        return
+    try:
+        with open(os.path.join(queue_dir(settings), QUEUE, ticket, "log"),
+                  "rb") as handle:
+            lines = visible(handle.read().decode("utf-8", "replace")
+                            ).rstrip("\n").split("\n")
+    except OSError:
+        return
+    out("\n".join(lines if tail is None else lines[-tail:]))
+
+
+def gate(path, agent, environ, stream, out):
+    """Answer one request over an agent's key."""
+    asked = environ.get("SSH_ORIGINAL_COMMAND", "")
+    got = REQUEST_RE.fullmatch(asked)
+    if got is None:
+        raise Refused("this login takes submit, list, list --done, "
+                      "log TICKET [N] and cancel TICKET, and nothing else")
+    need(AGENT_RE.fullmatch(agent), "%r is no agent's name", agent)
+    settings = load_settings(path)
+    env = clean_env(settings, agent, environ)
+    os.makedirs(settings["state_dir"], mode=0o700, exist_ok=True)
+    if got.group("submit"):
+        do_submit(settings, path, agent, env, stream, out)
+    elif got.group("list"):
+        do_list(settings, env, got.group("done"), out)
+    elif got.group("log"):
+        tail = got.group("tail")
+        do_log(settings, env, got.group("of"),
+               None if tail is None else int(tail), out)
+    else:
+        said = ask_queue(settings, env, "cancel", got.group("it"), "--agent",
+                         agent)
+        text = visible((said.stdout + said.stderr).strip())
+        if said.returncode not in (0, 1):
+            raise Refused(text)
+        out(text)
+    return 0
+
+
+# In the job.
+
+def descendants(pid):
+    """Every process below `pid`. With this process their subreaper, one
+    whose parent has gone is still below it."""
+    below = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % name, encoding="utf-8",
+                      errors="replace") as handle:
+                parts = handle.read().rpartition(")")[2].split()
+        except OSError:
+            continue
+        if parts and parts[0] != "Z":
+            below.setdefault(int(parts[1]), []).append(int(name))
+    found, look = [], [pid]
+    while look:
+        kids = below.get(look.pop(), [])
+        found += kids
+        look += kids
+    return found
+
+
+def end_below(sleep=time.sleep):
+    """End every process below this one: SIGTERM, then SIGKILL."""
+    for sig, wait in ((signal.SIGTERM, KILL_WAIT_S), (signal.SIGKILL, 2)):
+        until = time.monotonic() + wait
+        told = set()
+        while True:
+            left = descendants(os.getpid())
+            if not left:
+                return
+            for pid in left:
+                if pid not in told or sig == signal.SIGKILL:
+                    told.add(pid)
+                    with contextlib.suppress(OSError):
+                        os.kill(pid, sig)
+            if time.monotonic() >= until:
+                break
+            sleep(0.1)
+
+
+def free_gb(path):
+    return shutil.disk_usage(path).free / 1e9
+
+
+def remove_tree(path):
+    """Delete `path`, folders a build made read-only included. What
+    can't be deleted, as a file a container made as root, is left."""
+    def again(function, name, _):
+        with contextlib.suppress(OSError):
+            for one in (os.path.dirname(name), name):
+                if not os.path.islink(one):
+                    os.chmod(one, stat.S_IRWXU)
+            if function in (os.unlink, os.rmdir):
+                function(name)
+            elif os.path.isdir(name) and not os.path.islink(name):
+                shutil.rmtree(name, ignore_errors=True)
+    shutil.rmtree(path, onerror=again)
+    return not os.path.lexists(path)
+
+
+def kept_folder(settings, agent):
+    """(lock, folder): the first of `agent`'s kept folders that no job
+    is using, made when there is none."""
+    base = os.path.join(settings["state_dir"], "kept", agent)
+    for n in range(len(settings["cpus"])):
+        held = lock(os.path.join(base, "%d.lock" % n), wait=False)
+        if held is not None:
+            os.utime(held.fileno())
+            folder = os.path.join(base, str(n))
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            return held, folder
+    raise Broken("every kept folder of %s is in use" % agent)
+
+
+def clear_disk(settings, out, free=free_gb):
+    """Delete kept folders nobody is using, the longest unused first,
+    until min_free_gb are free; whether they are."""
+    need(whole(settings.get("min_free_gb"), 1), "no 'min_free_gb'")
+    state, least = settings["state_dir"], settings["min_free_gb"]
+    base = os.path.join(state, "kept")
+    with contextlib.closing(lock(os.path.join(state, "clear.lock"))):
+        if free(state) >= least:
+            return True
+        found = []
+        for agent in sorted(os.listdir(base)):
+            for name in sorted(os.listdir(os.path.join(base, agent))):
+                if re.fullmatch(r"[0-9]+\.lock", name):
+                    path = os.path.join(base, agent, name)
+                    found.append((os.stat(path).st_mtime, path))
+        for _, path in sorted(found):
+            folder = path[:-len(".lock")]
+            if not os.path.isdir(folder):
+                continue
+            held = lock(path, wait=False)
+            if held is None:
+                continue
+            with contextlib.closing(held):
+                gone = remove_tree(folder)
+            out("%s: deleted the kept folder %s to make room%s" % (
+                PROG, os.path.relpath(folder, base),
+                "" if gone else ", but not all of it could be"))
+            if free(state) >= least:
+                return True
+    return False
+
+
+def take_place(settings, sleep=time.sleep):
+    """(number, lock) of a free place. forge-queue lets no more jobs run
+    than there are places, so one is free, or is just being left."""
+    base = os.path.join(settings["state_dir"], "places")
+    while True:
+        for n in range(len(settings["cpus"])):
+            held = lock(os.path.join(base, str(n)), wait=False)
+            if held is not None:
+                return n, held
+        sleep(POLL_S)
+
+
+def mark(place, ticket):
+    """Write into the locked file of a place whose job is in it: found
+    there by the next job, its containers may still be."""
+    place.truncate(0)
+    place.write(ticket)
+    place.flush()
+
+
+def supervise(settings, command, env, sink, clock=now_utc, sleep=time.sleep):
+    """Run `command` to its end, its time limit or the pause; (exit
+    status, why it was ended or None). Its output goes to `sink` until
+    max_log_mb are full."""
+    minutes = settings["limit_minutes"]
+    until = time.monotonic() + minutes * 60
+    stop_at = next_stop(settings, clock())
+    room = settings["max_log_mb"] * 1000000
+    try:
+        child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT)
+    except OSError as err:
+        sink(("%s: %s: %s\n" % (PROG, command[0], err)).encode(
+            "utf-8", "replace"))
+        return 127, None
+    pipe = child.stdout.fileno()
+    os.set_blocking(pipe, False)
+
+    def pump(wait):
+        """Pass on what there is to read within `wait` seconds; whether
+        there was anything."""
+        nonlocal room, ended
+        if not select.select([pipe], [], [], wait)[0]:
+            return False
+        data = os.read(pipe, 65536)
+        ended = not data
+        if room > 0 and data:
+            sink(data[:room])
+            room -= len(data)
+            if room <= 0:
+                sink(("\n%s: the log is full at %d MB; what comes after "
+                      "this is dropped\n" % (PROG, settings["max_log_mb"]))
+                     .encode())
+        return not ended
+
+    why, ended = None, False
+    try:
+        while child.poll() is None:
+            if time.monotonic() >= until:
+                why = "ended at its time limit of %d minutes" % minutes
+                break
+            if stop_at is not None and clock() >= stop_at:
+                why = "ended for the pause at %s" % clock_text(
+                    settings["pause"][1])
+                break
+            if ended:
+                sleep(POLL_S)
+            else:
+                pump(POLL_S)
+    finally:
+        # The command, and whatever it left running.
+        end_below()
+    while pump(0):
+        pass
+    code = child.wait()
+    child.stdout.close()
+    return (ENDED_EARLY if why else 128 - code if code < 0 else code), why
+
+
+def run_job(path, command, environ, out, sink, clock=now_utc,
+            sleep=time.sleep):
+    """What a job runs in its place: see the module's docstring."""
+    need(command, "no command")
+    settings = load_settings(path)
+    ticket, agent = environ.get("FORGE_QUEUE_TICKET"), environ.get(
+        "FORGE_AGENT")
+    need(TICKET_RE.fullmatch(ticket or "") and AGENT_RE.fullmatch(
+        agent or ""), "this runs in a job of forge-queue's only")
+    job = os.path.join(queue_dir(settings), QUEUE, ticket)
+
+    def note(text, waits=False):
+        with contextlib.suppress(OSError):
+            write_json(os.path.join(job, "place.json"),
+                       {"text": text, "waits": waits})
+
+    def unstarted(text):
+        out("%s: not started: %s" % (PROG, text))
+        note("not started: " + text)
+        return NOT_STARTED
+
+    ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0,
+                                            0)
+    started, place, kept = False, None, None
+    try:
+        number, place = take_place(settings, sleep)
+        place.seek(0)
+        before = place.read().strip()
+        try:
+            if before and before != ticket:
+                # A job killed before it could clear up after itself.
+                end_labelled(settings, before)
+            mark(place, ticket)
+            os.sched_setaffinity(0, cpu_set(settings["cpus"][number]))
+            kept, folder = kept_folder(settings, agent)
+            while True:
+                if paused(settings, clock()):
+                    text = "waits for the places to open at %s" % clock_text(
+                        settings["pause"][2])
+                    out("%s: %s" % (PROG, text))
+                    note(text, waits=True)
+                    while paused(settings, clock()):
+                        sleep(OPEN_POLL_S)
+                if not clear_disk(settings, out):
+                    return unstarted(
+                        "less than %d GB are free, and no kept folder is "
+                        "left to delete" % settings["min_free_gb"])
+                if not paused(settings, clock()):
+                    break
+        except (Broken, OSError) as err:
+            return unstarted(str(err))
+        env = {key: value for key, value in environ.items()
+               if key not in NOT_THE_JOBS}
+        env.update(FORGE_PLACE_CPUS=settings["cpus"][number],
+                   FORGE_PLACE_LABEL="forge-place=" + ticket,
+                   FORGE_PLACE_CACHE=folder, FORGE_PLACE_TICKET=ticket)
+        note("")
+        started = True
+        code, why = supervise(settings, command, env, sink, clock, sleep)
+        os.utime(kept.fileno())
+        if why:
+            out("%s: %s" % (PROG, why))
+            note(why)
+        return code
+    except Stopped:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        note("cancelled" if started else "cancelled before it started")
+        return 128 + signal.SIGTERM
+    finally:
+        if started:
+            with contextlib.suppress(ValueError):
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            end_below()
+            try:
+                end_labelled(settings, ticket)
+                mark(place, "")
+            except Broken as err:
+                out("%s: containers may be left: %s" % (PROG, err))
+            pause = settings["pause"]
+            try:
+                if pause and between(clock(), pause[1], pause[2]):
+                    end_all(settings)
+            except Broken as err:
+                out("%s: containers may be left in the pause: %s"
+                    % (PROG, err))
+        for held in (kept, place):
+            if held is not None:
+                held.close()
+
+
+def close(path, out, clock=now_utc):
+    """At the pause's second time: end every container but those the
+    settings keep. Refused at any other time, when jobs are running."""
+    settings = load_settings(path)
+    pause = settings["pause"]
+    if pause is None or not between(clock(), pause[1], pause[2]):
+        raise Refused("the places aren't closed now, so nothing is ended")
+    ended = end_all(settings)
+    out("%s: ended %s" % (PROG, ", ".join(ended) or "no container"))
+    return 0
+
+
+# On the agent's own host.
+
+def ask_machine(host, request, data=None, show=True):
+    """(exit status, output) of `request` on `host`."""
+    if not host or host.startswith("-"):
+        raise Refused("name the build machine: --to HOST, or $FORGE_PLACE")
+    got = subprocess.run(
+        # Without the last three it could wait for hours on a machine
+        # that has gone away.
+        ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
+         "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+         "--", host, request],
+        input=data if data is not None else b"", stdout=subprocess.PIPE,
+        stderr=None if show else subprocess.PIPE)
+    return got.returncode, got.stdout.decode("utf-8", "replace")
+
+
+def client_submit(args, out):
+    if not args.command:
+        raise Refused("no command: submit REPO ... -- COMMAND...")
+    got = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "--end-of-options",
+         args.at + "^{commit}"], stdout=subprocess.PIPE, text=True)
+    commit = got.stdout.strip().splitlines()[-1:] or [""]
+    if got.returncode != 0 or not COMMIT_RE.fullmatch(commit[0]):
+        raise Refused("%s is not a commit here" % args.at)
+    asked = {"repo": args.repo, "commit": commit[0], "command": args.command}
+    if args.name:
+        asked["name"] = args.name
+    code, text = ask_machine(args.to, "submit", json.dumps(asked).encode())
+    if text.strip():
+        out(visible(text).rstrip("\n"))
+    return code
+
+
+def client_wait(args, out, sleep=time.sleep):
+    """Ask until the job is over; then its log's end and its exit."""
+    failures, said = 0, None
+    while True:
+        code, text = ask_machine(args.to, "log %s 0" % args.ticket,
+                                 show=failures == 0)
+        if code == 255:
+            failures += 1
+            if failures >= WAIT_FAILURES:
+                raise Broken("%s hasn't answered %d times in a row"
+                             % (args.to, failures))
+            sleep(args.every)
+            continue
+        if code != 0:
+            return code
+        failures = 0
+        try:
+            status = json.loads(text.splitlines()[0])
+            over, state = status["over"], str(status["state"])
+        except (ValueError, IndexError, KeyError, TypeError):
+            raise Broken("%s gave no state for %s" % (args.to, args.ticket))
+        if over is True:
+            break
+        now = visible(state + ("; " + str(status["note"])
+                               if status.get("note") else ""))
+        if now != said:
+            print("%s: %s %s" % (PROG, args.ticket, now), file=sys.stderr,
+                  flush=True)
+            said = now
+        sleep(args.every)
+    code, text = ask_machine(args.to, "log %s %d" % (args.ticket, args.tail))
+    out(visible(text).rstrip("\n"))
+    ended = status.get("exit")
+    if state == "done" and type(ended) is int:
+        return 128 - ended if ended < 0 else ended
+    return 1 if type(ended) is not int or ended == 0 else (
+        128 - ended if ended < 0 else ended)
+
+
+def parse(argv):
+    parser = argparse.ArgumentParser(
+        prog=PROG, description=__doc__.splitlines()[0])
+    parser.add_argument("--settings", default=SETTINGS, help="the build "
+                        "machine's settings file (default %(default)s)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    host = argparse.ArgumentParser(add_help=False)
+    host.add_argument("--to", metavar="HOST", default=os.environ.get(
+        "FORGE_PLACE"), help="the build machine, as ssh knows it (default "
+        "$FORGE_PLACE)")
+
+    def ticket(text):
+        if not TICKET_RE.fullmatch(text):
+            raise argparse.ArgumentTypeError("not a ticket: %r" % text)
+        return text
+
+    def count(text):
+        if not re.fullmatch(r"[0-9]{1,6}", text):
+            raise argparse.ArgumentTypeError("not a number from 0 to "
+                                             "999999: %r" % text)
+        return int(text)
+    p = sub.add_parser("submit", parents=[host],
+                       help="queue a command at a pushed commit")
+    p.add_argument("repo", help="the repository, as the machine names it")
+    p.add_argument("--at", metavar="REF", default="HEAD", help="the commit "
+                   "(default HEAD); a branch there must contain it")
+    p.add_argument("--name", help="what the job is called in lists")
+    p = sub.add_parser("wait", parents=[host], help="wait for a job's end; "
+                       "its exit status is the job's")
+    p.add_argument("ticket", type=ticket)
+    p.add_argument("--every", type=count, default=WAIT_EVERY_S, metavar="S",
+                   help="seconds between two looks (default %(default)s)")
+    p.add_argument("--tail", type=count, default=40, metavar="N",
+                   help="how much of the log to show (default %(default)s "
+                   "lines)")
+    p = sub.add_parser("list", parents=[host], help="the jobs there")
+    p.add_argument("--done", action="store_true",
+                   help="those that ended in the last day too")
+    p = sub.add_parser("log", parents=[host],
+                       help="a job's state, exit status and log")
+    p.add_argument("ticket", type=ticket)
+    p.add_argument("--tail", type=count, metavar="N",
+                   help="only the last N lines")
+    p = sub.add_parser("cancel", parents=[host], help="stop a job of yours")
+    p.add_argument("ticket", type=ticket)
+    p = sub.add_parser("gate", help="an ssh key's forced command")
+    p.add_argument("--agent", required=True, help="whose key it is")
+    sub.add_parser("run", help="what a job runs in its place")
+    sub.add_parser("close", help="end the containers during the pause")
+    sub.add_parser("check", help="whether the settings hold together")
+    # Everything after the first `--` is the command, never options.
+    cut = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:cut])
+    args.command = argv[cut + 1:]
+    if args.command and args.cmd not in ("submit", "run"):
+        parser.error("%s takes no command" % args.cmd)
+    return args
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def stopped(*_):
+    raise Stopped()
+
+
+def gave_up(*_):
+    raise Refused("no request came within %d seconds" % REQUEST_WAIT_S)
+
+
+def main(argv=None):
+    args = parse(list(sys.argv[1:] if argv is None else argv))
+    try:
+        if args.cmd == "gate":
+            signal.signal(signal.SIGALRM, gave_up)
+            return gate(os.path.abspath(args.settings), args.agent,
+                        os.environ, sys.stdin.buffer, say)
+        if args.cmd == "run":
+            signal.signal(signal.SIGTERM, stopped)
+            try:
+                return run_job(args.settings, args.command, dict(os.environ),
+                               say, lambda data: os.write(1, data))
+            except Broken as err:
+                say("%s: not started: %s" % (PROG, err))
+                return NOT_STARTED
+        if args.cmd == "close":
+            return close(args.settings, say)
+        if args.cmd == "check":
+            load_settings(args.settings)
+            say("%s: %s holds together" % (PROG, args.settings))
+            return 0
+        if args.cmd == "submit":
+            return client_submit(args, say)
+        if args.cmd == "wait":
+            return client_wait(args, say)
+        request = {"list": "list" + (" --done" if getattr(args, "done", 0)
+                                     else ""),
+                   "log": "log %s" % getattr(args, "ticket", ""),
+                   "cancel": "cancel %s" % getattr(args, "ticket", "")}[
+                       args.cmd]
+        if args.cmd == "log" and args.tail is not None:
+            request += " %d" % args.tail
+        code, text = ask_machine(args.to, request)
+        out = visible(text).rstrip("\n")
+        if out:
+            say(out)
+        return code
+    except Refused as err:
+        print("%s: refused: %s" % (PROG, visible(str(err))), file=sys.stderr)
+        return REFUSED
+    except (Broken, OSError) as err:
+        print("%s: %s" % (PROG, visible(str(err))), file=sys.stderr)
+        return BROKEN
+    except Stopped:
+        return 128 + signal.SIGTERM
+
+
+if __name__ == "__main__":
+    sys.exit(main())

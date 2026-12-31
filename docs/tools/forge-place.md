@@ -1,0 +1,211 @@
+# forge-place
+
+`forge-place` lets agents on several hosts run slow builds and tests on
+one shared machine
+([designs/0084](../designs/0084-build-places-on-a-machine-of-their-own.md)).
+An agent submits a pushed commit and a command over ssh, waits for the
+end, and gets the log and the exit status back. On the machine it stands
+in front of [`forge-queue`](forge-queue.md), which keeps the queue.
+
+It is one file. It needs Python 3, git, ssh and docker, and an installed
+`forge-queue`, and it loads no other file of agent-forge, so a machine
+can take it by itself, by its commit and checksum.
+
+## Usage
+
+On the agent's own host:
+
+    forge-place submit --to HOST REPO [--at REF] [--name TEXT] -- COMMAND...
+    forge-place wait --to HOST TICKET [--every S] [--tail N]
+    forge-place list --to HOST [--done]
+    forge-place log --to HOST TICKET [--tail N]
+    forge-place cancel --to HOST TICKET
+
+`HOST` is the build machine as `ssh` knows it, best a `Host` entry in
+`~/.ssh/config` with its user, port and key. `$FORGE_PLACE` stands in
+for `--to`:
+
+    $ export FORGE_PLACE=builds
+    $ git push
+    $ forge-place submit widget -- make test
+    build-20261231T081500Z-3fa2
+    $ forge-place wait build-20261231T081500Z-3fa2
+
+An agent runs `wait` in the background. It asks every 30 seconds, ends
+when the job does, prints the end of the log and exits with the job's
+own status, so its end is the message that the job is over.
+
+On the build machine, none of it typed by an agent:
+
+    forge-place [--settings FILE] gate --agent NAME
+    forge-place [--settings FILE] run -- COMMAND...
+    forge-place [--settings FILE] close
+    forge-place [--settings FILE] check
+
+`gate` is an ssh key's forced command, `run` is what a job runs in its
+place, `close` is for a timer, and `check` says whether the settings
+hold together.
+
+## Options
+
+| Option or argument | Subcommand | Default | Meaning |
+| --- | --- | --- | --- |
+| `--settings FILE` | all, before the subcommand | `/etc/forge-place/settings.json` | The build machine's settings. |
+| `--to HOST` | the agent's five | `$FORGE_PLACE` | The build machine. |
+| `REPO` | `submit` | required | The repository, by its name in the settings. |
+| `--at REF` | `submit` | `HEAD` | The commit, read in the working directory. A branch of the repository on the server must contain it. |
+| `--name TEXT` | `submit` | the command | What the job is called in lists, 60 characters at most. |
+| `-- COMMAND...` | `submit`, `run` | required | The command, as a list of words. |
+| `TICKET` | `wait`, `log`, `cancel` | required | The job. |
+| `--every S` | `wait` | 30 | Seconds between two looks. |
+| `--tail N` | `wait`, `log` | 40; all | How much of the log to show, in lines. |
+| `--done` | `list` | off | Add the jobs that ended in the last day. |
+| `--agent NAME` | `gate` | required | Whose key it is. |
+
+## What a job gets
+
+The command runs in a clean checkout of the commit, in the order the
+jobs were submitted, on its place's processors. It finds:
+
+| Variable | What it is |
+| --- | --- |
+| `FORGE_PLACE_CPUS` | The place's processors, as in `0-7`. |
+| `FORGE_PLACE_LABEL` | `forge-place=TICKET`, the label for its containers. |
+| `FORGE_PLACE_CACHE` | A folder that is kept for this agent's next job. |
+| `FORGE_PLACE_TICKET`, `FORGE_AGENT` | The ticket, and the agent. |
+| `DOCKER_HOST` | Docker's socket, from the settings. |
+
+**A container isn't held to the processors by itself, and can't be found
+without the label.** So a command that starts one passes both on:
+
+    docker run --cpuset-cpus "$FORGE_PLACE_CPUS" --label "$FORGE_PLACE_LABEL" ...
+
+The words of the command arrive as they were given; no shell reads them.
+For a shell's help, name one: `-- sh -c 'make test 2>&1 | tail'`.
+
+**When the command ends,** everything it started and left running is
+ended too, and every container with its label is removed. One without
+the label runs on, and takes processors from the other places, until the
+pause ends it.
+
+**Git in a job.** The checkout is a worktree of the machine's clone, so
+its settings are shared: a plain `git config` in a job reaches the other
+jobs, until the next submission clears it away. Use `git -c`, or a
+checkout of the job's own in `$FORGE_PLACE_CACHE`. The repository's
+branches, as they were at the last submission, are at
+`refs/forge-place/heads/*` in the job's checkout, a name that stays.
+
+There is no remote, no tag and no other branch by its usual name: `git
+describe` fails there, and so does a comparison with `origin/main`,
+which is `refs/forge-place/heads/main` in a job.
+
+**Kept folders.** A second job of the same agent at the same time gets a
+second folder. When less than `min_free_gb` are free on the disk that
+holds `state_dir`, the kept folders that no job is using are deleted
+before a job starts, the longest unused first. A folder an earlier job
+filled may therefore be empty, and a file a container made as root can't
+be deleted: run containers as the user (`--user "$(id -u):$(id -g)"`).
+
+**The pause.** From `from` on no job starts, at `stop` those still
+running are ended, and so is every container but those in
+`keep_containers`; at `open` the places open again. A job whose turn
+comes meanwhile keeps it, and `list` says that it waits.
+
+## Exit status
+
+| Status | Meaning |
+| --- | --- |
+| the command's own | From `wait`, for a job that ran to its end (128 + N for a signal N). |
+| 124 | `wait`: ended at `limit_minutes`, or for the pause. The log and the state's `note` say which. |
+| 125 | `wait`: never started, for want of disk space or a broken setting. |
+| 2 | The request is refused, or the arguments are wrong. |
+| 3 | A failure of the machine: its settings, docker, or git. |
+| 255 | `ssh` didn't get through. `wait` tries again 40 times first. |
+
+`log` and the last look of `wait` begin with one line of JSON: `state`,
+`exit`, `over`, `note` and the times.
+
+## The build machine
+
+Three files, all of them root's, as in
+[examples/forge-place](../../examples/forge-place):
+
+* **The settings,** `/etc/forge-place/settings.json`. Every key below is
+  required unless it says otherwise, and an unknown, empty or malformed
+  one stops every command.
+* **The queue's configuration,** named by `queue_config`: an ordinary
+  [configuration](../config.md) whose `agents` are those with a key, and
+  whose one queue is called `build`. Its `slots` must be the number of
+  places. Its `timeout_minutes` must reach over the whole pause,
+  `limit_minutes` and 30 minutes to spare, since forge-queue counts a
+  job that waits for the pause to end as running.
+* **The key lines,** one for each agent. sshd reads them for this login
+  from there and nowhere else, so that a build doesn't add one by
+  accident. It is no wall: who may use docker is root on the machine if
+  they want to be.
+
+      Match User builder
+          AuthorizedKeysFile /etc/ssh/authorized_keys.d/builder
+
+| Setting | Meaning |
+| --- | --- |
+| `state_dir` | Where clones, tickets, logs, checkouts and kept folders lie. |
+| `queue_program`, `queue_config` | `forge-queue`, and its configuration. |
+| `repos` | The repositories, by name: `url`, and `key`, a private key with read-only access, if one is needed. The server's host key must be in `/etc/ssh/ssh_known_hosts`. |
+| `cpus` | Each place's processors; as many places as there are entries. No two may share one. |
+| `limit_minutes` | How long a command may run. |
+| `min_free_gb` | How much disk must be free before a job starts. |
+| `max_log_mb`, `max_request_kb` | The largest log and request. What a job prints after its log is full is dropped, and the log says so. |
+| `max_waiting` | How many jobs one agent may have waiting. |
+| `keep_containers` | The names of containers the pause leaves alone, or the word `"none"`. An empty list is refused, since it could mean either. |
+| `pause` | `from`, `stop` and `open`, times of day in UTC, or the word `"none"`. |
+| `docker` | Optional: docker's program, `/usr/bin/docker` by default. |
+| `docker_host` | Docker's socket, as in `unix:///run/docker.sock`, for this tool and for every job. Without it docker would go by `~/.docker/config.json`, which a build can write. |
+
+The login's user needs a systemd user manager that runs without a login
+(`loginctl enable-linger`), access to docker, and `/bin/sh` as its
+shell, which reads no start file before a forced command.
+
+**Give each place whole cores.** On many machines `0-7` and `16-23` are
+the two threads of the same eight cores, and two places that share cores
+slow each other down. `lscpu -e=CPU,CORE` shows which processors belong
+together; a place of four such cores is `0-3,16-19`.
+
+**A timer at the pause's second time** runs `forge-place close` as that
+user. A job that is running then ends the containers as well, but
+without the timer one that was left behind earlier would go on when no
+job is running. `close` refuses at any time outside `stop` to `open`.
+
+**Before the first agent's key goes in,** a security reader checks that
+nothing the machine can reach on other machines answers without a login,
+and again whenever something new becomes reachable. The design rests on
+that.
+
+**Somebody has to clear up after docker.** Images, its build cache, and
+stopped containers without a label are never deleted here, not in the
+pause either. If they fill the disk, every job ends with 125. A job of
+its own can do it, for example `-- docker system prune --force`.
+
+**A damaged clone** is made anew by the next submission: while no job is
+waiting or running, delete its folder in `clones` in `state_dir`.
+
+**`list` in forge-queue itself** says `NOT TOLD` of every job, since the
+machine has no relay to send a message through. `forge-place` leaves it
+out.
+
+## Security
+
+The design's section "Security, plainly" holds: whoever may submit can
+run anything on the machine, jobs aren't kept apart, and a result from
+there proves nothing to anybody else. The gate keeps the way in narrow:
+
+* It takes the four requests and nothing else, and gives no part of
+  one to a shell.
+* A commit must be on a branch of the repository as it is at that
+  moment. One that is only in a pull request, as a fork's is, or only on
+  a branch since deleted, is refused.
+* git runs without hooks and without the user's own settings, ssh
+  configuration and known hosts, and forge-queue's git without hooks and
+  the user's settings. The clone's own settings and attributes are put
+  back before each submission. A build could have changed all of them.
+* Control characters in a log or a list are shown, not sent.
