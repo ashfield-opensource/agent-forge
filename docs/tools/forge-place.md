@@ -80,12 +80,18 @@ jobs were submitted, on its place's processors. It finds:
 | `FORGE_PLACE_LABEL` | `forge-place=TICKET`, the label for its containers. |
 | `FORGE_PLACE_CACHE` | A folder that is kept for this agent's next job. |
 | `FORGE_PLACE_TICKET`, `FORGE_AGENT` | The ticket, and the agent. |
+| `FORGE_PLACE_MEMORY` | With `job_memory_gb` only: the most memory the job may take, as in `40g`. |
 | `DOCKER_HOST` | Docker's socket, from the settings. |
 
 **A container isn't held to the processors by itself, and can't be found
 without the label.** So a command that starts one passes both on:
 
     docker run --cpuset-cpus "$FORGE_PLACE_CPUS" --label "$FORGE_PLACE_LABEL" ...
+
+Where the machine limits a job's memory, that doesn't reach a container
+either. Add `--memory "$FORGE_PLACE_MEMORY" --memory-swap
+"$FORGE_PLACE_MEMORY"`. Each container may then take that much on top of
+the job.
 
 The words of the command arrive as they were given; no shell reads them.
 For a shell's help, name one: `-- sh -c 'make test 2>&1 | tail'`.
@@ -104,7 +110,13 @@ says `ended by a signal from outside the job; nobody cancelled it`.
 **When the machine runs out of memory,** the kernel kills one process or
 more, and the system may then end the whole job they belonged to, also
 one that took little itself. It exits with 143 as well, and its note
-begins with `ended for want of memory`. Nothing limits a job's memory.
+begins with `ended for want of memory`.
+
+**With `job_memory_gb`** a job that takes more than that is ended whole,
+and no other with it. It exits with 123, and its note begins the same.
+The files a job has read count too, but the kernel drops those first, so
+a job near its limit gets slower before it is ended. When the limit
+can't be put in place, the job doesn't start (125).
 
 **Git in a job.** The checkout is a worktree of the machine's clone, so
 its settings are shared: a plain `git config` in a job reaches the other
@@ -150,8 +162,9 @@ comes meanwhile keeps it, and `list` says that it waits.
 | Status | Meaning |
 | --- | --- |
 | the command's own | From `wait`, for a job that ran to its end (128 + N for a signal N). |
+| 123 | `wait`: ended for want of memory, with `job_memory_gb`. |
 | 124 | `wait`: ended at `limit_minutes`, or for the pause. The log and the state's `note` say which. |
-| 125 | `wait`: never started, for want of disk space or a broken setting. |
+| 125 | `wait`: never started, for want of disk space, a memory limit that can't be put in place, or a broken setting. |
 | 2 | The request is refused, or the arguments are wrong. |
 | 3 | A failure of the machine: its settings, docker, or git. |
 | 255 | `ssh` didn't get through. `wait` tries again 40 times first. |
@@ -189,6 +202,7 @@ Three files, all of them root's, as in
 | `cpus` | Each place's processors; as many places as there are entries. No two may share one. |
 | `limit_minutes` | How long a command may run. |
 | `min_free_gb` | How much disk must be free before a job starts. |
+| `job_memory_gb` | Optional: the most memory one job may take, in GB of 1024³ bytes. Without it nothing is limited. |
 | `max_log_mb`, `max_request_kb` | The largest log and request. What a job prints after its log is full is dropped, and the log says so. |
 | `max_waiting` | How many jobs one agent may have waiting. |
 | `keep_containers` | The names of containers the pause leaves alone, or the word `"none"`. An empty list is refused, since it could mean either. |
@@ -205,10 +219,19 @@ the two threads of the same eight cores, and two places that share cores
 slow each other down. `lscpu -e=CPU,CORE` shows which processors belong
 together; a place of four such cores is `0-3,16-19`.
 
+**How much memory for a job?** `job_memory_gb` may be more than an equal
+share: a large link step needs a lot for a moment. But what all jobs and
+their containers take together, and the system, can then still be more
+than the machine has. Measure your largest normal job first. The limit
+is a systemd scope around the command, so it needs cgroup v2 and a user
+manager that is given the memory controller.
+
 **A timer at the pause's second time** runs `forge-place close` as that
 user. A job that is running then ends the containers as well, but
 without the timer one that was left behind earlier would go on when no
-job is running. `close` refuses at any time outside `stop` to `open`.
+job is running. With `job_memory_gb` it also ends the command of a job
+whose `forge-place` was killed. `close` refuses at any time outside
+`stop` to `open`.
 
 **Every agent stands in two places:** its key line, and `agents` in the
 queue's configuration, spelled the same. With only the first, its key

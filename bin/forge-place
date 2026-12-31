@@ -38,15 +38,23 @@ kept folder, makes room on the disk, and runs the command with
     FORGE_PLACE_LABEL   a label, `forge-place=TICKET`
     FORGE_PLACE_CACHE   a folder kept for this agent's next job
     FORGE_PLACE_TICKET  the ticket
+    FORGE_PLACE_MEMORY  with `job_memory_gb`, the most memory a job may
+                        take, as in `40g`
 
 A command that starts a container gives it the first two:
 `docker run --cpuset-cpus "$FORGE_PLACE_CPUS" --label "$FORGE_PLACE_LABEL"`.
 When the command ends, or is ended, so does everything it started, and
 every container with its label.
 
+With `job_memory_gb` the command runs in a systemd scope of its own that
+may take no more memory than that; if it does, all of it is ended and
+nothing else. This program stays outside, to say so and to clear up. Its
+own `inside` is the scope's first step: it reads the limit back from the
+kernel, and becomes the command only if it holds.
+
 Exit status: `wait` and `run` give the command's own (128 + N for a
-signal N); 124 when it was ended at its time limit or for the pause; 125
-when it was never started. Otherwise 2 for a request that is refused and
+signal N); 123 when it was ended for want of memory; 124 when it was
+ended at its time limit or for the pause; 125 when it was never started. Otherwise 2 for a request that is refused and
 3 for a failure of the machine.
 """
 
@@ -117,6 +125,7 @@ WAITING = ("queued", "waiting")
 ENDED = ("done", "timed-out", "cancelled", "lost", "failed")
 STATES = (*WAITING, "running", *ENDED)
 REFUSED, BROKEN, ENDED_EARLY, NOT_STARTED = 2, 3, 124, 125
+NO_MEMORY = 123
 # What the queue's own time limit needs beyond the pause and the
 # command's limit: for clearing the disk and for ending a job.
 SPARE_MINUTES = 30
@@ -124,6 +133,11 @@ REQUEST_WAIT_S = 60
 FETCH_WAIT_S = 600
 DOCKER_WAIT_S = 60
 END_TRIES, END_WAIT_S = 3, 1
+SCOPE_WAIT_S = 60
+# How long systemd may take to say how a scope has ended.
+SETTLE_S = 5
+# What `systemctl stop` gives for a unit there is none of.
+NO_UNIT = 5
 POLL_S = 0.5
 OPEN_POLL_S = 15
 # How long a job that has ended may add up the size of its kept folder.
@@ -190,7 +204,7 @@ def clock_minutes(text):
 REQUIRED = ("state_dir", "queue_program", "queue_config", "repos", "cpus",
             "limit_minutes", "min_free_gb", "max_log_mb", "max_request_kb",
             "max_waiting", "docker_host", "keep_containers", "pause")
-OPTIONAL = ("docker",)
+OPTIONAL = ("docker", "job_memory_gb")
 
 
 def read_json(path, what):
@@ -225,6 +239,8 @@ def load_settings(path):
                 "max_request_kb", "max_waiting"):
         need(whole(data[key], 1), "%s: %r isn't a whole number above 0",
              path, key)
+    need("job_memory_gb" not in data or whole(data["job_memory_gb"], 1),
+         "%s: 'job_memory_gb' isn't a whole number above 0", path)
     repos = data["repos"]
     need(isinstance(repos, dict) and repos, "%s: 'repos' names none", path)
     for name, repo in repos.items():
@@ -473,6 +489,88 @@ def end_all(settings):
     return end_found(settings, lambda: [
         (ident, names[0]) for ident, names in containers(settings)
         if not kept & set(names)], "kill")
+
+
+# The scope a job's command runs in, when its memory is limited.
+
+def scope_of(ticket):
+    need(TICKET_RE.fullmatch(ticket or ""), "no ticket: %r", ticket)
+    return "forge-place-%s.scope" % ticket
+
+
+def bus_env(env):
+    """`env` with what systemd's tools need to find the user's manager."""
+    return {"XDG_RUNTIME_DIR": "/run/user/%d" % os.getuid(), **env}
+
+
+def in_scope(ticket, limit, ready, command):
+    """What runs `command` in the ticket's scope with `limit` bytes of
+    memory, and writes to the descriptor `ready` just before it starts."""
+    return ["systemd-run", "--user", "--scope", "--quiet",
+            "--unit=" + scope_of(ticket), "-p", "MemoryMax=%d" % limit,
+            "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill",
+            "-p", "TimeoutStopSec=%d" % KILL_WAIT_S, "--",
+            sys.executable, "-I", os.path.abspath(__file__), "inside",
+            str(limit), str(ready), "--", *command]
+
+
+def systemctl(*args):
+    try:
+        return subprocess.run(
+            ["systemctl", "--user", *args], env=bus_env(os.environ),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, errors="replace",
+            timeout=SCOPE_WAIT_S)
+    except (OSError, subprocess.SubprocessError) as err:
+        raise Broken("systemctl %s: %s" % (args[0], err))
+
+
+def end_scope(ticket):
+    """End what still runs in the ticket's scope, and forget the scope."""
+    unit = scope_of(ticket)
+    got = systemctl("stop", unit)
+    need(got.returncode in (0, NO_UNIT), "systemctl stop %s: %s", unit,
+         (got.stderr or "exit %d" % got.returncode).strip())
+    # One that failed is kept by systemd until somebody has seen it.
+    systemctl("reset-failed", unit)
+
+
+def end_left_behind(settings):
+    """End the scopes of jobs whose forge-place was killed: their tickets
+    stand in places that nobody holds."""
+    for n in range(len(settings["cpus"])):
+        held = lock(os.path.join(settings["state_dir"], "places", str(n)),
+                    wait=False)
+        if held is None:
+            continue
+        try:
+            held.seek(0)
+            ticket = held.read().strip()
+            if ticket:
+                end_scope(ticket)
+        finally:
+            held.close()
+
+
+def out_of_memory(ticket, sleep=time.sleep):
+    """Whether the ticket's scope was ended for want of memory. For a
+    moment after the end systemd still calls it active and a success.
+    When it can't be told, the command's own status has to do."""
+    until = time.monotonic() + SETTLE_S
+    while True:
+        try:
+            got = systemctl("show", "-p", "ActiveState,Result",
+                            scope_of(ticket))
+        except Broken:
+            return False
+        said = dict(line.partition("=")[::2]
+                    for line in got.stdout.splitlines())
+        if said.get("Result") == "oom-kill":
+            return True
+        if said.get("ActiveState") not in ("active", "deactivating") or \
+                time.monotonic() >= until:
+            return False
+        sleep(0.05)
 
 
 # The gate: what an ssh key may do.
@@ -995,10 +1093,17 @@ def mark(place, ticket):
         raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
 
 
-def supervise(settings, command, env, sink, clock=now_utc, sleep=time.sleep):
+def supervise(settings, command, env, sink, clock=now_utc, sleep=time.sleep,
+              ticket=None):
     """Run `command` to its end, its time limit or the pause; (exit
     status, why it was ended or None). Its output goes to `sink` until
-    max_log_mb are full."""
+    max_log_mb are full. With job_memory_gb it runs in the scope of
+    `ticket`, or not at all: Broken when that can't be had."""
+    limit, ready, tell, argv = settings.get("job_memory_gb"), None, (), command
+    if limit:
+        ready, passed = os.pipe()
+        tell, env = (passed,), bus_env(env)
+        argv = in_scope(ticket, limit * 2 ** 30, passed, command)
     minutes = settings["limit_minutes"]
     until = time.monotonic() + minutes * 60
     stop_at = next_stop(settings, clock())
@@ -1006,14 +1111,21 @@ def supervise(settings, command, env, sink, clock=now_utc, sleep=time.sleep):
     try:
         # In a session of its own, so that a script's `kill 0` ends the
         # script and what it started, not this program.
-        child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+        child = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT,
+                                 stderr=subprocess.STDOUT, pass_fds=tell,
                                  start_new_session=True)
     except OSError as err:
+        if limit:
+            os.close(ready)
+            raise Broken("its memory can't be limited: %s: %s"
+                         % (argv[0], err))
         sink(("%s: %s: %s\n" % (PROG, command[0], err)).encode(
             "utf-8", "replace"))
         return 127, None
+    finally:
+        for end in tell:
+            os.close(end)
     pipe = child.stdout.fileno()
     os.set_blocking(pipe, False)
 
@@ -1035,6 +1147,20 @@ def supervise(settings, command, env, sink, clock=now_utc, sleep=time.sleep):
         return not ended
 
     why, ended = None, False
+    if limit:
+        try:
+            # Nothing, when the last who could write has gone.
+            if not select.select([ready], [], [], SCOPE_WAIT_S)[0] or \
+                    not os.read(ready, 1):
+                end_below()
+                while pump(0):
+                    pass
+                child.wait()
+                child.stdout.close()
+                raise Broken("its memory can't be limited to %d GB; the log "
+                             "may say why" % limit)
+        finally:
+            os.close(ready)
     try:
         while child.poll() is None:
             if time.monotonic() >= until:
@@ -1058,18 +1184,48 @@ def supervise(settings, command, env, sink, clock=now_utc, sleep=time.sleep):
     return (ENDED_EARLY if why else 128 - code if code < 0 else code), why
 
 
-def memory_kills(cgroup="/proc/self/cgroup", root="/sys/fs/cgroup"):
+def of_own_group(name, cgroup="/proc/self/cgroup", root="/sys/fs/cgroup"):
+    """What the file `name` says of this process's control group."""
+    with open(cgroup, encoding="utf-8") as handle:
+        own = [line.strip()[3:] for line in handle
+               if line.startswith("0::/")]
+    with open(os.path.join(root, own[0].lstrip("/"), name),
+              encoding="utf-8") as handle:
+        return handle.read()
+
+
+def memory_kills(*where):
     """How many processes of this one's control group the kernel has
     killed for want of memory; 0 when that can't be read."""
     try:
-        with open(cgroup, encoding="utf-8") as handle:
-            own = [line.strip()[3:] for line in handle
-                   if line.startswith("0::/")]
-        with open(os.path.join(root, own[0].lstrip("/"), "memory.events"),
-                  encoding="utf-8") as handle:
-            return int(dict(line.split() for line in handle)["oom_kill"])
+        return int(dict(line.split() for line in of_own_group(
+            "memory.events", *where).splitlines())["oom_kill"])
     except (OSError, ValueError, LookupError):
         return 0
+
+
+def inside(limit, ready, command, *where):
+    """The first step in a job's scope: become `command` if the kernel
+    holds this group to `limit` bytes. systemd takes a limit without a
+    word also where it has no effect."""
+    try:
+        got = of_own_group("memory.max", *where).strip()
+    except (OSError, LookupError) as err:
+        got = str(err)
+    if got != str(limit):
+        print("%s: the memory limit doesn't hold: %s instead of %d"
+              % (PROG, got, limit), file=sys.stderr)
+        return NOT_STARTED
+    os.write(ready, b"1")
+    os.close(ready)
+    # Python ignores these two, and the command would inherit that.
+    for each in (signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(each, signal.SIG_DFL)
+    try:
+        os.execvp(command[0], command)
+    except OSError as err:
+        print("%s: %s: %s" % (PROG, command[0], err), file=sys.stderr)
+        return 127
 
 
 def run_job(path, command, environ, out, sink, clock=now_utc,
@@ -1077,6 +1233,7 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
     """What a job runs in its place: see the module's docstring."""
     need(command, "no command")
     settings = load_settings(path)
+    limit = settings.get("job_memory_gb")
     ticket, agent = environ.get("FORGE_QUEUE_TICKET"), environ.get(
         "FORGE_AGENT")
     need(TICKET_RE.fullmatch(ticket or "") and AGENT_RE.fullmatch(
@@ -1104,6 +1261,8 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
         try:
             if before and before != ticket:
                 # A job killed before it could clear up after itself.
+                if limit:
+                    end_scope(before)
                 end_labelled(settings, before)
             mark(place, ticket)
             os.sched_setaffinity(0, cpu_set(settings["cpus"][number]))
@@ -1130,9 +1289,20 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
         env.update(FORGE_PLACE_CPUS=settings["cpus"][number],
                    FORGE_PLACE_LABEL="forge-place=" + ticket,
                    FORGE_PLACE_CACHE=folder, FORGE_PLACE_TICKET=ticket)
+        if limit:
+            env.update(FORGE_PLACE_MEMORY="%dg" % limit)
         note("")
         started = True
-        code, why = supervise(settings, command, env, sink, clock, sleep)
+        try:
+            code, why = supervise(settings, command, env, sink, clock, sleep,
+                                  ticket)
+            if limit and not why and out_of_memory(ticket):
+                # systemd's word is the same for both.
+                code, why = NO_MEMORY, (
+                    "ended for want of memory: it took more than its limit "
+                    "of %d GB, or the machine had none left" % limit)
+        except Broken as err:
+            return unstarted(str(err))
         if not why:
             size, all_of_it = folder_size(folder,
                                           time.monotonic() + MEASURE_S)
@@ -1166,6 +1336,11 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
             end_below()
             try:
+                if limit:
+                    end_scope(ticket)
+            except Broken as err:
+                out("%s: the job's scope may be left: %s" % (PROG, err))
+            try:
                 end_labelled(settings, ticket)
                 mark(place, "")
             except Broken as err:
@@ -1184,12 +1359,17 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
 
 def close(path, out, clock=now_utc):
     """At the pause's second time: end every container but those the
-    settings keep. Refused at any other time, when jobs are running."""
+    settings keep, and what a killed forge-place left in its scope.
+    Refused at any other time, when jobs are running."""
     settings = load_settings(path)
     pause = settings["pause"]
     if pause is None or not between(clock(), pause[1], pause[2]):
         raise Refused("the places aren't closed now, so nothing is ended")
-    ended = end_all(settings)
+    try:
+        ended = end_all(settings)
+    finally:
+        if settings.get("job_memory_gb"):
+            end_left_behind(settings)
     out("%s: ended %s" % (PROG, ", ".join(ended) or "no container"))
     return 0
 
@@ -1323,6 +1503,9 @@ def parse(argv):
     p = sub.add_parser("gate", help="an ssh key's forced command")
     p.add_argument("--agent", required=True, help="whose key it is")
     sub.add_parser("run", help="what a job runs in its place")
+    p = sub.add_parser("inside", help="the first step in a job's scope")
+    p.add_argument("limit", type=int, help="the bytes it may take")
+    p.add_argument("ready", type=int, help="the descriptor to write to")
     sub.add_parser("close", help="end the containers during the pause")
     p = sub.add_parser("check", help="whether the settings hold together")
     p.add_argument("--keys", metavar="FILE", help="the key lines too, "
@@ -1331,7 +1514,7 @@ def parse(argv):
     cut = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:cut])
     args.command = argv[cut + 1:]
-    if args.command and args.cmd not in ("submit", "run"):
+    if args.command and args.cmd not in ("submit", "run", "inside"):
         parser.error("%s takes no command" % args.cmd)
     return args
 
@@ -1363,6 +1546,8 @@ def main(argv=None):
             except Broken as err:
                 say("%s: not started: %s" % (PROG, err))
                 return NOT_STARTED
+        if args.cmd == "inside":
+            return inside(args.limit, args.ready, args.command)
         if args.cmd == "close":
             return close(args.settings, say)
         if args.cmd == "check":

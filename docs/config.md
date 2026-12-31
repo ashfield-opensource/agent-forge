@@ -2518,6 +2518,7 @@ own.
 | `FORGE_ROUTER_RELAY`, `FORGE_ROUTER_REMIND` | `forge-router`, `forge-queue` | `relay.url` and `relay.remind_seconds`. |
 | `FORGE_PLACE`, `FORGE_PLACE_SSH_CONFIG` | `forge-place` | The build machine, as ssh knows it, instead of `--to`; and ssh's configuration file, instead of `--ssh-config`. |
 | `FORGE_PLACE_CPUS`, `FORGE_PLACE_LABEL`, `FORGE_PLACE_CACHE`, `FORGE_PLACE_TICKET` | set by `forge-place` for a job | The place's processors, the label for the job's containers, the agent's kept folder, and the ticket ([forge-place](tools/forge-place.md#what-a-job-gets)). |
+| `FORGE_PLACE_MEMORY` | set by `forge-place` for a job | The most memory the job may take, as in `40g`, where the machine's settings limit it ([forge-place](tools/forge-place.md)). |
 | `FORGE_RECEIVER_PORT`, `FORGE_RECEIVER_SECRET_FILE` | `forge-receiver` | `receiver.port` and `receiver.secret_file`. |
 | `FORGE_HOST_NAME` | `forge-host-settings` | The host's short name (default `hostname -s`). |
 | `FORGE_UNATTRIBUTED_DOMAIN` | `forge-commit-identity` | `identity.unattributed_domain`. |

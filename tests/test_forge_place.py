@@ -5,6 +5,7 @@ scripts, and the clock of the pause is the test's."""
 
 import contextlib
 import datetime
+import functools
 import io
 import json
 import os
@@ -43,6 +44,39 @@ FAKE_SYSTEMD_RUN = """#!/bin/sh
 for last; do :; done
 echo "$last" >> "%(dir)s/units"
 """
+# Runs a scope's command at once, without a scope and without its first
+# step; "scope.fails" stands for a limit that can't be put in place.
+FAKE_SCOPE = """#!/bin/sh
+echo "$*" >> "%(dir)s/scopes"
+[ -e "%(dir)s/scope.fails" ] && { echo "no bus here" >&2; exit 1; }
+while [ "$1" != inside ]; do shift; done
+echo 1 > /dev/fd/$3
+shift 4
+exec "$@"
+"""
+FAKE_SYSTEMCTL = """#!/bin/sh
+echo "$*" >> "%(dir)s/systemctl.log"
+[ -e "%(dir)s/$2.fails" ] && { echo "won't $2" >&2; exit 1; }
+[ "$2" = stop ] && exit 5
+[ "$2" = show ] && {
+    cat "%(dir)s/show"; mv "%(dir)s/show.next" "%(dir)s/show"; } 2>/dev/null
+exit 0
+"""
+
+
+@functools.lru_cache(maxsize=None)
+def scopes_work():
+    """Whether this host has a user manager that limits memory."""
+    try:
+        return subprocess.run(
+            ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p",
+             "MemoryMax=64M", "--", "sh", "-c",
+             'grep -qx 67108864 "/sys/fs/cgroup$(sed -n s/^0:://p '
+             '/proc/self/cgroup)/memory.max"'],
+            env=fp.bus_env(os.environ), stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=20).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def lives(pid):
@@ -965,7 +999,7 @@ class Run(Place):
         got = self.load()
         got["limit_minutes"] = 0.005
         code, why = fp.supervise(got, ["sleep", "60"], dict(os.environ),
-                                 self.sink)
+                                 self.sink, ticket=TICKET)
         self.assertEqual(code, fp.ENDED_EARLY)
         self.assertIn("time limit", why)
 
@@ -1260,6 +1294,249 @@ class Run(Place):
             with self.assertRaises(fp.Broken):
                 fp.run_job(self.path, ["true"], env, self.lines.append,
                            self.sink)
+
+
+NO_MEMORY = ("ended for want of memory: it took more than its limit of 3 GB, "
+             "or the machine had none left")
+
+
+class Memory(Run):
+    """A job with a memory limit; systemd is a stand-in. Every test of a
+    job without one is run again, as nothing else may change."""
+
+    def setUp(self):
+        super().setUp()
+        self.script("systemd-run", FAKE_SCOPE)
+        self.script("systemctl", FAKE_SYSTEMCTL)
+        path = mock.patch.dict(os.environ, PATH="%s/bin:%s" % (
+            self.dir, os.environ["PATH"]))
+        path.start()
+        self.addCleanup(path.stop)
+        self.environ["PATH"] = os.environ["PATH"]
+        self.save(job_memory_gb=3)
+
+    def put(self, name, text=""):
+        with open(os.path.join(self.dir, name), "w") as handle:
+            handle.write(text)
+
+    def calls(self):
+        return self.text("systemctl.log").splitlines()
+
+    def test_the_command_runs_in_a_scope_with_the_limit(self):
+        self.assertEqual(self.go(
+            "sh", "-c", 'echo "$0 $1 $FORGE_PLACE_MEMORY"; exit 7', "a b",
+            "--"), 7)
+        self.assertEqual(self.sunk, b"a b -- 3g\n")
+        got = self.text("scopes")
+        for part in ("--user --scope ", "--unit=%s " % fp.scope_of(TICKET),
+                     "-p MemoryMax=%d " % (3 * 2 ** 30),
+                     "-p MemorySwapMax=0 ", "-p OOMPolicy=kill ",
+                     "-p TimeoutStopSec=3 ", " inside %d " % (3 * 2 ** 30)):
+            self.assertIn(part, got)
+        self.assertEqual(self.calls()[-2:], [
+            "--user %s %s" % (what, fp.scope_of(TICKET))
+            for what in ("stop", "reset-failed")])
+        self.assertEqual(self.note()["text"], "")
+
+    def test_without_the_setting_there_is_no_scope(self):
+        del self.settings["job_memory_gb"]
+        self.save()
+        self.assertEqual(self.go("sh", "-c",
+                                 'echo "${FORGE_PLACE_MEMORY-none}"'), 0)
+        self.assertEqual(self.sunk, b"none\n")
+        self.assertEqual((self.text("scopes"), self.calls()), ("", []))
+
+    def test_one_that_takes_too_much_says_so_and_has_its_own_status(self):
+        for first, second in (("ActiveState=failed\nResult=oom-kill\n", ""),
+                              ("ActiveState=active\nResult=success\n",
+                               "ActiveState=failed\nResult=oom-kill\n")):
+            for script in ("exit 0", "kill -9 $$"):
+                with self.subTest(first=first, script=script):
+                    self.lines.clear()
+                    self.put("show", first)
+                    self.put("show.next", second)
+                    self.assertEqual(self.go("sh", "-c", script), 123)
+                    self.assertEqual(self.note()["text"], NO_MEMORY)
+                    self.assertIn("forge-place: " + NO_MEMORY, self.lines)
+        self.put("show", "ActiveState=failed\nResult=signal\n")
+        self.assertEqual(self.go("sh", "-c", "exit 9"), 9)
+
+    def test_one_ended_at_its_time_limit_keeps_that_reason(self):
+        self.put("show", "ActiveState=failed\nResult=oom-kill\n")
+        with mock.patch.object(fp, "supervise",
+                               return_value=(124, "ended at its limit")):
+            self.assertEqual(self.go("true"), 124)
+        self.assertEqual(self.note()["text"], "ended at its limit")
+
+    def test_a_limit_that_is_none_is_refused(self):
+        for wrong in (0, -1, "40", 1.5, None, True):
+            with self.subTest(wrong=wrong):
+                self.save(job_memory_gb=wrong)
+                with self.assertRaisesRegex(fp.Broken, "job_memory_gb"):
+                    self.load()
+
+    def test_a_systemd_that_doesnt_answer_changes_no_status(self):
+        with mock.patch.object(fp, "SETTLE_S", 0):
+            self.put("show", "ActiveState=active\nResult=success\n")
+            self.assertEqual(self.go("sh", "-c", "exit 9"), 9)
+        with mock.patch.object(fp, "systemctl",
+                               side_effect=fp.Broken("no answer")):
+            self.assertEqual(self.go("sh", "-c", "exit 9"), 9)
+        self.assertIn("forge-place: the job's scope may be left: no answer",
+                      self.lines)
+
+    def test_without_the_limit_the_job_doesnt_start(self):
+        self.put("scope.fails")
+        self.assertEqual(self.go("touch", os.path.join(self.dir, "ran")), 125)
+        self.assertEqual(self.sunk, b"no bus here\n")
+        self.assertIn("not started: its memory can't be limited to 3 GB",
+                      self.note()["text"])
+        os.unlink(os.path.join(self.dir, "bin", "systemd-run"))
+        self.environ["PATH"] = os.path.join(self.dir, "bin")
+        self.assertEqual(self.go("touch", os.path.join(self.dir, "ran")), 125)
+        self.assertIn("not started: its memory can't be limited",
+                      self.note()["text"])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "ran")))
+
+    def test_a_killed_jobs_scope_goes_before_the_next_starts(self):
+        place = os.path.join(self.state, "places", "0")
+        os.makedirs(os.path.dirname(place), exist_ok=True)
+
+        def before():
+            with open(place, "w") as handle:
+                handle.write(OLDER)
+        before()
+        self.assertEqual(self.go("sh", "-c", "echo ran"), 0)
+        self.assertEqual(self.calls()[0],
+                         "--user stop forge-place-%s.scope" % OLDER)
+        self.sunk = b""
+        before()
+        self.put("stop.fails")
+        self.assertEqual(self.go("sh", "-c", "echo ran"), 125)
+        self.assertEqual(self.sunk, b"")
+
+    def test_the_pause_ends_what_is_left_and_no_running_jobs_scope(self):
+        places = os.path.join(self.state, "places")
+        os.makedirs(places, exist_ok=True)
+        held = fp.lock(os.path.join(places, "0"))
+        self.addCleanup(held.close)
+        fp.mark(held, TICKET)
+        with open(os.path.join(places, "1"), "w") as handle:
+            handle.write(OLDER)
+        fp.close(self.path, self.lines.append, lambda: at("03:10"))
+        self.assertEqual(self.calls(), [
+            "--user %s forge-place-%s.scope" % (what, OLDER)
+            for what in ("stop", "reset-failed")])
+        self.put("docker.fails")
+        self.put("systemctl.log")
+        with mock.patch.object(fp, "END_WAIT_S", 0), \
+                self.assertRaises(fp.Broken):
+            fp.close(self.path, self.lines.append, lambda: at("03:10"))
+        self.assertEqual(len(self.calls()), 2)
+
+
+class Inside(Place):
+    """The first step in the scope."""
+
+    def group(self, limit):
+        own = os.path.join(self.dir, "cgroup")
+        with open(own, "w") as handle:
+            handle.write("0::/a.scope\n")
+        os.makedirs(os.path.join(self.dir, "a.scope"), exist_ok=True)
+        with open(os.path.join(self.dir, "a.scope", "memory.max"),
+                  "w") as handle:
+            handle.write(limit + "\n")
+        return own, self.dir
+
+    def first_step(self, limit, *command):
+        """(exit status, what the starter was told, output)"""
+        ready, tell = os.pipe()
+        try:
+            got = subprocess.run(
+                [sys.executable, "-I", "-c",
+                 "import sys; from importlib.machinery import "
+                 "SourceFileLoader as L; import importlib.util as u\n"
+                 "l = L('fp', sys.argv[1]); m = u.module_from_spec("
+                 "u.spec_from_loader('fp', l)); l.exec_module(m)\n"
+                 "sys.exit(m.inside(1000, int(sys.argv[2]), sys.argv[5:], "
+                 "*sys.argv[3:5]))", str(ROOT / "bin" / "forge-place"),
+                 str(tell), *self.group(limit), *command],
+                pass_fds=(tell,), stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True)
+        finally:
+            os.close(tell)
+        with open(ready, "rb") as handle:
+            return got.returncode, handle.read(), got.stdout
+
+    def test_it_becomes_the_command_when_the_limit_holds(self):
+        self.assertEqual(self.first_step(
+            "1000", "sh", "-c", 'echo "$0"; exit 7', "a b"),
+            (7, b"1", "a b\n"))
+
+    def test_with_another_limit_or_none_the_command_doesnt_start(self):
+        for limit in ("999", "max", ""):
+            with self.subTest(limit=limit):
+                code, told, said = self.first_step(limit, "echo", "ran")
+                self.assertEqual((code, told), (125, b""))
+                self.assertIn("the memory limit doesn't hold", said)
+                self.assertNotIn("ran", said)
+
+    def test_a_command_there_is_none_of(self):
+        code, told, said = self.first_step("1000", "/no/such/program")
+        self.assertEqual((code, told), (127, b"1"))
+        self.assertIn("/no/such/program", said)
+
+    def test_the_command_gets_the_signals_as_they_should_be(self):
+        code, _, said = self.first_step(
+            "1000", "grep", "^SigIgn", "/proc/self/status")
+        ignored = int(said.split()[1], 16)
+        for each in (signal.SIGPIPE, signal.SIGXFSZ):
+            self.assertFalse(ignored >> (each - 1) & 1, each)
+
+
+class RealScope(Run):
+    """The same with systemd itself, where there is one."""
+
+    HOG = "b = [bytearray(b'x' * 5000000) for _ in range(300)]"
+
+    def setUp(self):
+        if not scopes_work():
+            self.skipTest("no systemd user manager that limits memory")
+        # The host's scopes are shared by all tests that run at once.
+        number = int.from_bytes(os.urandom(5), "big")
+        own = mock.patch.dict(globals(), TICKET="build-2026%04dT%06dZ-%04x" % (
+            number % 10000, number // 10000 % 1000000, number >> 16 & 0xffff))
+        own.start()
+        self.addCleanup(own.stop)
+        super().setUp()
+        self.save(job_memory_gb=1)
+
+    def test_one_that_takes_too_much_ends_whole_and_this_goes_on(self):
+        self.assertEqual(self.go(
+            "sh", "-c", "sleep 300 & echo $!; %s -c \"%s\"; echo went on"
+            % (sys.executable, self.HOG)), 123)
+        pid = self.sunk.split()[0]
+        self.assertEqual(self.sunk, pid + b"\n")
+        self.assertFalse(lives(int(pid)))
+        self.assertIn("more than its limit of 1 GB", self.note()["text"])
+        got = subprocess.run(
+            ["systemctl", "--user", "show", "-p", "LoadState",
+             fp.scope_of(TICKET)],
+            env=fp.bus_env(os.environ), stdout=subprocess.PIPE, text=True)
+        self.assertEqual(got.stdout.strip(), "LoadState=not-found")
+
+    def test_one_that_keeps_to_it_is_as_any_other(self):
+        self.assertEqual(self.go("sh", "-c", "echo hello; exit 7"), 7)
+        self.assertEqual((self.sunk, self.note()["text"]), (b"hello\n", ""))
+
+    def test_a_killed_jobs_command_is_ended_by_its_scopes_name(self):
+        child = self.start("echo $$; exec sleep 300")
+        pid = int(child.stdout.readline())
+        child.kill()
+        child.wait()
+        self.assertTrue(lives(pid))
+        fp.end_scope(TICKET)
+        self.assertFalse(lives(pid))
 
 
 class Close(Place):
