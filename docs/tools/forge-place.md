@@ -223,8 +223,8 @@ together; a place of four such cores is `0-3,16-19`.
 share: a large link step needs a lot for a moment. But what all jobs and
 their containers take together, and the system, can then still be more
 than the machine has. Measure your largest normal job first. The limit
-is a systemd scope around the command, so it needs cgroup v2 and a user
-manager that is given the memory controller.
+is a systemd scope around the command, so it needs cgroup v2, systemd
+253 or newer, and a user manager that is given the memory controller.
 
 **A timer at the pause's second time** runs `forge-place close` as that
 user. A job that is running then ends the containers as well, but

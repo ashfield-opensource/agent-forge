@@ -1415,6 +1415,29 @@ class Memory(Run):
         self.assertEqual(self.go("sh", "-c", "echo ran"), 125)
         self.assertEqual(self.sunk, b"")
 
+    def test_a_scope_that_wont_end_keeps_its_ticket_in_the_place(self):
+        # The place's next job then tries again, and doesn't start before.
+        place = os.path.join(self.state, "places", "0")
+        self.put("stop.fails")
+        self.assertEqual(self.go("sh", "-c", "exit 0"), 0)
+        self.assertEqual(self.text(place), TICKET)
+        os.unlink(os.path.join(self.dir, "stop.fails"))
+        self.assertEqual(self.go("sh", "-c", "exit 0"), 0)
+        self.assertEqual(self.text(place), "")
+
+    def test_the_pause_tries_every_scope_though_one_wont_end(self):
+        places = os.path.join(self.state, "places")
+        os.makedirs(places, exist_ok=True)
+        for n, ticket in enumerate((TICKET, OLDER)):
+            with open(os.path.join(places, str(n)), "w") as handle:
+                handle.write(ticket)
+        self.put("stop.fails")
+        with self.assertRaises(fp.Broken) as caught:
+            fp.close(self.path, self.lines.append, lambda: at("03:10"))
+        for ticket in (TICKET, OLDER):
+            self.assertIn("--user stop " + fp.scope_of(ticket), self.calls())
+            self.assertIn(fp.scope_of(ticket), str(caught.exception))
+
     def test_the_pause_ends_what_is_left_and_no_running_jobs_scope(self):
         places = os.path.join(self.state, "places")
         os.makedirs(places, exist_ok=True)

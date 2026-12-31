@@ -537,7 +537,9 @@ def end_scope(ticket):
 
 def end_left_behind(settings):
     """End the scopes of jobs whose forge-place was killed: their tickets
-    stand in places that nobody holds."""
+    stand in places that nobody holds. One that can't be ended doesn't
+    keep the others from it."""
+    failed = []
     for n in range(len(settings["cpus"])):
         held = lock(os.path.join(settings["state_dir"], "places", str(n)),
                     wait=False)
@@ -548,8 +550,11 @@ def end_left_behind(settings):
             ticket = held.read().strip()
             if ticket:
                 end_scope(ticket)
+        except Broken as err:
+            failed.append(str(err))
         finally:
             held.close()
+    need(not failed, "%s", "; ".join(failed))
 
 
 def out_of_memory(ticket, sleep=time.sleep):
@@ -1335,14 +1340,18 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
             with contextlib.suppress(ValueError):
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
             end_below()
+            left = False
             try:
                 if limit:
                     end_scope(ticket)
             except Broken as err:
+                left = True
                 out("%s: the job's scope may be left: %s" % (PROG, err))
             try:
                 end_labelled(settings, ticket)
-                mark(place, "")
+                if not left:
+                    # Else the place's next job tries again.
+                    mark(place, "")
             except Broken as err:
                 out("%s: containers may be left: %s" % (PROG, err))
             pause = settings["pause"]
