@@ -31,6 +31,11 @@ for `--to`:
     build-20261231T081500Z-3fa2
     $ forge-place wait build-20261231T081500Z-3fa2
 
+Where `~/.ssh/config` isn't to be touched, the entry can stand in a file
+of its own, named by `--ssh-config FILE` or `$FORGE_PLACE_SSH_CONFIG`.
+ssh then reads that file only, neither `~/.ssh/config` nor
+`/etc/ssh/ssh_config`.
+
 An agent runs `wait` in the background. It asks every 30 seconds, ends
 when the job does, prints the end of the log and exits with the job's
 own status, so its end is the message that the job is over.
@@ -52,6 +57,7 @@ hold together.
 | --- | --- | --- | --- |
 | `--settings FILE` | all, before the subcommand | `/etc/forge-place/settings.json` | The build machine's settings. |
 | `--to HOST` | the agent's five | `$FORGE_PLACE` | The build machine. |
+| `--ssh-config FILE` | the agent's five | `$FORGE_PLACE_SSH_CONFIG`, else ssh's own | ssh's configuration file. |
 | `REPO` | `submit` | required | The repository, by its name in the settings. |
 | `--at REF` | `submit` | `HEAD` | The commit, read in the working directory. A branch of the repository on the server must contain it. |
 | `--name TEXT` | `submit` | the command | What the job is called in lists, 60 characters at most. |
@@ -187,7 +193,9 @@ pause either. If they fill the disk, every job ends with 125. A job of
 its own can do it, for example `-- docker system prune --force`.
 
 **A damaged clone** is made anew by the next submission: while no job is
-waiting or running, delete its folder in `clones` in `state_dir`.
+waiting or running, delete its folder in `clones` in `state_dir`. That
+is also the way out when submissions fail over a file such as
+`packed-refs.lock`, which a git that was killed can leave there.
 
 **`list` in forge-queue itself** says `NOT TOLD` of every job, since the
 machine has no relay to send a message through. `forge-place` leaves it

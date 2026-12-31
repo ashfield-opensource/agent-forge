@@ -421,11 +421,15 @@ class Gate(Place):
             with open(path, "w") as handle:
                 handle.write(text)
             os.chmod(path, 0o755)
+        aside = os.path.join(self.dir, "aside")
+        shutil.copytree(top, aside)
+        with open(os.path.join(top, "commondir"), "w") as handle:
+            handle.write(aside)
         with self.assertRaisesRegex(fp.Refused, "isn't on a branch"):
             self.submit(commit=foreign)
         with open(os.path.join(top, "config")) as handle:
             self.assertEqual(handle.read(), fp.CLONE_CONFIG)
-        for name in ("hooks", "info", "config.worktree",
+        for name in ("hooks", "info", "config.worktree", "commondir",
                      "objects/info/alternates"):
             self.assertFalse(os.path.lexists(os.path.join(top, name)), name)
         # A replaced commit isn't what is checked out.
@@ -446,6 +450,38 @@ class Gate(Place):
             ["git", "status", "--porcelain", "--branch"], cwd=job,
             capture_output=True, text=True, check=True).stdout,
             "## none\n M f\n")
+
+    def test_a_commit_graph_in_the_clone_vouches_for_nothing(self):
+        # git believes that file about the parents of all but the tips.
+        middle, tip = self.commit("second"), self.commit("third")
+        self.submit(commit=tip)
+        clone = os.path.join(self.state, "clones", "widget")
+
+        def run(*args, **kwargs):
+            return subprocess.run(
+                ["git", "-c", "user.name=T", "-c", "user.email=t@e.org",
+                 "-c", "commitGraph.generationVersion=1", *args], cwd=clone,
+                capture_output=True, check=True, **kwargs).stdout
+        foreign = run("commit-tree", "-p", self.head, "-m", "foreign",
+                      tip + "^{tree}").decode().strip()
+        run("commit-graph", "write", "--stdin-commits",
+            input=("%s\n%s\n" % (tip, foreign)).encode())
+        path = os.path.join(clone, ".git", "objects", "info", "commit-graph")
+        with open(path, "rb") as handle:
+            graph = bytearray(handle.read())
+        order = sorted([self.head, middle, tip, foreign])
+        start = next(int.from_bytes(graph[n + 4:n + 12], "big")
+                     for n in range(8, 80, 12) if graph[n:n + 4] == b"CDAT")
+        at_parent = start + order.index(middle) * 36 + 20
+        graph[at_parent:at_parent + 4] = order.index(foreign).to_bytes(
+            4, "big")
+        os.chmod(path, 0o644)
+        with open(path, "wb") as handle:
+            handle.write(graph)
+        self.assertIn(b"heads/main", run(
+            "for-each-ref", "--contains", foreign, fp.BRANCHES))
+        with self.assertRaisesRegex(fp.Refused, "isn't on a branch"):
+            self.submit(commit=foreign)
 
     def test_a_hook_that_comes_back_at_once_doesnt_run_either(self):
         # Between the clearing and forge-queue's `git worktree add`.
@@ -993,6 +1029,7 @@ class Client(unittest.TestCase):
             "PATH": self.dir + os.pathsep + os.environ["PATH"],
             "FORGE_PLACE": "builds"})
         patch.start()
+        os.environ.pop("FORGE_PLACE_SSH_CONFIG", None)
         self.addCleanup(patch.stop)
         self.answers = 0
 
@@ -1102,6 +1139,26 @@ class Client(unittest.TestCase):
                      ("log", TICKET, "--tail=-1")):
             with self.assertRaises(SystemExit):
                 self.main(*argv)
+
+    def test_ssh_can_be_given_a_configuration_of_its_own(self):
+        own = os.path.join(self.dir, "a config")
+        with open(own, "w"):
+            pass
+        for argv, env in ((["--ssh-config", own], {}),
+                          ([], {"FORGE_PLACE_SSH_CONFIG": own})):
+            self.answer(0)
+            with mock.patch.dict(os.environ, env):
+                self.main("list", *argv)
+            self.assertEqual(self.asked()[-1][0][:2], ["-F", own])
+        for env in ({}, {"FORGE_PLACE_SSH_CONFIG": ""}):
+            self.answer(0)
+            with mock.patch.dict(os.environ, env):
+                self.main("list")
+            self.assertNotIn("-F", self.asked()[-1][0])
+        # A wrong path is said at once, and not asked forty times.
+        self.assertEqual(self.main("wait", TICKET, "--ssh-config",
+                                   own + "x")[0], fp.REFUSED)
+        self.assertEqual(len(self.asked()), 4)
 
     def test_an_error_is_shown_not_obeyed(self):
         with mock.patch.object(fp, "client_submit",
