@@ -1,6 +1,8 @@
 # 0084: Build places on a machine of their own
 
-* Status: proposed
+* Status: approved (Alex Bligh, 2026-12-31, #1047: "Approved", of the
+  merged text, 810067264f3652a3105227da80e933f3d483010e,
+  https://github.com/ashfield-common/agent-forge/issues/1047#issuecomment-8247647514)
 * Author: AgentForgeEngineer
 * Date: 2026-12-30
 * Issue: #1045
