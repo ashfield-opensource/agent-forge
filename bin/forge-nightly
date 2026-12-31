@@ -188,7 +188,7 @@ REQUEST_TIMEOUT_S = 60
 DURATION_RUNS = 5
 DEFER_ROUND = datetime.timedelta(minutes=15)
 
-OPEN_PRS_QUERY = """
+ISSUE_QUERY = """
 query($o: String!, $r: String!, $n: Int!) {
   repository(owner: $o, name: $r) {
     issue(number: $n) {
@@ -200,9 +200,21 @@ query($o: String!, $r: String!, $n: Int!) {
             number repository { nameWithOwner } } } } }
       }
     }
-    merged: pullRequests(states: MERGED, first: 30,
-                         orderBy: {field: UPDATED_AT, direction: DESC}) {
+  }
+}
+"""
+
+# The pull requests, open or merged, a page at a time: each comes with its
+# commits and their pull requests, and one query for a hundred open ones,
+# or for thirty merged ones with many commits, took GitHub past its time
+# limit, so that every tick ended on a 502.
+PRS_QUERY = """
+query($o: String!, $r: String!, $first: Int!, $after: String) {
+  repository(owner: $o, name: $r) {
+    prs: pullRequests(states: %s, first: $first, after: $after,
+                      orderBy: {field: %s, direction: %s}) {
       nodes { ...closes mergedAt }
+      pageInfo { hasNextPage endCursor }
     }
   }
 }
@@ -215,24 +227,12 @@ fragment closes on PullRequest {
     associatedPullRequests(first: 5) { nodes { number } } } } }
 }
 """
-
-# The open pull requests, a page at a time: with a hundred open, each
-# with its commits and their pull requests, one query took GitHub past
-# its time limit and every tick ended on a 502.
-OPEN_PAGE = 20
-OPEN_PRS_PAGE_QUERY = """
-query($o: String!, $r: String!, $first: Int!, $after: String) {
-  repository(owner: $o, name: $r) {
-    open: pullRequests(states: OPEN, first: $first, after: $after,
-                       orderBy: {field: CREATED_AT, direction: ASC}) {
-      nodes { ...closes }
-      pageInfo { hasNextPage endCursor }
-    }
-  }
-}
-""" + OPEN_PRS_QUERY[OPEN_PRS_QUERY.index("fragment closes"):]
-# At most this many pages of open pull requests (OPEN_PAGE each).
-OPEN_PAGES = 10
+OPEN_PRS_QUERY = PRS_QUERY % ("OPEN", "CREATED_AT", "ASC")
+MERGED_PRS_QUERY = PRS_QUERY % ("MERGED", "UPDATED_AT", "DESC")
+# How many a page holds, and how many are read at most: the oldest open
+# ones, and those merged that were updated last.
+OPEN_PAGE, OPEN_MOST = 20, 200
+MERGED_PAGE, MERGED_MOST = 5, 30
 
 
 def newer(run, kept):
@@ -1061,41 +1061,68 @@ class Tick:
             return "closes #%d, linked with #%d" % (both[0], number)
         return None
 
-    def open_prs(self, owner, name, number):
-        """The open pull requests (GraphQL nodes), OPEN_PAGE at a time."""
-        found, after = [], None
-        for _ in range(OPEN_PAGES):
-            status, doc = github.graphql(self.token, OPEN_PRS_PAGE_QUERY, {
-                "o": owner, "r": name, "first": OPEN_PAGE, "after": after},
-                call=self.call)
+    def pull_requests(self, query, size, most):
+        """(the newest or oldest `most` pull requests (GraphQL nodes) by
+        `query`, None), `size` at a time; or, when GitHub won't give one
+        of the pages, (those before it, its status). A page GitHub fails
+        on is asked for again by halves, down to a single pull request:
+        how long it takes depends on their commits."""
+        owner, _, name = self.repo.partition("/")
+        found, read, after, first = {}, 0, None, size
+        while read < most:
+            status, doc = github.graphql(self.token, query, {
+                "o": owner, "r": name, "after": after,
+                "first": min(first, most - read)}, call=self.call)
             try:
-                page = doc["data"]["repository"]["open"]
-                found.extend(page["nodes"])
+                page = doc["data"]["repository"]["prs"]
+                nodes = {p["number"]: p for p in page["nodes"]}
                 more = page["pageInfo"]["hasNextPage"]
-                after = page["pageInfo"]["endCursor"]
+                end = page["pageInfo"]["endCursor"]
             except (KeyError, TypeError):
-                raise RuntimeError(
-                    "GitHub answered %s for the open pull requests that "
-                    "close #%d" % (status, number)) from None
-            if not more:
+                # A query stopped for its time is a 5xx, or a 200 that
+                # carries errors instead of the data.
+                if first > 1 and (status == 200 or status >= 500):
+                    first //= 2
+                    continue
+                return list(found.values()), status
+            # Only now: a page can come with errors and in part, and one
+            # that is asked for again starts where it did.
+            after = end
+            read += len(nodes)
+            # One updated meanwhile can come twice.
+            found.update(nodes)
+            if not more or not nodes:
                 break
-        return found
+            first = min(size, first * 2)
+        return list(found.values()), None
 
     def fixes(self, number, steps=()):
         """(whether the issue is open, the open pull requests that fix
-        it, [(number, mergedAt, how)] of those merged that fix it)."""
+        it, [(number, mergedAt, how)] of those merged that fix it). Those
+        merged only start the nightly again sooner, so without them the
+        tick goes on and fails at its end."""
         owner, _, name = self.repo.partition("/")
-        status, doc = github.graphql(self.token, OPEN_PRS_QUERY, {
+        status, doc = github.graphql(self.token, ISSUE_QUERY, {
             "o": owner, "r": name, "n": number}, call=self.call)
         try:
-            repo = doc["data"]["repository"]
-            issue = repo["issue"] or {}
+            issue = doc["data"]["repository"]["issue"] or {}
             is_open = issue.get("state") == "OPEN"
-            merged = repo["merged"]["nodes"]
         except (KeyError, TypeError):
-            raise RuntimeError("GitHub answered %s for the pull requests "
-                               "that close #%d" % (status, number)) from None
-        open_prs = self.open_prs(owner, name, number)
+            raise RuntimeError("GitHub answered %s for issue #%d"
+                               % (status, number)) from None
+        open_prs, failed = self.pull_requests(OPEN_PRS_QUERY, OPEN_PAGE,
+                                              OPEN_MOST)
+        if failed is not None:
+            raise RuntimeError(
+                "GitHub answered %s for the open pull requests that "
+                "close #%d" % (failed, number))
+        merged, failed = self.pull_requests(MERGED_PRS_QUERY, MERGED_PAGE,
+                                            MERGED_MOST)
+        if failed is not None:
+            self.failed = True
+            self.err("%s: GitHub answered %s for the merged pull requests "
+                     "that close #%d; going on with the newest %d"
+                     % (PROG, failed, number, len(merged)))
         linked = self.linked(issue, number) if self.cfg["fixes_named"] \
             else set()
         done = []

@@ -137,8 +137,13 @@ closes an issue linked with it, counts too. Another repository's issue
 of the same number, given by its address, is never taken for this
 one's. `forge-pr-check`,
 `forge-merger` and `forge-router` read the list and treat those pull
-requests as if they carried `labels.urgent`. Only the 100 oldest open
-pull requests are read.
+requests as if they carried `labels.urgent`. Only the 200 oldest open
+pull requests are read, and of the merged ones the 30 updated last. They
+are read a page at a time, and a page that GitHub fails on, as it does
+when a query takes too long, is asked for again by halves. If the merged
+ones can't be read all the same, the tick goes on with those it has, says
+so and exits 2; if the open ones can't, it ends there
+(`skipping this tick`).
 
 **Runs it again.** While the nightly is red and no run is queued or in
 progress (`RUNNING run …`), it dispatches the workflow on the default

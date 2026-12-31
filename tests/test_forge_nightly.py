@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from tests.helpers import example, load_tool
 
@@ -129,6 +130,12 @@ class FakeGitHub:
         self.fail = None
         self.writes = []
         self.pages = []
+        # {"open" or "merged": (the most a page may hold, the status
+        # when it is to hold more)}.
+        # With "part" for a status it answers 200, and `part` says what
+        # is left of the page's nodes.
+        self.slow = {}
+        self.part = None
 
     def __call__(self, url, token, scheme="Bearer", method="GET", body=None):
         assert token == "tok", token
@@ -138,12 +145,19 @@ class FakeGitHub:
             return 500, {"message": "down"}
         repo = "/repos/example/widget"
         if path == "/graphql" and "after" in body["variables"]:
-            self.pages.append(body["variables"]["after"])
+            kind = "merged" if "states: MERGED" in body["query"] else "open"
+            prs = self.merged_prs if kind == "merged" else self.open_prs
             size = body["variables"]["first"]
+            self.pages.append((kind, body["variables"]["after"], size))
+            most, status = self.slow.get(kind, (100, None))
+            if size > most and status != "part":
+                return status, {"errors": [{"message": "timeout"}]}
             start = int(body["variables"]["after"] or 0)
-            nodes = self.open_prs[start:start + size]
-            more = start + size < len(self.open_prs)
-            return 200, {"data": {"repository": {"open": {
+            nodes = prs[start:start + size]
+            more = start + size < len(prs)
+            if size > most:
+                nodes = self.part(nodes)
+            return 200, {"data": {"repository": {"prs": {
                 "nodes": nodes, "pageInfo": {
                     "hasNextPage": more,
                     "endCursor": str(start + size) if more else None}}}}}
@@ -157,8 +171,7 @@ class FakeGitHub:
                           "timelineItems": {"nodes": [
                               {"source": n if isinstance(n, dict)
                                else {"number": n}}
-                              for n in self.referenced_by]}},
-                "merged": {"nodes": self.merged_prs}}}}
+                              for n in self.referenced_by]}}}}}
         assert path.startswith(repo), path
         path = path[len(repo):]
         if method == "GET":
@@ -476,7 +489,93 @@ class Main(unittest.TestCase):
         self.gh.pages.clear()
         self.main(now=NOW + datetime.timedelta(minutes=5))
         self.assertEqual(self.saved()["fixes"], [45])
-        self.assertEqual(self.gh.pages, [None, "20", "40"])
+        self.assertEqual(self.gh.pages, [
+            ("open", None, 20), ("open", "20", 20), ("open", "40", 20),
+            ("merged", None, 5)])
+
+    def later(self, minutes=5):
+        """A red night, then a tick with the pull requests there now."""
+        self.red_night()
+        self.main()
+        self.gh.pages.clear()
+        self.out.clear()
+        return self.main(now=NOW + datetime.timedelta(minutes=minutes))
+
+    def test_a_page_github_fails_on_is_read_by_halves(self):
+        for status in (502, 504, 200):
+            with self.subTest(status=status):
+                self.setUp()
+                self.gh.open_prs = [pr(n) for n in range(1, 31)] + [
+                    pr(31, body="Fixes #101")]
+                self.gh.slow = {"open": (7, status)}
+                self.assertEqual(self.later(), 0)
+                self.assertEqual(self.saved()["fixes"], [31])
+                self.assertEqual(
+                    [p[1:] for p in self.gh.pages if p[0] == "open"][:6],
+                    [(None, 20), (None, 10), (None, 5), ("5", 10), ("5", 5),
+                     ("10", 10)])
+
+    def test_a_page_that_comes_in_part_is_read_again_from_its_start(self):
+        for what, part in (
+                ("none", lambda nodes: None),
+                ("the last is null", lambda nodes: nodes[:-1] + [None]),
+                ("the first is null", lambda nodes: [None] + nodes[1:])):
+            for kind in ("open", "merged"):
+                with self.subTest(what=what, kind=kind):
+                    self.setUp()
+                    prs = [pr(n, body="Fixes #101" if n in (1, 2, 5, 9)
+                              else "", merged=stamp(NOW - HOUR / 2)
+                              if kind == "merged" else None)
+                           for n in range(1, 13)]
+                    setattr(self.gh, kind + "_prs", prs)
+                    self.gh.slow = {kind: (2, "part")}
+                    self.gh.part = part
+                    tick = tool.Tick.pull_requests
+                    seen = []
+
+                    def kept(me, query, size, most):
+                        got = tick(me, query, size, most)
+                        seen.append([p["number"] for p in got[0]])
+                        return got
+                    with mock.patch.object(tool.Tick, "pull_requests", kept):
+                        self.assertEqual(self.later(), 0)
+                    self.assertIn(list(range(1, 13)), seen)
+
+    def test_the_merged_ones_are_read_in_pages_up_to_thirty(self):
+        self.gh.merged_prs = [pr(n, merged=stamp(NOW - 9 * HOUR))
+                              for n in range(200, 233)]
+        self.gh.slow = {"merged": (5, 502)}
+        self.assertEqual(self.later(), 0)
+        self.assertEqual([p for p in self.gh.pages if p[0] == "merged"], [
+            ("merged", str(n) if n else None, 5) for n in range(0, 30, 5)])
+        self.gh.pages.clear()
+        with mock.patch.object(tool, "MERGED_PAGE", 4):
+            self.main(now=NOW + datetime.timedelta(minutes=10))
+        self.assertEqual(self.gh.pages[-1], ("merged", "28", 2))
+
+    def test_without_the_merged_ones_the_tick_goes_on_and_fails(self):
+        self.gh.open_prs = [pr(5, body="Fixes #101")]
+        self.gh.slow = {"merged": (0, 502)}
+        self.assertEqual(self.later(200), 2)
+        self.assertEqual(self.saved()["fixes"], [5])
+        self.assertEqual([p[2] for p in self.gh.pages if p[0] == "merged"],
+                         [5, 2, 1])
+        self.assertEqual(len(self.writes("POST", "/dispatches")), 1)
+        self.assertTrue(any(
+            "GitHub answered 502 for the merged pull requests that close "
+            "#101; going on with the newest 0" in line
+            for line in self.out + self.err), self.out + self.err)
+
+    def test_without_the_open_ones_it_ends_and_keeps_the_state(self):
+        self.gh.open_prs = [pr(5, body="Fixes #101")]
+        self.assertEqual(self.later(), 0)
+        for status, asked in ((502, [20, 10, 5, 2, 1]), (403, [20])):
+            self.gh.pages.clear()
+            self.gh.slow = {"open": (0, status)}
+            self.assertEqual(self.main(
+                now=NOW + datetime.timedelta(minutes=10)), 2)
+            self.assertEqual([p[2] for p in self.gh.pages], asked)
+            self.assertEqual(self.saved()["fixes"], [5])
 
     def test_the_pull_requests_that_close_it_are_its_fixes(self):
         self.red_night()
