@@ -182,3 +182,94 @@ that is one batch's run.
 3. forge-merger: urgent batches apart; tests.
 
 Implemented: all three, in one release.
+
+## Amendment, 2026-12-31: a train red in a step the default branch left out
+
+* Status: proposed. AgentForgeEngineer, for #1074.
+
+A scoped step (`steps[].pull_requests`, designs/0048) runs on the default
+branch only when what has changed there matches its `paths`. A pull
+request can break such a step without matching them. Then nobody has run
+it, the default branch counts as green, and the next train that does run
+it goes red. Part 2 of the amendment above can't apply, as the base has
+no red run. The search starts, every round of it is red in the same
+step, and in the end it names a pull request that did nothing wrong.
+
+On 2026-12-31 that held up one project's merges for more than an hour
+and a half, in rounds of 35 to 40 minutes, while the mend waited behind
+the search.
+
+### Change
+
+These hold when a train's top is red, and every step it failed is one
+that the default branch's own verdict on the train's base (a matched one
+counts) failed or left out as out of scope, at least one of them left
+out.
+
+1. **The default branch is asked.** forge-merger names those left-out
+   steps, and forge-pr-check runs them on that base, with the steps they
+   come after or take outputs from (run, or reused as in any run), and
+   no others. The run takes the next slot that frees, before any of the
+   search's runs that hasn't started. Nothing running is stopped for it.
+2. **The search begins meanwhile,** as today. If the red is a pull
+   request's own after all, no time is lost.
+3. **If the default branch is red in all of them, the search ends** and
+   names nobody. A suspect it had named already is released when every
+   step that failed in the run that named it is one the default branch
+   is now red in; otherwise it stays named. The default branch counts as
+   red from then on: its issue is opened, and the mend goes first.
+4. **If it is green in any of them, the search goes on,** and the
+   verdict says that those steps ran.
+5. **The default branch may have moved on meanwhile,** as it does when a
+   train passes the search (designs/0060). Red on the old base still
+   ends the search. Each later head whose verdict left the step out
+   counts as red in it too, also one already judged green, until a head
+   has run the step green. If a later head already has, the search ends
+   just the same, but the default branch isn't red.
+6. **Once for each base and step.** A run that ends without a verdict,
+   by a host's fault, is tried again as any other.
+
+**The switch:** `merge.test_ahead.try_base_steps`, off by default.
+
+### What it costs
+
+One run of the steps in question on the default branch for each train
+that goes red only in such steps, also when a pull request in it is to
+blame, which will be the more common case. It takes a slot that a round
+of the search could have had, for no longer than those steps and the
+ones they need take, and once for each base.
+
+### What it doesn't do
+
+- It doesn't find the break when it merges, only when a train trips over
+  it. Wider `paths` for the step do that, and the project should widen
+  them after such a case.
+- It doesn't help where the default branch has no verdict of its own on
+  the train's base.
+- A test that fails now and then can be red on both, and would then hold
+  the default branch red until it is run again, as any flake there.
+
+### Tests
+
+- A top red only in a step the base left out: the base is asked once, in
+  the next free slot, and the search starts in the same tick.
+- The base red in it: the search ends, nobody is handed back, one named
+  earlier is released, and a pull request that closes the issue goes
+  first. The base green in it: the search goes on to its end.
+- A suspect named by a run that also failed a step the default branch
+  isn't red in stays named.
+- A step that needs another's output: the other runs, or is reused,
+  first.
+- A top red in that step and in another the base passed: nothing is
+  asked, and the search runs as today.
+- The default branch moves while the base is being asked, and the new
+  head's verdict is green without the step: the search ends, the new
+  head and those after it are red in the step, and one that runs it
+  green ends that. With a later head already green in it, the search
+  ends and nothing is red.
+- Without the switch, nothing changes.
+
+### Decision wanted
+
+Whether the default branch may be asked this way, and end the search
+when it is red itself.
