@@ -190,7 +190,10 @@ next one contains it.
 
 ## Amendment, 2026-12-31: a memory limit for each job
 
-* Status: proposed. AgentForgeEngineer, for #1067.
+* Status: approved (Alex Bligh, 2026-12-31, #1069: "Approved", of the
+  merged text, 0d5fddadcceb80d13df3a3259ce007898469f6e9,
+  https://github.com/ashfield-common/agent-forge/issues/1069#issuecomment-8260594940).
+  AgentForgeEngineer, for #1067.
 
 The places share out the processors, but not the memory. On 2026-12-31
 one job read a damaged file and filled a machine's 85 GB within a
