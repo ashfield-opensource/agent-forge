@@ -289,6 +289,15 @@ rather than hands back, one that conflicts with one ahead of it.
   If that doesn't help, after `stall_minutes` it hands the pull
   request back and moves on. That hand-back never counts against the
   author.
+* **A branch the rules close to the Merger.** Not a mistake, but as
+  lasting: a ruleset that forbids the Merger's App to write to the pull
+  request's branch refuses every update of it. At the second refusal of
+  the same head the Merger says so once on the pull request, with what
+  helps (`RULE-REFUSED`), and moves past it. Nothing is tested ahead
+  with it or held for conflicting with it, except where trains merge as
+  one (`merge.test_ahead.train_merge`): those need no update of their
+  members. The Merger tries again every 30 minutes, and merges it as
+  usual once it is up to date.
 * **A CI run reported unfinished.** For a run GitHub calls `queued` or
   `in_progress`, the Merger reads its jobs. If all have completed, it
   judges the run by them (`CI-STALE`). A run still unfinished
@@ -306,6 +315,8 @@ A head it has waited on for `stall_minutes` (default 30) with no final
 tick prints a `STALLED:` line and exits 2. It is not handed back, since
 its author can't fix a stuck check, and it stays first. A write GitHub
 goes on refusing for as long is `STALLED` too, quoting the refusal.
+So is a branch the rules close to the Merger, though the queue has moved
+past it, since only a person can clear that.
 With [`merge.queued_stall_minutes`](../config.md#mergequeued_stall_minutes),
 a head the build check still has queued stalls after that time
 instead. A batch member's wait is timed from when its batch's top
@@ -578,6 +589,7 @@ In the state directory (`--state-dir`, default
 | `waiting-since.json`, `right-of-way.json` | `age_first` and `right_of_way` (with a `dry-run-` prefix for a dry run). |
 | `resolved.json`, `resolve-checked.json`, `unioned.json` | `merge.resolve` and its `union`. |
 | `ci-reruns.json`, `resynced.json`, `closing.json` | CI re-runs, lost-head nudges, issues to close. |
+| `rule-refused.json` | Which heads a ruleset keeps the Merger from updating. |
 | `stall-alert.json` | The open stall issue. |
 
 It also reads the build check's `state.json` (`--check-state`) and

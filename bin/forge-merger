@@ -422,7 +422,13 @@ mind, so in the tick it reaches `STALL_AFTER` its `STALLED` line gives
 both SHAs, it goes back to its author (once per approval and head; a
 push makes GitHub read the head again) and the queue moves past it.
 That hand-back is not the pull request's own failure, so it never
-counts toward `merge.yield_after_hand_back`. `waiting.json` in the
+counts toward `merge.yield_after_hand_back`. An update a ruleset
+refuses doesn't hold the queue so long: at the second refusal of the
+same head the Merger says on the pull request, once, that GitHub's rules
+don't let it write to that branch and what helps (`RULE-REFUSED`), moves
+past it, and tries again every RULE_RETRY (agent-forge #1048;
+`rule-refused.json`). It is `STALLED` after `STALL_AFTER` all the same,
+since only a person can clear it, unless the queue itself is. `waiting.json` in the
 state directory says since when the tick has waited on which head. A
 head first in the batch (`merge.test_ahead.batch`) is never checked on
 its own: it waits for the batch top's prediction, whose tree includes
@@ -1165,6 +1171,38 @@ LOST_HEAD_RE = re.compile(r"expected head sha didn.t match|"
                           r"head branch was modified", re.IGNORECASE)
 # A refusal that is about the Merger App's access.
 ACCESS_RE = re.compile(r"\b40[13]\b")
+# A refusal by a ruleset (or a protected branch) of a write to the pull
+# request's own branch. It says the same to the same head until somebody
+# changes the head or the ruleset (agent-forge #1048).
+RULE_RE = re.compile(r"repository rule violations|"
+                     r"changes must be made through a pull request|"
+                     r"protected branch", re.IGNORECASE)
+# Which heads a ruleset keeps the Merger from updating, {pr: {"head",
+# "since" (the first refusal), "at" (the latest), "count", "refused"
+# (GitHub's words), "told"}}. From the RULE_TELL_AFTER-th on it is told
+# on the pull request, the queue moves past it, and the update is tried
+# again only every RULE_RETRY.
+RULED_FILE = "rule-refused.json"
+RULE_TELL_AFTER = 2
+RULE_RETRY = datetime.timedelta(minutes=30)
+RULE_SKIP_REASON = ("GitHub's rules don't let the Merger update this branch; "
+                    "tried again every %d minutes"
+                    % (RULE_RETRY.total_seconds() // 60))
+# (The refused head, the base, GitHub's words, the base, the base, the
+# retry's minutes, the signature.)
+RULE_NOTE = (
+    "Not updating %s: GitHub's rules don't let the Merger write to this "
+    "branch, so it can't bring it up to date with `%s`. GitHub said:\n\n"
+    "```\n%s\n```\n\n"
+    "Any one of these helps:\n"
+    "* Merge `%s` into the branch yourself and push. A clean merge keeps "
+    "the approval.\n"
+    "* Open the pull request anew from the present `%s`, on a branch whose "
+    "name those rules leave alone.\n"
+    "* Whoever keeps the repository's rulesets lets the Merger's App write "
+    "to this branch.\n\n"
+    "The queue moves past it until then. The Merger tries the update again "
+    "every %d minutes, and merges it as usual once it is up to date.\n\n%s")
 # The reason a pull request goes back to its author once GitHub has
 # refused its pinned writes for STALL_AFTER. It names no SHA, so it is
 # said once per approval and head.
@@ -4655,6 +4693,11 @@ def refusal_hint(stalled):
     App's access only when GitHub refused it as such (401, 403)."""
     if "lost" in stalled:
         return lost_text(stalled["lost"])
+    if stalled["refused"].startswith("UPDATE ") \
+            and RULE_RE.search(stalled["refused"]):
+        return ("a ruleset of the repository doesn't let the Merger's App "
+                "write to this branch: its author brings it up to date, or "
+                "the ruleset lets the App in")
     if ACCESS_RE.search(stalled["refused"]):
         return "look at the Merger App's access"
     return "GitHub's answer says why"
@@ -4703,6 +4746,8 @@ def stall_text(stalled, reason=None, batch=None):
     if stalled.get("handed_back"):
         then = ("It has gone back to its author, and the queue moves past "
                 "it.")
+    elif stalled.get("passed"):
+        then = ("The Merger has said so on it, and the queue moves past it.")
     else:
         then = ("It stays first in the queue, so nothing behind it merges "
                 "until this clears.")
@@ -5158,6 +5203,89 @@ def conflict_hand_back(pr, approval, github, said, live,
     if live:
         decision["result"] = carry_out(decision, approval, github, said)
     return decision
+
+
+def load_ruled(state_dir, prs):
+    """RULED_FILE's entries for the open pull requests `prs` at the head
+    they have now. Another head is another question to GitHub."""
+    heads = {str(pr["number"]): pr["headRefOid"] for pr in prs}
+    kept = load_json(os.path.join(state_dir, RULED_FILE), {})
+    return {number: entry for number, entry in (
+        kept.items() if isinstance(kept, dict) else ())
+        if isinstance(entry, dict) and number in heads
+        and entry.get("head") == heads[number]}
+
+
+def ruled_out(entry, when):
+    """Whether the update of `entry`'s head (`load_ruled`'s, or None) was
+    refused for a rule RULE_TELL_AFTER times or more, the last less than
+    RULE_RETRY before `when`: it isn't asked for again yet."""
+    try:
+        return entry is not None and entry["count"] >= RULE_TELL_AFTER \
+            and when - parse_time(entry["at"]) < RULE_RETRY
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def note_ruled(ruled, decision, when):
+    """Keep in `ruled` what became of the UPDATE `decision`: refused for a
+    rule, one more refusal of its head; done, nothing. Whether the queue
+    is to move past it: from the RULE_TELL_AFTER-th refusal on."""
+    number, result = str(decision["pr"]), decision.get("result") or ""
+    if result == "done":
+        ruled.pop(number, None)
+    if not result.startswith("refused") or not RULE_RE.search(result):
+        return False
+    entry = ruled.setdefault(number, {"head": decision["head"],
+                                      "since": iso(when), "count": 0})
+    entry.update(at=iso(when), count=entry.get("count", 0) + 1,
+                 refused=result[len("refused: "):])
+    return entry["count"] >= RULE_TELL_AFTER
+
+
+def tell_ruled(entry, number, base, github, out):
+    """Say once on pull request `number` that GitHub's rules keep the
+    Merger from updating it, and what helps. A comment GitHub refuses is
+    tried again on the next tick."""
+    if entry.get("told"):
+        return
+    ok, why = github.write(
+        "POST", "repos/%s/issues/%d/comments" % (REPO_SLUG, number),
+        body=RULE_NOTE % (entry["head"][:10], base, entry["refused"], base,
+                          base, RULE_RETRY.total_seconds() // 60, SIGNATURE))
+    if ok:
+        entry["told"] = True
+    out("RULE-REFUSED #%d: GitHub's rules don't let the Merger update its "
+        "branch; %s, and the queue moves past it" % (
+            number, "said on it" if ok else "saying so was refused: " + why))
+
+
+def ruled_stall(ruled, queue, when, boarded=()):
+    """The stall, as a tick's record keeps one, of the first of `queue`
+    that a rule has kept from its update for STALL_AFTER, or None. One
+    in `boarded`, a train that merges as one, needs no update."""
+    for pr in queue:
+        entry = ruled.get(str(pr["number"]))
+        if entry is None or entry["count"] < RULE_TELL_AFTER \
+                or pr["number"] in boarded:
+            continue
+        waited = when - parse_time(entry["since"])
+        if waited >= STALL_AFTER:
+            return {"pr": pr["number"], "head": entry["head"],
+                    "minutes": int(waited.total_seconds() // 60),
+                    "refused": "UPDATE refused: " + entry["refused"],
+                    "passed": True}
+    return None
+
+
+def ruled_numbers(ruled):
+    """The pull requests in `ruled` the queue has moved past: none of
+    them merges until its head or the rules change, so nothing is tested
+    ahead with them or waits behind them. None where a train merges as
+    one (merge.test_ahead.train_merge), which needs no update of them."""
+    return set() if TRAIN_MERGE else {
+        int(number) for number, entry in ruled.items()
+        if entry.get("count", 0) >= RULE_TELL_AFTER}
 
 
 def lost_head(decision, github, state_dir, out):
@@ -12941,6 +13069,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         places = suspect_place(saved, queue)
         queue.sort(key=lambda pr: (pr["number"] != in_flight, places.get(
             pr["number"], len(places))))
+    ruled = load_ruled(state_dir, prs)
     if HOLD_CONFLICTING:
         pairs_path = os.path.join(state_dir, PAIRS_FILE)
         pairs = {k: v for k, v in load_json(pairs_path, {}).items()
@@ -12949,7 +13078,8 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             repo, [pr for pr in queue if pr["number"] not in LISTED], run,
             main_tip, pairs,
             {pr["number"] for pr in queue
-             if handed_back(said, pr, approvals[pr["number"]], when)},
+             if handed_back(said, pr, approvals[pr["number"]], when)}
+            | ruled_numbers(ruled),
             boarded_numbers(load_json(os.path.join(
                 state_dir, AHEAD_FILE), {})) | searched(saved))
         if live:
@@ -13506,6 +13636,17 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             record["decisions"].append(conflict_hand_back(
                 pr, approval, github, said, live, LOST_HEAD_REASON))
             continue
+        refusals = ruled.get(str(pr["number"]))
+        if decision["action"] == "UPDATE" and ruled_out(refusals, when):
+            # GitHub's rules refused this update again and again; the
+            # queue moves past it, and it is asked for again later.
+            if live:
+                tell_ruled(refusals, pr["number"], listed or MAIN, github,
+                           out)
+            record["decisions"].append({
+                "action": "SKIP", "pr": pr["number"],
+                "head": pr["headRefOid"], "reason": RULE_SKIP_REASON})
+            continue
         before = said.get(str(pr["number"])) or {}
         if (UPDATE_ONCE
                 and decision["action"] in ("UPDATE", "RESOLVE", "UNION",
@@ -13660,6 +13801,11 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                     decision["local"] = local
                 conflict_back(pr, approval, conflict)
                 continue
+        if live and decision["action"] == "UPDATE" \
+                and note_ruled(ruled, decision, when):
+            tell_ruled(ruled[str(pr["number"])], pr["number"],
+                       listed or MAIN, github, out)
+            continue
         if (live and decision["action"] in ("UPDATE", "MERGE")
                 and LOST_HEAD_RE.search(decision.get("result") or "")):
             lost = lost_head(decision, github, state_dir, out)
@@ -13829,6 +13975,13 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                     waiting["action"], waiting["result"])
                 if "lost" in waiting:
                     record["stalled"]["lost"] = waiting["lost"]
+        if "stalled" not in record:
+            kept_out = ruled_stall(ruled, queue, when, boarded_numbers(
+                load_json(os.path.join(state_dir, AHEAD_FILE), {}))
+                if TRAIN_MERGE else ())
+            if kept_out:
+                record["stalled"] = kept_out
+        save_json(os.path.join(state_dir, RULED_FILE), ruled)
         save_json(said_path, said)
         said_next = {"at": record["at"], "pr": waiting_on}
         if waiting_on in LISTED:
@@ -13895,6 +14048,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             rest = [pr for pr in queue if pr["number"] != waiting_on
                     and str(pr["number"]) not in reds
                     and pr["number"] not in slot_waiting
+                    and pr["number"] not in ruled_numbers(ruled)
                     and not handed_back(said, pr, approvals[pr["number"]],
                                         when)]
             ahead_queue = acting + rest if acting else []
@@ -14460,6 +14614,8 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                 stalled["refused"],
                 "It is handed back to its author, and the queue moves past "
                 "it" if stalled.get("handed_back") else
+                "The Merger has said so on it, and the queue moves past it"
+                if stalled.get("passed") else
                 "It stays first in the queue and is not handed back",
                 refusal_hint(stalled)))
     elif stalled:

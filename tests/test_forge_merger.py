@@ -3060,6 +3060,20 @@ class ListedBases(RepoCase):
                         self.base_tip(), self.github, {},
                         run or tools_run(), base="deploy-a")
 
+    def test_an_update_the_rules_refuse_names_its_own_base(self):
+        # agent-forge #1048.
+        self.advance_base()
+        for minutes in (0, 2):
+            self.tick([self.listed()], live=True, minutes=minutes,
+                      refuse=lambda method, path: RULED
+                      if path.endswith("update-branch") else None)
+        body, = [w[2]["body"] for w in self.github.writes
+                 if w[1] == SLUG + "/issues/7/comments"]
+        self.assertIn("up to date with `deploy-a`", body)
+        self.assertIn("* Merge `deploy-a` into the branch", body)
+        self.assertIn("from the present `deploy-a`", body)
+        self.assertNotIn("`main`", body)
+
     # eligible
 
     def test_a_pull_request_on_a_listed_base_isnt_held_for_its_base(self):
@@ -3633,6 +3647,228 @@ class CiStale(RepoCase):
             "jobs, after 30 minutes; a live tick would re-run it"))
         self.assertFalse(os.path.exists(
             os.path.join(self.state, m.RERUN_FILE)))
+
+
+RULED = ("gh: Repository rule violations found\nChanges must be made through "
+         "a pull request (HTTP 422)")
+
+
+class RuleRefusal(RepoCase):
+    """agent-forge #1048: a ruleset that forbids the Merger to write to a
+    pull request's branch refused its update every tick, nobody was told,
+    and nothing behind it merged."""
+
+    item = Decide.item
+    tick = Tick.tick
+    other_pr = Tick.other_pr
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(m.configure, project())
+        self.head = self.approved
+        self.repo.publish_pr(5, self.head)
+        self.advance_main("n.txt")
+        self.refused = lambda method, path: (
+            RULED if path.endswith("/5/update-branch") else None)
+
+    def ticks(self, minutes, prs=None, refuse="", **kwargs):
+        return self.tick(prs or [self.item()], live=True, minutes=minutes,
+                         refuse=self.refused if refuse == "" else refuse,
+                         **kwargs)
+
+    def puts(self):
+        return [w[1] for w in self.github.writes if w[0] == "PUT"]
+
+    def comments(self):
+        return [w[2]["body"] for w in self.github.writes
+                if w[1] == SLUG + "/issues/5/comments"]
+
+    def test_the_second_refusal_is_told_once_and_the_queue_moves_on(self):
+        prs = [self.item(), self.other_pr()]
+        record, lines = self.ticks(0, prs)
+        self.assertEqual([(d["pr"], d["action"]) for d in record["decisions"]],
+                         [(5, "UPDATE")])
+        self.assertEqual((self.comments(), len(lines)), ([], 1))
+
+        record, lines = self.ticks(2, prs)
+        self.assertEqual([(d["pr"], d["action"]) for d in record["decisions"]],
+                         [(5, "UPDATE"), (6, "MERGE")])
+        self.assertEqual(self.comments(), [
+            "Not updating %s: GitHub's rules don't let the Merger write to "
+            "this branch, so it can't bring it up to date with `main`. "
+            "GitHub said:\n\n```\n%s\n```\n\n"
+            "Any one of these helps:\n"
+            "* Merge `main` into the branch yourself and push. A clean merge "
+            "keeps the approval.\n"
+            "* Open the pull request anew from the present `main`, on a "
+            "branch whose name those rules leave alone.\n"
+            "* Whoever keeps the repository's rulesets lets the Merger's App "
+            "write to this branch.\n\n"
+            "The queue moves past it until then. The Merger tries the update "
+            "again every 30 minutes, and merges it as usual once it is up to "
+            "date.\n\n— Merger" % (self.head[:10], RULED)])
+        self.assertEqual(len([l for l in lines if l.startswith(
+            "RULE-REFUSED #5: ")]), 1)
+
+        # Not asked for again, nor said again, until RULE_RETRY is over.
+        for minutes in (4, 31):
+            record, lines = self.ticks(minutes)
+            self.assertEqual(self.github.writes, [])
+            self.assertEqual(record["decisions"], [{
+                "action": "SKIP", "pr": 5, "head": self.head,
+                "reason": m.RULE_SKIP_REASON}])
+        record, _ = self.ticks(32)
+        self.assertEqual((len(self.puts()), self.comments()), (1, []))
+        self.ticks(34)
+        self.assertEqual(self.puts(), [])
+
+    def test_the_retry_updates_it_once_the_rules_allow_it(self):
+        self.ticks(0)
+        self.ticks(2)
+        record, _ = self.ticks(32, refuse=None)
+        self.assertEqual(record["decisions"][0]["result"], "done")
+        self.assertNotIn("stalled", record)
+        self.assertEqual(m.load_json(os.path.join(
+            self.state, m.RULED_FILE), None), {})
+
+    def test_a_new_head_is_asked_for_afresh(self):
+        self.ticks(0)
+        self.ticks(2)
+        newer = self.repo.commit("g.txt", "newer\n", "newer")
+        self.repo.publish_pr(5, newer)
+        item = self.item(head=newer, approved=newer)
+        self.ticks(4, [item])
+        self.assertEqual((len(self.puts()), self.comments()), (1, []))
+
+    def test_one_brought_up_to_date_by_its_author_merges(self):
+        self.ticks(0)
+        self.ticks(2)
+        head = self.repo.merge("origin/main")
+        self.repo.publish_pr(5, head)
+        record, _ = self.ticks(4, [self.item(head=head)])
+        self.assertEqual(record["decisions"][0]["action"], "MERGE")
+        self.assertEqual(self.puts(), [SLUG + "/pulls/5/merge"])
+
+    def test_a_refused_comment_is_tried_again(self):
+        self.ticks(0)
+        self.ticks(2, refuse=lambda method, path: RULED)
+        self.ticks(4)
+        self.assertEqual((self.puts(), len(self.comments())), ([], 1))
+        self.ticks(6)
+        self.assertEqual(self.comments(), [])
+
+    def test_another_refusal_counts_for_nothing(self):
+        for minutes in (0, 2, 4):
+            record, _ = self.ticks(minutes, refuse="HTTP 502: bad gateway")
+            self.assertEqual(len(self.puts()), 1)
+        self.assertEqual(self.comments(), [])
+
+    def test_the_stall_names_the_rules_and_lasts(self):
+        m.configure(project(stall_alert=StallAlert.ALERT))
+        prs = [self.item(), self.other_pr()]
+        self.ticks(0, prs)
+        self.ticks(2, prs)
+        record, _ = self.ticks(29, prs)
+        self.assertNotIn("stalled", record)
+        record, lines = self.ticks(30, prs)
+        self.assertEqual(record["stalled"], {
+            "pr": 5, "head": self.head, "minutes": 30, "passed": True,
+            "refused": "UPDATE refused: " + RULED})
+        body, = [w[2]["body"] for w in self.github.writes
+                 if w[1] == SLUG + "/issues"]
+        self.assertIn("A ruleset of the repository doesn't let the Merger's "
+                      "App write to this branch", body)
+        self.assertIn("The Merger has said so on it, and the queue moves past "
+                      "it.", body)
+        self.assertNotIn("Merger App's access", body)
+        stalled, = [l for l in lines if l.startswith("STALLED: ")]
+        self.assertIn("The Merger has said so on it, and the queue moves past "
+                      "it; a ruleset", stalled)
+        for said in (body, stalled):
+            self.assertNotIn("back to its author", said)
+        # The same issue while it lasts, over a retry, and closed after.
+        for minutes in (32, 34):
+            self.ticks(minutes, prs)
+            self.assertNotIn(SLUG + "/issues",
+                             [w[1] for w in self.github.writes])
+        self.ticks(62, refuse=None)
+        self.assertIn(("PATCH", SLUG + "/issues/900"),
+                      [w[:2] for w in self.github.writes])
+
+    def test_a_merge_refused_by_a_rule_is_not_given_this_advice(self):
+        text = m.stall_text({"pr": 5, "head": self.head, "minutes": 31,
+                             "refused": "MERGE refused: " + RULED})
+        self.assertIn("GitHub's answer says why", text)
+        self.assertNotIn("write to this branch", text)
+
+    def test_the_stall_that_holds_the_queue_up_goes_first(self):
+        # #6 waits for its own check, and nothing passes it.
+        prs = [self.item(), self.other_pr()]
+        for minutes in (0, 2, 32):
+            record, _ = self.ticks(minutes, prs, conclusions=(None,))
+        self.assertIn("5", m.load_json(os.path.join(
+            self.state, m.RULED_FILE), {}))
+        self.assertEqual(record["stalled"]["pr"], 6)
+        self.assertNotIn("refused", record["stalled"])
+
+    def test_it_is_not_tested_ahead_of_those_behind_it(self):
+        m.configure(project(test_ahead={"batch": 3}))
+        prs = [self.item(), self.other_pr()]
+        for number in (7, 8):
+            self.repo.branch("b%d" % number, "origin/main")
+            sha = self.repo.commit("%d.txt" % number, "x\n", "one more")
+            self.repo.publish_pr(number, sha)
+            prs.append(pr(number, T1, head=sha,
+                          reviews=[review(REVIEWER, oid=sha)]))
+        for minutes in (0, 2, 4):
+            self.ticks(minutes, prs, conclusions=(None,))
+        self.assertEqual([e["pr"] for e in m.load_json(os.path.join(
+            self.state, m.AHEAD_FILE), {})["entries"]], [6, 7, 8])
+        # A train that merges as one needs no update of its members.
+        with mock.patch.object(m, "TRAIN_MERGE", True):
+            self.assertEqual(m.ruled_numbers({"5": {"count": 2}}), set())
+        self.assertEqual(m.ruled_numbers({"5": {"count": 2},
+                                          "6": {"count": 1}}), {5})
+
+    def test_one_that_conflicts_with_it_is_not_held_behind_it(self):
+        m.configure(project(hold_conflicting=True))
+        self.repo.branch("rival", "origin/main")
+        sha = self.repo.commit("f.txt", "a rival's\n", "rival")
+        self.repo.publish_pr(6, sha)
+        self.repo.branch("feature", "feature")
+        prs = [self.item(), pr(6, T1, head=sha,
+                               reviews=[review(REVIEWER, oid=sha)])]
+        record, _ = self.ticks(0, prs)
+        self.assertIn("6", record["held"])
+        self.ticks(2, prs)
+        record, _ = self.ticks(4, prs)
+        self.assertNotIn("6", record["held"])
+        self.assertEqual([(d["pr"], d["action"]) for d in record["decisions"]],
+                         [(5, "SKIP"), (6, "MERGE")])
+
+    def test_the_tick_leaves_out_one_aboard_a_train_that_merges(self):
+        self.ticks(0)
+        self.ticks(2)
+        with mock.patch.object(m, "boarded_numbers", lambda last: {5}):
+            record, _ = self.ticks(40)
+            self.assertEqual(record["stalled"]["pr"], 5)
+            with mock.patch.object(m, "TRAIN_MERGE", True):
+                record, _ = self.ticks(41)
+                self.assertNotIn("stalled", record)
+
+    def test_one_that_boards_a_train_is_no_stall(self):
+        entry = {"5": {"head": self.head, "count": 2, "refused": RULED,
+                       "since": "2026-10-07T12:00:00Z"}}
+        when = m.parse_time("2026-10-07T13:00:00Z")
+        self.assertEqual(m.ruled_stall(entry, [self.item()], when)["minutes"],
+                         60)
+        self.assertIsNone(m.ruled_stall(entry, [self.item()], when, {5}))
+
+    def test_a_dry_run_keeps_and_says_nothing(self):
+        for minutes in (0, 2, 40):
+            self.tick([self.item()], minutes=minutes)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.state, m.RULED_FILE)))
 
 
 class StallAlert(Decide):
