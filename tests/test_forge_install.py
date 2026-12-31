@@ -771,6 +771,21 @@ class Tidy(Install):
         except OSError:
             return False
 
+    def seen(self):
+        """What /proc says of the child: it was once still there after it
+        had been killed, and nobody could say why (agent-forge #1079)."""
+        with open(os.path.join(self.r.dir, "pid")) as handle:
+            pid = handle.read().strip()
+        said = []
+        for name in ("stat", "cmdline", "wchan"):
+            try:
+                with open("/proc/%s/%s" % (pid, name)) as handle:
+                    said.append("%s: %s" % (
+                        name, handle.read().replace("\0", " ").strip()))
+            except OSError as err:
+                said.append("%s: %s" % (name, err))
+        return "; ".join(said)
+
     def test_one_that_takes_too_long_is_stopped_with_all_it_started(self):
         with self.stand_in("rm %(dir)s/pid.tmp; exit"):
             with open(os.path.join(self.r.dir, "pid.tmp"), "w"):
@@ -789,7 +804,7 @@ class Tidy(Install):
         until = time.monotonic() + 10
         while self.lives() and time.monotonic() < until:
             time.sleep(0.05)
-        self.assertFalse(self.lives())
+        self.assertFalse(self.lives(), self.seen())
 
 
 class Holders(unittest.TestCase):
