@@ -1004,9 +1004,12 @@ def supervise(settings, command, env, sink, clock=now_utc, sleep=time.sleep):
     stop_at = next_stop(settings, clock())
     room = settings["max_log_mb"] * 1000000
     try:
+        # In a session of its own, so that a script's `kill 0` ends the
+        # script and what it started, not this program.
         child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT)
+                                 stderr=subprocess.STDOUT,
+                                 start_new_session=True)
     except OSError as err:
         sink(("%s: %s: %s\n" % (PROG, command[0], err)).encode(
             "utf-8", "replace"))
@@ -1127,7 +1130,13 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
         return code
     except Stopped:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        note("cancelled" if started else "cancelled before it started")
+        # forge-queue leaves this file before it stops a job.
+        by_queue = os.path.exists(os.path.join(job, "cancel"))
+        text = "cancelled" if by_queue else \
+            "ended by a signal from outside the job; nobody cancelled it"
+        note(text if started else text + " (before it started)")
+        if not by_queue:
+            out("%s: %s" % (PROG, text))
         return 128 + signal.SIGTERM
     finally:
         if started:

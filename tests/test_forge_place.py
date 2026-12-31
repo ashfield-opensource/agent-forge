@@ -26,6 +26,7 @@ fp = load_tool("forge-place")
 EXAMPLES = ROOT / "examples" / "forge-place"
 TICKET = "build-20261231T081500Z-3fa2"
 OLDER = "build-20261231T071500Z-0001"
+OUTSIDE = "ended by a signal from outside the job; nobody cancelled it"
 ONE, TWO = "a" * 64, "b" * 64
 
 FAKE_DOCKER = """#!/bin/sh
@@ -976,22 +977,71 @@ class Run(Place):
                          "forge-place: the log is full at 1 MB; what comes "
                          "after this is dropped")
 
-    def test_a_cancelled_job_ends_what_it_started(self):
-        self.running((ONE, "mine"))
+    def start(self, script):
+        """`script` as a job of its own process, in its own group."""
         self.save(pause="none")  # It goes by the real clock.
         child = subprocess.Popen(
             [sys.executable, "-I", str(ROOT / "bin" / "forge-place"),
-             "--settings", self.path, "run", "--", "sh", "-c",
-             "echo $$; exec sleep 60"], env=self.environ,
-            stdout=subprocess.PIPE, text=True)
+             "--settings", self.path, "run", "--", "sh", "-c", script],
+            env=self.environ, stdout=subprocess.PIPE, text=True,
+            start_new_session=True)
         self.addCleanup(child.stdout.close)
+        return child
+
+    def cancel_mark(self):
+        """What forge-queue leaves before it stops a job."""
+        with open(os.path.join(self.state, "queue", "build", TICKET,
+                               "cancel"), "w", encoding="utf-8"):
+            pass
+
+    def test_a_cancelled_job_ends_what_it_started(self):
+        self.running((ONE, "mine"))
+        child = self.start("echo $$; exec sleep 60")
         pid = int(child.stdout.readline())
+        self.cancel_mark()
         child.send_signal(signal.SIGTERM)
         self.assertEqual(child.wait(timeout=20), 143)
         self.assertFalse(lives(pid))
         self.assertEqual(self.note()["text"], "cancelled")
+        self.assertEqual(child.stdout.read(), "")
         self.assertEqual(self.docker_calls()[-1],
                          "rm --force --volumes " + ONE)
+
+    def test_a_signal_from_outside_is_not_called_a_cancel(self):
+        self.running((ONE, "mine"))
+        child = self.start("echo $$; exec sleep 60")
+        pid = int(child.stdout.readline())
+        child.send_signal(signal.SIGTERM)
+        self.assertEqual(child.wait(timeout=20), 143)
+        self.assertFalse(lives(pid))
+        self.assertEqual(self.note()["text"], OUTSIDE)
+        self.assertEqual(child.stdout.read(),
+                         "forge-place: %s\n" % OUTSIDE)
+        self.assertEqual(self.docker_calls()[-1],
+                         "rm --force --volumes " + ONE)
+
+    def test_a_job_ended_while_it_waits_says_so(self):
+        def ended(_seconds):
+            raise fp.Stopped()
+        before = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, before)
+        self.now = at("03:00")
+        self.assertTrue(fp.paused(self.load(), self.now))
+        for text, mark in ((OUTSIDE, lambda: None),
+                           ("cancelled", self.cancel_mark)):
+            with self.subTest(text=text), \
+                    mock.patch.object(self, "sleep", ended):
+                mark()
+                self.assertEqual(self.go("true"), 143)
+                self.assertEqual(self.note()["text"],
+                                 text + " (before it started)")
+
+    def test_a_scripts_kill_0_ends_only_the_script(self):
+        child = self.start("kill 0; sleep 60")
+        self.assertEqual(child.wait(timeout=20), 143)
+        # The job ended by itself: forge-place went on to its end.
+        self.assertEqual(self.note()["text"], "")
+        self.assertEqual(child.stdout.read(), "")
 
     def test_two_jobs_of_one_agent_get_two_places_and_two_folders(self):
         got = self.load()

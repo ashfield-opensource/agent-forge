@@ -95,6 +95,12 @@ ended too, and every container with its label is removed. One without
 the label runs on, and takes processors from the other places, until the
 pause ends it.
 
+**End processes by their id, never by name.** All jobs run as the same
+user, and the whole command of a job stands in the command line of its
+`forge-place`. So `pkill -f WORD` in one job also ends every other job
+with that word in its command. Such a job exits with 143, and its note
+says `ended by a signal from outside the job; nobody cancelled it`.
+
 **Git in a job.** The checkout is a worktree of the machine's clone, so
 its settings are shared: a plain `git config` in a job reaches the other
 jobs, until the next submission clears it away. Use `git -c`, or a
