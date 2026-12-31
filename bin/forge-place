@@ -14,6 +14,7 @@ On the build machine, none of them typed by an agent:
     forge-place gate --agent NAME     an ssh key's forced command
     forge-place run -- COMMAND...     what a job runs in its place
     forge-place close                 a timer's, at the pause's second time
+    forge-place clear [--free GB]     a timer's, every few minutes
     forge-place check                 whether the settings hold together
 
 It stands in front of `forge-queue`, which keeps the queue, the logs and
@@ -45,6 +46,10 @@ A command that starts a container gives it the first two:
 `docker run --cpuset-cpus "$FORGE_PLACE_CPUS" --label "$FORGE_PLACE_LABEL"`.
 When the command ends, or is ended, so does everything it started, and
 every container with its label.
+
+**clear** makes the same room on the disk while no job starts. Without it
+a disk that running jobs fill, or one nobody submits to any more, isn't
+looked at. It fails when it can't make the room.
 
 With `job_memory_gb` the command runs in a systemd scope of its own that
 may take no more memory than that; if it does, all of it is ended and
@@ -1025,14 +1030,19 @@ def time_text(seconds):
 def kept_folder(settings, agent):
     """(lock, folder): the first of `agent`'s kept folders that no job
     is using, made when there is none."""
-    base = os.path.join(settings["state_dir"], "kept", agent)
-    for n in range(len(settings["cpus"])):
-        held = lock(os.path.join(base, "%d.lock" % n), wait=False)
-        if held is not None:
-            os.utime(held.fileno())
-            folder = os.path.join(base, str(n))
-            os.makedirs(folder, mode=0o700, exist_ok=True)
-            return held, folder
+    state = settings["state_dir"]
+    base = os.path.join(state, "kept", agent)
+    for last in (False, True):
+        for n in range(len(settings["cpus"])):
+            held = lock(os.path.join(base, "%d.lock" % n), wait=False)
+            if held is not None:
+                os.utime(held.fileno())
+                folder = os.path.join(base, str(n))
+                os.makedirs(folder, mode=0o700, exist_ok=True)
+                return held, folder
+        if not last:
+            # `clear` may be deleting the one that is free.
+            lock(os.path.join(state, "clear.lock")).close()
     raise Broken("every kept folder of %s is in use" % agent)
 
 
@@ -1073,6 +1083,27 @@ def clear_disk(settings, out, free=free_gb):
             if free(state) >= least:
                 return True
     return False
+
+
+def clear(path, gb, out, free=free_gb):
+    """Make the room a job's start would make, or `gb`, at any time."""
+    settings = load_settings(path)
+    if gb is not None:
+        need(gb >= 1, "--free takes a whole number above 0")
+        settings["min_free_gb"] = gb
+    state, least = settings["state_dir"], settings["min_free_gb"]
+    base = os.path.join(state, "kept")
+    if os.path.isdir(base):
+        # Another user's lock files would stand in the jobs' way.
+        if os.stat(base).st_uid != os.geteuid():
+            raise Refused("run this as the user the jobs run as")
+        enough = clear_disk(settings, out, free)
+    else:
+        enough = free(state) >= least
+    need(enough, "less than %d GB are free, and no kept folder is left to "
+         "delete that no job is using", least)
+    out("%s: %.0f GB free" % (PROG, free(state)))
+    return 0
 
 
 def take_place(settings, sleep=time.sleep):
@@ -1516,6 +1547,10 @@ def parse(argv):
     p.add_argument("limit", type=int, help="the bytes it may take")
     p.add_argument("ready", type=int, help="the descriptor to write to")
     sub.add_parser("close", help="end the containers during the pause")
+    p = sub.add_parser("clear", help="delete kept folders no job is using "
+                       "until there is room on the disk")
+    p.add_argument("--free", type=count, metavar="GB", help="how much is to "
+                   "be free (default: min_free_gb in the settings)")
     p = sub.add_parser("check", help="whether the settings hold together")
     p.add_argument("--keys", metavar="FILE", help="the key lines too, "
                    "against the agents in the queue's configuration")
@@ -1559,6 +1594,8 @@ def main(argv=None):
             return inside(args.limit, args.ready, args.command)
         if args.cmd == "close":
             return close(args.settings, say)
+        if args.cmd == "clear":
+            return clear(args.settings, args.free, say)
         if args.cmd == "check":
             settings = load_settings(args.settings)
             if args.keys is not None:

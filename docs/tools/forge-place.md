@@ -45,11 +45,12 @@ On the build machine, none of it typed by an agent:
     forge-place [--settings FILE] gate --agent NAME
     forge-place [--settings FILE] run -- COMMAND...
     forge-place [--settings FILE] close
+    forge-place [--settings FILE] clear [--free GB]
     forge-place [--settings FILE] check [--keys FILE]
 
 `gate` is an ssh key's forced command, `run` is what a job runs in its
-place, `close` is for a timer, and `check` says whether the settings
-hold together.
+place, `close` and `clear` are for timers, and `check` says whether the
+settings hold together.
 
 ## Options
 
@@ -67,6 +68,7 @@ hold together.
 | `--tail N` | `wait`, `log` | 40; all | How much of the log to show, in lines. |
 | `--done` | `list` | off | Add the jobs that ended in the last day. |
 | `--agent NAME` | `gate` | required | Whose key it is. |
+| `--free GB` | `clear` | `min_free_gb` | How much disk is to be free. |
 | `--keys FILE` | `check` | off | Compare the key lines in this file with the queue's agents. |
 
 ## What a job gets
@@ -132,7 +134,8 @@ which is `refs/forge-place/heads/main` in a job.
 **Kept folders.** A second job of the same agent at the same time gets a
 second folder. When less than `min_free_gb` are free on the disk that
 holds `state_dir`, the kept folders that no job is using are deleted
-before a job starts, the longest unused first. A folder an earlier job
+before a job starts, and whenever `forge-place clear` runs on the
+machine, the longest unused first. A folder an earlier job
 filled may therefore be empty, and a file a container made as root can't
 be deleted: run containers as the user (`--user "$(id -u):$(id -g)"`).
 
@@ -201,7 +204,7 @@ Three files, all of them root's, as in
 | `repos` | The repositories, by name: `url`, and `key`, a private key with read-only access, if one is needed. The server's host key must be in `/etc/ssh/ssh_known_hosts`. |
 | `cpus` | Each place's processors; as many places as there are entries. No two may share one. |
 | `limit_minutes` | How long a command may run. |
-| `min_free_gb` | How much disk must be free before a job starts. |
+| `min_free_gb` | How much disk must be free before a job starts, and how much `clear` makes free. |
 | `job_memory_gb` | Optional: the most memory one job may take, in GB of 1024³ bytes. Without it nothing is limited. |
 | `max_log_mb`, `max_request_kb` | The largest log and request. What a job prints after its log is full is dropped, and the log says so. |
 | `max_waiting` | How many jobs one agent may have waiting. |
@@ -232,6 +235,29 @@ without the timer one that was left behind earlier would go on when no
 job is running. With `job_memory_gb` it also ends the command of a job
 whose `forge-place` was killed. `close` refuses at any time outside
 `stop` to `open`.
+
+**A timer every few minutes** runs `forge-place clear` as that user. It
+deletes kept folders by the same rule as a job's start: never one a job
+is using, the longest unused first, until `min_free_gb` are free.
+Without this timer nothing looks at the disk while running jobs fill it,
+or when nobody submits any more. When the room can't be made, it exits
+with 3, so its unit fails: have somebody told of that. It ends no job.
+
+    # forge-place-clear.service
+    [Service]
+    Type=oneshot
+    ExecStart=/usr/local/bin/forge-place clear
+
+    # forge-place-clear.timer
+    [Timer]
+    OnBootSec=5min
+    OnUnitInactiveSec=5min
+
+    [Install]
+    WantedBy=timers.target
+
+By hand, `forge-place clear --free 600` goes on until 600 GB are free,
+whatever `min_free_gb` says.
 
 **Every agent stands in two places:** its key line, and `agents` in the
 queue's configuration, spelled the same. With only the first, its key

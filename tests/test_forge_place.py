@@ -160,6 +160,18 @@ class Place(unittest.TestCase):
         return [l.partition(" ")[2] for l in self.text(
             "docker.log").splitlines()]
 
+    def folder(self, agent, n, used):
+        base = os.path.join(self.state, "kept", agent)
+        os.makedirs(os.path.join(base, str(n), "deep"))
+        with open(os.path.join(base, str(n), "deep", "f"), "w"):
+            pass
+        os.chmod(os.path.join(base, str(n), "deep"), 0o500)
+        path = os.path.join(base, "%d.lock" % n)
+        with open(path, "w"):
+            pass
+        os.utime(path, (used, used))
+        return os.path.join(base, str(n))
+
 
 class Settings(Place):
 
@@ -1135,18 +1147,6 @@ class Run(Place):
             held.close()
         self.assertEqual(fp.kept_folder(got, "One")[1], one[1])
 
-    def folder(self, agent, n, used):
-        base = os.path.join(self.state, "kept", agent)
-        os.makedirs(os.path.join(base, str(n), "deep"))
-        with open(os.path.join(base, str(n), "deep", "f"), "w"):
-            pass
-        os.chmod(os.path.join(base, str(n), "deep"), 0o500)
-        path = os.path.join(base, "%d.lock" % n)
-        with open(path, "w"):
-            pass
-        os.utime(path, (used, used))
-        return os.path.join(base, str(n))
-
     def test_the_longest_unused_folder_goes_first_and_one_in_use_never(self):
         got = self.load()
         busy, old, new = (self.folder(*one) for one in (
@@ -1595,6 +1595,102 @@ class Close(Place):
         with self.assertRaisesRegex(fp.Broken, "keep_containers"):
             self.close("04:00")
         self.assertEqual(self.docker_calls(), [])
+
+
+class Clear(Place):
+    """`forge-place clear`, which no job runs."""
+
+    def clear(self, *room, gb=None):
+        room = iter(room)
+        return fp.clear(self.path, gb, self.lines.append,
+                        lambda path: next(room))
+
+    def test_it_makes_the_room_a_start_would(self):
+        busy, old, new = (self.folder(*one) for one in (
+            ("One", 0, 1), ("Two", 0, 2), ("One", 1, 3)))
+        in_use = fp.lock(busy + ".lock")
+        self.addCleanup(in_use.close)
+        self.assertEqual(self.clear(0.5, 1.5, 1.5), 0)
+        self.assertEqual([os.path.exists(p) for p in (busy, old, new)],
+                         [True, False, True])
+        self.assertEqual(self.lines, [
+            "forge-place: deleted the kept folder Two/0 to make room",
+            "forge-place: 2 GB free"])
+
+    def test_with_enough_free_nothing_goes(self):
+        kept = self.folder("One", 0, 1)
+        self.assertEqual(self.clear(1, 1), 0)
+        self.assertTrue(os.path.exists(kept))
+
+    def test_by_hand_it_goes_beyond_the_setting(self):
+        old, new = self.folder("One", 0, 1), self.folder("Two", 0, 2)
+        self.assertEqual(self.clear(5, 9, 9, gb=8), 0)
+        self.assertEqual([os.path.exists(p) for p in (old, new)],
+                         [False, True])
+        with self.assertRaisesRegex(fp.Broken, "above 0"):
+            self.clear(gb=0)
+        self.assertTrue(os.path.exists(new))
+
+    def test_it_fails_when_the_room_cannot_be_made(self):
+        busy = self.folder("One", 0, 1)
+        in_use = fp.lock(busy + ".lock")
+        self.addCleanup(in_use.close)
+        with self.assertRaisesRegex(fp.Broken, "less than 1 GB are free"):
+            self.clear(0.5)
+        self.assertTrue(os.path.exists(busy))
+
+    def test_before_the_first_job_there_is_nothing_to_delete(self):
+        self.assertEqual(self.clear(2, 2), 0)
+        with self.assertRaisesRegex(fp.Broken, "less than 1 GB"):
+            self.clear(0.5)
+        self.assertFalse(os.path.exists(os.path.join(self.state,
+                                                     "clear.lock")))
+
+    def test_another_user_is_refused_before_a_lock_is_made(self):
+        kept = self.folder("One", 0, 1)
+        with mock.patch.object(fp.os, "geteuid",
+                               lambda: os.getuid() + 1):
+            with self.assertRaisesRegex(fp.Refused, "the user the jobs"):
+                self.clear(0)
+        self.assertTrue(os.path.exists(kept))
+        self.assertFalse(os.path.exists(os.path.join(self.state,
+                                                     "clear.lock")))
+
+    def test_a_job_waits_for_a_folder_that_is_being_deleted(self):
+        got = self.load()
+        clearing = fp.lock(os.path.join(self.state, "clear.lock"))
+        used = fp.kept_folder(got, "One")[0]
+        self.addCleanup(used.close)
+        going = fp.lock(os.path.join(self.state, "kept", "One", "1.lock"))
+
+        def done():
+            going.close()
+            clearing.close()
+        timer = threading.Timer(0.5, done)
+        timer.start()
+        self.addCleanup(timer.join)
+        held, folder = fp.kept_folder(got, "One")
+        self.addCleanup(held.close)
+        self.assertTrue(folder.endswith("One/1"))
+        with self.assertRaisesRegex(fp.Broken, "every kept folder"):
+            fp.kept_folder(got, "One")
+
+    def test_the_command_itself(self):
+        kept = self.folder("One", 0, 1)
+
+        def run(*args):
+            return subprocess.run(
+                [str(ROOT / "bin" / "forge-place"), "--settings", self.path,
+                 "clear", *args], stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True)
+        got = run("--free", "999999")
+        self.assertEqual(got.returncode, fp.BROKEN)
+        self.assertIn("less than 999999 GB are free", got.stderr)
+        self.assertFalse(os.path.exists(kept))
+
+    def test_no_key_reaches_it(self):
+        for asked in ("clear", "clear --free 5"):
+            self.assertIsNone(fp.REQUEST_RE.fullmatch(asked))
 
 
 class Client(unittest.TestCase):
