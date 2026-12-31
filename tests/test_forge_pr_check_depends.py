@@ -467,6 +467,54 @@ class RealRuns(StateCase):
             "success", "green on build.example.org: 2 of 3 steps (list: "
             "docs/new (in docs); base: always)"))
 
+    def test_a_step_that_moves_a_directory_reads_what_is_in_it(self):
+        # agent-forge #1024, from the run to the pull request's steps.
+        with mock.patch.object(pc, "STEPS", self.steps + [
+                ("move", ["sh", "-c", "mv docs moved; cat moved/x; "
+                          "mv moved docs"], None)]):
+            self.assertEqual(self.run_main(), 0)
+            (_, record), = trace.load_records(self.state_dir)
+            self.assertIn("docs/x", record["reads"]["move"])
+            self.assertNotIn("docs/x", record["reads"]["show"])
+            ran, skipped = trace.select(
+                ["show", "move"], (), record, {"docs/x"}, set())
+            self.assertEqual((ran, skipped),
+                             ({"move": "docs/x"}, ["show"]))
+
+    def test_and_in_a_pull_requests_own_record(self):
+        tree = git("rev-parse", self.main + "^{tree}", cwd=self.seed)
+        record = os.path.join(self._tmp.name, "trace")
+
+        def run():
+            with open(record, "w") as handle:
+                handle.write("x /bin/sh\nm %s/docs\n" % self.repo)
+            with mock.patch.object(pc, "NO_BASE", frozenset(["move"])), \
+                    mock.patch.object(pc, "STEPS", [
+                        ("move", ["sh", "-c", "x"], None)]):
+                return pc.record_run(
+                    self.state_dir, self.repo, self.main, self.main, tree,
+                    {"move": record}, dict(os.environ), ("preload", None),
+                    T0, None, None, "PR #7", self.lines.append)
+        with open(run()) as handle:
+            self.assertEqual(json.load(handle)["reads"],
+                             {"move": ["docs", "docs/x"]})
+        with mock.patch.object(pc.trace, "tracked",
+                               side_effect=ValueError("git ls-tree: no")):
+            self.assertIsNone(run())
+        self.assertIn("DEPENDS-UNUSABLE PR #7 %s: git ls-tree: no; nothing "
+                      "recorded" % self.main[:10], self.logged())
+
+    def test_no_list_of_the_files_makes_the_record_unusable(self):
+        with mock.patch.object(pc, "STEPS", self.steps + [
+                ("move", ["sh", "-c", "mv docs moved; mv moved docs"],
+                 None)]), mock.patch.object(
+                     pc.trace, "tracked", side_effect=ValueError(
+                         "git ls-tree: bad object")):
+            self.assertEqual(self.run_main(), 0)
+        self.assertEqual(trace.load_records(self.state_dir), [])
+        self.assertIn("DEPENDS-UNUSABLE main %s: git ls-tree: bad object; "
+                      "nothing recorded" % self.main[:10], self.logged())
+
     def test_a_red_default_branch_run_records_nothing(self):
         with mock.patch.object(pc, "STEPS", self.steps
                                + [("broken", ["false"], None)]):

@@ -1096,6 +1096,7 @@ import argparse
 import contextlib
 import datetime
 import fnmatch
+import functools
 import glob as globs
 import gzip
 import hashlib
@@ -12187,6 +12188,12 @@ def trace_wrapper(state_dir, slot, tracer, files):
     return wrap
 
 
+def tracked_once(wt, tree):
+    """trace.tracked, asked once for all the steps of a run."""
+    return functools.lru_cache(None)(lambda: trace.tracked(
+        wt, tree or "HEAD"))
+
+
 def record_depends(state_dir, wt, sha, tree, files, env, tracer, when,
                    out=print):
     """Writes the dependency record of a green traced run, or says why
@@ -12199,6 +12206,7 @@ def record_depends(state_dir, wt, sha, tree, files, env, tracer, when,
               and os.path.abspath(env[v]).startswith(
                   os.path.abspath(wt) + os.sep)]
     reads, dirs, writes, implausible = {}, {}, {}, []
+    files_of, unknown = tracked_once(wt, tree), None
     for name, path in files.items():
         entries = trace.read_strace(path, wt) if kind == "strace" \
             else trace.read_preload(path)
@@ -12210,7 +12218,11 @@ def record_depends(state_dir, wt, sha, tree, files, env, tracer, when,
                                env.get("PATH")):
             implausible.append(name)
             continue
-        reads[name] = trace.relative(entries, wt, inside)
+        try:
+            reads[name] = trace.read(entries, wt, inside, files_of)
+        except ValueError as err:
+            unknown = err
+            continue
         dirs[name] = trace.directories(reads[name], wt)
         writes[name] = trace.written(entries, wt, inside)
     if implausible:
@@ -12219,6 +12231,10 @@ def record_depends(state_dir, wt, sha, tree, files, env, tracer, when,
             % (MAIN, sha[:10], ", ".join(implausible)), when, out)
         return None
     if not tree:
+        return None
+    if unknown:
+        log(state_dir, "DEPENDS-UNUSABLE %s %s: %s; nothing recorded"
+            % (MAIN, sha[:10], unknown), when, out)
         return None
     path = trace.write_record(state_dir, tree, sha, steps_digest(),
                               iso(when), kind, reads, dirs, writes=writes)
@@ -12256,6 +12272,7 @@ def record_run(state_dir, wt, sha, checked, tree, files, env, tracer, when,
               and os.path.abspath(env[v]).startswith(
                   os.path.abspath(wt) + os.sep)]
     reads, dirs, writes, sources, implausible = {}, {}, {}, {}, []
+    files_of, unknown = tracked_once(wt, tree), None
     for step, path in files.items():
         entries = None
         if step in NO_BASE or every_step:
@@ -12271,7 +12288,11 @@ def record_run(state_dir, wt, sha, checked, tree, files, env, tracer, when,
                                env.get("PATH")):
             implausible.append(step)
             continue
-        reads[step] = trace.relative(entries, wt, inside)
+        try:
+            reads[step] = trace.read(entries, wt, inside, files_of)
+        except ValueError as err:
+            unknown = err
+            continue
         dirs[step] = trace.directories(reads[step], wt)
         writes[step] = trace.written(entries, wt, inside)
         sources[step] = "run"
@@ -12279,6 +12300,10 @@ def record_run(state_dir, wt, sha, checked, tree, files, env, tracer, when,
         log(state_dir, "DEPENDS-UNUSABLE %s %s: %s recorded nothing, not "
             "even its own program; nothing recorded"
             % (name, sha[:10], ", ".join(sorted(implausible))), when, out)
+        return None
+    if tree and unknown:
+        log(state_dir, "DEPENDS-UNUSABLE %s %s: %s; nothing recorded"
+            % (name, sha[:10], unknown), when, out)
         return None
     skipped = (selection or {}).get("skipped", ())
     for step in skipped:

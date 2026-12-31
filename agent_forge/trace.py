@@ -16,8 +16,9 @@ Two tracers:
 
 The lines a tracer writes are (kind, absolute path): "x" for a
 program executed, "w" for a file opened to be written or created, "c"
-for a path a directory, link or rename created, "o" for anything else,
-such as the path a rename or a hard link starts from.
+for a path a directory, link or rename created, "m" for a path a rename
+starts from, "o" for anything else, such as the path a hard link starts
+from.
 A step reads every path but those only created ("c"); it writes, its
 *write set* (docs/designs/0018), those opened to write and those
 created.
@@ -37,7 +38,7 @@ from agent_forge.proc import sh
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SOURCE = os.path.join(ROOT, "lib", "forge-trace.c")
 # The kinds of line a step read, and those it wrote.
-READ_KINDS = ("x", "o", "w")
+READ_KINDS = ("x", "o", "w", "m")
 WRITE_KINDS = ("w", "c")
 # The variable the library reads its record's path from.
 TRACE_VAR = "FORGE_TRACE_FILE"
@@ -118,7 +119,7 @@ def read_preload(path):
         with open(path, errors="replace") as handle:
             for line in handle:
                 line = line.rstrip("\n")
-                if len(line) > 2 and line[0] in "xowc" and line[1] == " ":
+                if len(line) > 2 and line[0] in "xowcm" and line[1] == " ":
                     found.append((line[0], line[2:]))
     except OSError:
         pass
@@ -140,6 +141,7 @@ STRACE_CREAT = ("creat",)
 STRACE_WRITE_FLAGS = re.compile(r"\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND)\b")
 # Calls that create their (first) path, and those that create their last.
 STRACE_MKDIR = ("mkdir", "mkdirat")
+STRACE_RENAME = ("rename", "renameat", "renameat2")
 STRACE_TO = ("rename", "renameat", "renameat2", "link", "linkat", "symlink",
              "symlinkat")
 # A call's result: "= 0" when it succeeded.
@@ -151,9 +153,9 @@ def read_strace(path, cwd):
     working directory is taken as relative to `cwd`, since strace
     doesn't follow chdir: an approximation of the optional tracer.
 
-    Each call's first path is read ("o"), or written ("w") for an open
-    that may write; a directory, link or rename that succeeded also
-    gives the path it created ("c")."""
+    Each call's first path is read ("o", or "m" for a rename), or
+    written ("w") for an open that may write; a directory, link or
+    rename that succeeded also gives the path it created ("c")."""
     found = []
 
     def absolute(base, name):
@@ -176,7 +178,8 @@ def read_strace(path, cwd):
                 kind = "x" if call in STRACE_EXEC else \
                     "w" if call in STRACE_CREAT or (
                         call in STRACE_OPEN
-                        and STRACE_WRITE_FLAGS.search(args)) else "o"
+                        and STRACE_WRITE_FLAGS.search(args)) else \
+                    "m" if call in STRACE_RENAME else "o"
                 found.append((kind, name))
                 if not STRACE_OK.search(line):
                     continue
@@ -226,6 +229,35 @@ def relative(entries, wt, exclude=(), kinds=READ_KINDS):
                 if not any(rel == s or rel.startswith(s + os.sep)
                            for s in skip):
                     found.add(rel)
+                break
+    return sorted(found)
+
+
+def tracked(wt, tree, run=sh):
+    """The paths of all files in `tree`. ValueError when git can't say."""
+    got = run(["git", "-C", wt, "ls-tree", "-r", "-z", "--name-only", tree])
+    if got.returncode != 0:
+        raise ValueError("git ls-tree: %s" % (got.stderr or "").strip()[-200:])
+    return [path for path in got.stdout.split("\0") if path]
+
+
+def read(entries, wt, exclude, files):
+    """The sorted paths a step read, as `relative` gives them, and with a
+    directory it renamed every tracked file that was below it: what it
+    reads at the new place is their content (agent-forge #1024).
+    `files()` gives the tracked files; it is asked only when something
+    inside the worktree was renamed."""
+    paths = relative(entries, wt, exclude)
+    moved = set(relative(entries, wt, exclude, ("m",)))
+    if not moved:
+        return paths
+    found = set(paths)
+    for path in files():
+        above = path
+        while "/" in above:
+            above = above.rpartition("/")[0]
+            if above in moved:
+                found.add(path)
                 break
     return sorted(found)
 

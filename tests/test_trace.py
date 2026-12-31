@@ -207,6 +207,24 @@ class Library(unittest.TestCase):
             trace.written(entries, self.wt, [".record"]),
             ["a", "d", "docs/b", "docs/c", "docs/e", "f"])
 
+    def test_a_renamed_directory_has_all_its_tracked_files_read(self):
+        # agent-forge #1024: a file read at its new place is in the
+        # record by that place alone.
+        os.makedirs(os.path.join(self.wt, "docs", "deep"))
+        for name in ("docs/one", "docs/deep/two"):
+            with open(os.path.join(self.wt, name), "w"):
+                pass
+        for script in ("mv docs moved; cat moved/one; mv moved docs",
+                       "%s -c 'import os; os.rename(\"docs\", \"moved\"); "
+                       "os.rename(\"moved\", \"docs\")'" % sys.executable):
+            entries, paths = self.traced(script)
+            self.assertNotIn("docs/one", paths)
+            found = trace.read(entries, self.wt, [".record"], lambda: [
+                "A", "docs/one", "docs/deep/two", "docsx/three", "src/docs/x"])
+            self.assertEqual(set(found) - set(paths),
+                             {"docs/one", "docs/deep/two"})
+            os.unlink(self.record)
+
     def test_mv_and_ln(self):
         _, paths = self.traced("mv A moved; ln B hard")
         self.assertIn("A", paths)
@@ -355,8 +373,8 @@ class Strace(unittest.TestCase):
         self.assertEqual(trace.read_strace(handle.name, "/wt"), [
             ("w", "/wt/out"), ("o", "/wt/in"), ("w", "/wt/made"),
             ("o", "/wt/gen"), ("c", "/wt/gen"), ("o", "/wt/docs"),
-            ("o", "/wt/gen/tmp"), ("c", "/wt/gen/moved"),
-            ("o", "/wt/A"), ("c", "/wt/link"), ("o", "/wt/x")])
+            ("m", "/wt/gen/tmp"), ("c", "/wt/gen/moved"),
+            ("o", "/wt/A"), ("c", "/wt/link"), ("m", "/wt/x")])
 
     def test_the_prefix(self):
         prefix = trace.strace_prefix("/rec")
@@ -367,6 +385,20 @@ class Strace(unittest.TestCase):
 
 
 class Paths(unittest.TestCase):
+
+    def test_the_tracked_files_are_asked_for_only_after_a_rename(self):
+        def never():
+            self.fail("asked")
+        for entries in ([("o", "/wt/docs"), ("c", "/wt/new")],
+                        [("m", "/tmp/x"), ("o", "/wt/docs")],
+                        [("m", "/wt/target/x"), ("o", "/wt/docs")]):
+            self.assertEqual(trace.read(entries, "/wt", ["target"], never),
+                             ["docs"])
+
+    def test_a_tree_git_cant_list_is_an_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, "git ls-tree: "):
+                trace.tracked(folder, "HEAD")
 
     def test_inside_the_worktree_less_git_and_caches(self):
         entries = [("o", "/wt/src/a.rs"), ("o", "/wt/./b"), ("o", "/wt"),

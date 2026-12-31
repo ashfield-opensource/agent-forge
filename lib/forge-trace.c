@@ -8,12 +8,12 @@
  * many processes and threads never interleave. The kind is "x" for a
  * program executed (or about to be), "w" for a file opened to be
  * written or created, "c" for a path a directory, link or rename
- * created, and "o" for anything else, such as the path a rename or a
- * hard link starts from. A path is recorded whether or not the call
- * succeeds: a file looked for and not found can change what a step does
- * once it appears. A "c" path is recorded only when the call succeeds,
- * since `mkdir -p` asks for every directory that is already there
- * (docs/designs/0018).
+ * created, "m" for a path a rename starts from, and "o" for anything
+ * else, such as the path a hard link starts from. A path is recorded
+ * whether or not the call succeeds: a file looked for and not found can
+ * change what a step does once it appears. A "c" path is recorded only
+ * when the call succeeds, since `mkdir -p` asks for every directory that
+ * is already there (docs/designs/0018).
  *
  * Every process must keep the tracer. LD_PRELOAD and FORGE_TRACE_FILE
  * are inherited across fork and exec like any variable, and each exec*
@@ -662,18 +662,20 @@ int mkdirat(int dirfd, const char *path, mode_t mode)
 }
 
 /* What a rename or a hard link starts from is read, whether or not the
- * call succeeds: the new path has its content (agent-forge #1010). */
+ * call succeeds: the new path has its content (agent-forge #1010). A
+ * rename says so with a kind of its own, since it can move a whole
+ * directory (#1024). */
 int rename(const char *from, const char *to)
 {
     RESOLVE(rename);
-    record('o', AT_FDCWD, from);
+    record('m', AT_FDCWD, from);
     CREATED(real_rename(from, to), AT_FDCWD, to);
 }
 
 int renameat(int fromfd, const char *from, int tofd, const char *to)
 {
     RESOLVE(renameat);
-    record('o', fromfd, from);
+    record('m', fromfd, from);
     CREATED(real_renameat(fromfd, from, tofd, to), tofd, to);
 }
 
@@ -681,7 +683,7 @@ int renameat2(int fromfd, const char *from, int tofd, const char *to,
               unsigned int flags)
 {
     RESOLVE(renameat2);
-    record('o', fromfd, from);
+    record('m', fromfd, from);
     CREATED(real_renameat2(fromfd, from, tofd, to, flags), tofd, to);
 }
 
