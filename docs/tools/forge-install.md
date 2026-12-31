@@ -49,11 +49,13 @@ it every minute is cheap. To see what it would do, run it by hand with
 | --- | --- |
 | `FORGE_CRON_CHECKOUT` | The default for `--checkout`. |
 | `HOME` | The home directory `--bin` defaults under. |
+| `FORGE_QUIET_DIR` | The quiet directory, instead of `quiet.dir`. |
 
 ## Configuration
 
-It reads no key of `.agent-forge/config.json`. It reads one other file
-in the checkout: `.agent-forge/pin`
+Of `.agent-forge/config.json` it reads one key, `quiet.dir`, and only
+when it is about to [clear up](#clearing-up-in-the-checkout). It reads
+one other file in the checkout: `.agent-forge/pin`
 ([config.md, The pin](../config.md#the-pin)). Its first word must be a
 full 40-character commit SHA. Anything after it, such as the tag, is
 for readers. A checkout with no pin file means nothing is installed.
@@ -199,6 +201,39 @@ that links nothing into the installation is left alone. So a host set
 up as the README says can run a new tool by name from its first
 release.
 
+### Clearing up in the checkout
+
+The Merger's trial merges leave objects in the cron checkout that
+nothing refers to. Once there are too many of them as single files,
+git's automatic clean-up can't get rid of them, says so in
+`.git/gc.log`, and stops. So when its own work is done, or there is no
+pin, this tool runs `git gc` in the checkout if
+
+* there are more loose objects than `gc.auto` allows (6700, by git's own
+  estimate), or `.git/gc.log` exists,
+* it hasn't done so within a day,
+* no [quiet hold](forge-quiet.md) is live, and
+* git is 2.41 or newer; an older one would write more such files.
+
+It needs as much free disk as the checkout's packs take, and 2 GB to
+spare, since git writes the new pack before it deletes the old ones. With
+less it prints `TIDY-SKIPPED` and looks again in a day. Otherwise it
+prints `TIDIED`, or `TIDY-FAILED` with git's last word; the exit
+status stays that of the installation. A dry run, a run that finds
+another one busy, and one that fails or is refused don't clear up.
+
+`git gc` packs the objects and deletes only those that nothing has
+referred to for two weeks, as the automatic clean-up would. It runs at
+the lowest priority, for two hours at most, and after the installer's
+lock is let go, so an installation doesn't wait for it. A quiet hold
+taken while it runs doesn't stop it. To switch it off
+for a checkout, set git's own `gc.auto` to 0 there.
+
+What to expect, measured with git 2.43 on a checkout of 12 million
+objects (6.9 GB) with 30,000 loose ones: about two minutes and 2.5 GB of
+memory. Trial merges beside it took at most a tenth longer, and one
+fetch out of fourteen took 15 seconds instead of half a second.
+
 ## State and logs
 
 All beside the installation path `<install>`:
@@ -214,6 +249,9 @@ All beside the installation path `<install>`:
 | `<install>.d/<sha>.lock` | Held shared by each job running that release. |
 | `<install>.d/<sha>.retired` | When the release stopped being current. |
 | `<install>.new-link` | The symlink being renamed into place. |
+
+And in the checkout's `.git`: `forge-install-gc`, whose time says when it
+was last cleared up.
 
 It writes no log of its own: output goes to stdout and errors to
 stderr, so cron mails them or the crontab redirects them.

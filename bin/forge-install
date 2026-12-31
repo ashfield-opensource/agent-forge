@@ -66,6 +66,15 @@ installation has and it lacks gets a link of the same kind, said as
 first release. Nothing already there is replaced, and a directory that
 links nothing into the installation is left alone.
 
+**It also clears up in the checkout** (issue 962). The Merger's trial
+merges leave objects there that nothing refers to, and once there are too
+many as single files, git's own clean-up fails each time it is started.
+So after its own work this runs `git gc` there, at the lowest priority,
+when there are too many (`gc.auto`) or git has noted a failure: at most
+once in TIDY_EVERY_S, not during a quiet hold, and with its locks let go,
+so that no installation waits for it. It deletes what git's own clean-up
+would, unreferenced objects over two weeks old, and nothing else.
+
 Only one runs at a time for an installation (`<install>.installer.lock`):
 another that finds it held says `BUSY` and exits 0, so cron can run it
 every minute.
@@ -75,19 +84,22 @@ the jobs didn't drain in time (nothing changed); 2 refused.
 """
 
 import argparse
+import datetime
 import fcntl
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from agent_forge import config, locks  # noqa: E402
+from agent_forge import config, locks, quiet  # noqa: E402
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DEFAULT_URL = "https://github.com/ashfield-opensource/agent-forge.git"
@@ -112,6 +124,18 @@ VERSIONS_SUFFIX = ".d"
 # for its other locks (FORGE_CRON_LOCK_WAIT_S, 300 by default), has
 # taken that release's lock by then.
 RETIRE_AFTER_S = 600
+# Clearing up in the checkout: how often at most, and how long it may
+# take. Before 2.41 `git gc` writes objects nothing refers to out as
+# single files, which is what this is there to end.
+TIDY_EVERY_S = 24 * 3600
+TIDY_TIMEOUT_S = 2 * 3600
+# How long git has to remove its temporary files when it is stopped.
+TIDY_GRACE_S = 30
+# `git gc` writes the new pack before it deletes the old ones, so the
+# packs' size must be free, and this much beside it.
+TIDY_SPARE = 2 << 30
+TIDY_GIT = (2, 41)
+TIDY_MARKER = "forge-install-gc"
 
 
 # Lines a step had to say beside its result (MOVED), printed by main.
@@ -644,8 +668,133 @@ def link_new_tools(install, bin_dir, dry_run=False):
     return linked
 
 
+def loose_objects(folder):
+    """About how many objects are single files, as git itself guesses it:
+    from one of the 256 folders they are spread over."""
+    try:
+        names = os.listdir(os.path.join(folder, "objects", "17"))
+    except OSError:
+        return 0
+    return 256 * sum(1 for n in names if re.fullmatch("[0-9a-f]{38,62}", n))
+
+
+def packs_size(folder):
+    """The bytes the packs take."""
+    try:
+        with os.scandir(os.path.join(folder, "objects", "pack")) as found:
+            return sum(entry.stat().st_size for entry in found)
+    except OSError:
+        return 0
+
+
+def free_space(folder):
+    got = os.statvfs(folder)
+    return got.f_bavail * got.f_frsize
+
+
+def held(checkout, environ, now):
+    """Whether a quiet hold is live. A configuration that can't be read
+    counts as one: clearing up can wait."""
+    folder = environ.get("FORGE_QUIET_DIR")
+    if not folder:
+        try:
+            project = config.load(os.path.join(checkout, config.CONFIG_NAME))
+        except config.ConfigError:
+            return True
+        folder = project.section("quiet").get("dir")
+    return bool(folder) and bool(quiet.live(
+        os.path.expanduser(folder),
+        datetime.datetime.fromtimestamp(now, datetime.timezone.utc)))
+
+
+def tidy(checkout, environ, run=git, gc=None, now=time.time,
+         free=free_space):
+    """`git gc` in the checkout when git's own clean-up can't manage: the
+    line to print, or None when there was nothing to do."""
+    got = run(["-C", checkout, "rev-parse", "--path-format=absolute",
+               "--git-common-dir"])
+    if got.returncode != 0:
+        return None
+    folder = got.stdout.strip()
+    got = run(["-C", checkout, "config", "--type=int", "--default", "6700",
+               "gc.auto"])
+    most = int(got.stdout) if got.returncode == 0 else 0
+    loose = loose_objects(folder)
+    # gc.auto at 0 is git's way to say: never by itself.
+    if most <= 0 or not (loose > most or os.path.exists(
+            os.path.join(folder, "gc.log"))):
+        return None
+    marker = os.path.join(folder, TIDY_MARKER)
+    try:
+        if 0 <= now() - os.path.getmtime(marker) < TIDY_EVERY_S:
+            return None
+    except OSError:
+        pass
+    version = re.search(r"(\d+)\.(\d+)", run(["--version"]).stdout)
+    if not version or tuple(map(int, version.groups())) < TIDY_GIT:
+        return None
+    if held(checkout, environ, now()):
+        return None
+    # Before it starts, so that one that fails waits a day as well.
+    with open(marker, "w"):
+        pass
+    os.utime(marker, (now(), now()))
+    need, there = packs_size(folder) + TIDY_SPARE, free(folder)
+    if there < need:
+        return ("TIDY-SKIPPED: git gc in %s needs %.1f GB free, and %.1f are; "
+                "again in a day" % (checkout, need / 2**30, there / 2**30))
+    began = time.monotonic()
+    got = (gc or run_gc)(checkout)
+    if got.returncode != 0:
+        said = (got.stderr or got.stdout or "").strip().splitlines()
+        return "TIDY-FAILED: git gc in %s: %s; again in a day" % (
+            checkout, said[-1] if said else "exit %d" % got.returncode)
+    return "TIDIED: git gc in %s, %d s; it had about %d loose objects" % (
+        checkout, time.monotonic() - began, loose)
+
+
+def end_group(group, grace=TIDY_GRACE_S):
+    """End every process of the group: SIGTERM, and SIGKILL for what is
+    left after `grace` seconds."""
+    until = time.monotonic() + grace
+    try:
+        os.killpg(group, signal.SIGTERM)
+        while time.monotonic() < until:
+            time.sleep(0.1)
+            os.killpg(group, 0)
+        os.killpg(group, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def run_gc(checkout, timeout=TIDY_TIMEOUT_S, grace=TIDY_GRACE_S):
+    argv = ["nice", "-n", "19", "git", "-C", checkout, "-c",
+            "pack.threads=4", "gc", "--quiet"]
+    if shutil.which("ionice"):
+        argv = ["ionice", "-c3"] + argv
+    # In a session of its own: git gc's work is done by what it starts,
+    # and a timeout has to end that too.
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, start_new_session=True) as child:
+        try:
+            said, wrong = child.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Reaped meanwhile, or the group would seem to live on.
+            reaper = threading.Thread(target=child.wait)
+            reaper.start()
+            end_group(child.pid, grace)
+            reaper.join()
+            return subprocess.CompletedProcess(
+                argv, 124, "", "stopped after %d s" % timeout)
+        except BaseException:
+            end_group(child.pid, 0)
+            raise
+    return subprocess.CompletedProcess(argv, child.returncode, said, wrong)
+
+
 def main(argv=None, run=git, out=print, err=None, environ=None,
-         clock=time.monotonic, nap=time.sleep):
+         clock=time.monotonic, nap=time.sleep, gc=None):
     environ = os.environ if environ is None else environ
     err = err or (lambda line: print(line, file=sys.stderr))
     parser = argparse.ArgumentParser(
@@ -681,11 +830,21 @@ def main(argv=None, run=git, out=print, err=None, environ=None,
             "set")
         return 2
     install = os.path.abspath(os.path.expanduser(args.install)).rstrip("/")
+    checkout = os.path.abspath(os.path.expanduser(args.checkout))
+
+    def clear_up():
+        try:
+            line = None if args.dry_run else tidy(checkout, environ, run, gc)
+        except (OSError, ValueError) as why:
+            line = "TIDY-FAILED: %s: %s" % (checkout, why)
+        if line:
+            out(line)
     try:
-        pin = read_pin(os.path.expanduser(args.checkout))
+        pin = read_pin(checkout)
         if pin is None:
             out("NO-PIN: %s has no %s; nothing to install"
                 % (args.checkout, PIN_NAME))
+            clear_up()
             return 0
         do = install_versions if args.versions else install_pin
         # One installer at a time: cron may start the next run while this
@@ -713,6 +872,7 @@ def main(argv=None, run=git, out=print, err=None, environ=None,
                 out("LINKED%s: %s in %s" % (
                     " (dry run)" if args.dry_run else "",
                     ", ".join(linked), args.bin))
+        clear_up()
         return 0
     except Refused as why:
         err("forge-install: %s" % why)

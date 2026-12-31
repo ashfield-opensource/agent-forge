@@ -2523,7 +2523,7 @@ own.
 | `FORGE_UNATTRIBUTED_DOMAIN` | `forge-commit-identity` | `identity.unattributed_domain`. |
 | `FORGE_SESSION_START_TIMEOUT` | `forge-session-start` | Seconds before the brief gives up on GitHub. |
 | `FORGE_MEMORY_DIR`, `FORGE_MEMORY_GIT_DIR`, `FORGE_MEMORY_REMOTE`, `FORGE_MEMORY_SEED_DIR`, `FORGE_MEMORY_SSH_KEY`, `FORGE_MEMORY_HOST` | the memory tools | The `memory` section's keys, and the host's name ([memory-sync.md](memory-sync.md)). |
-| `FORGE_QUIET_DIR` | `forge-quiet`, `forge-untimed`, `forge-pr-check` | `quiet.dir`. |
+| `FORGE_QUIET_DIR` | `forge-quiet`, `forge-untimed`, `forge-pr-check`, `forge-install` | `quiet.dir`. |
 | `FORGE_FORBIDDEN_WORDS` | `tools/check-neutral` | This repository's own neutrality word list. |
 
 Tools set some for what they start, and nothing else should:

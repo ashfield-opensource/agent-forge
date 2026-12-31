@@ -1,10 +1,13 @@
 """Tests for bin/forge-install, with real git: an upstream standing in
 for agent-forge, a project checkout with a pin, and an installation."""
 import fcntl
+import hashlib
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -12,6 +15,7 @@ from agent_forge import locks
 from tests.helpers import Repo, load_tool
 
 tool = load_tool("forge-install")
+REAL_TIDY = tool.tidy
 
 
 class Install(unittest.TestCase):
@@ -563,6 +567,229 @@ class Versions(Install):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Tidy(Install):
+    """Clearing up in the checkout: with real git, but for its time."""
+
+    def setUp(self):
+        super().setUp()
+        self.r.git(self.r.dir, "init", "-q", "-b", "main", self.checkout)
+        self.r.git(self.checkout, "config", "gc.auto", "200")
+        self.now, self.ran, self.fails = 2e9, [], None
+        self.environ = {"FORGE_QUIET_DIR": os.path.join(self.r.dir, "quiet")}
+        self.git_said, self.free = {}, 1 << 40
+
+    def main(self, *argv, wait="0"):
+        self.out, self.err = [], []
+        with mock.patch.object(tool.time, "time", lambda: self.now), \
+                mock.patch.object(tool, "tidy", self.tidy):
+            return tool.main(
+                ["--checkout", self.checkout, "--install", self.install,
+                 "--url", self.url, "--wait", wait] + list(argv), self.said,
+                self.out.append, self.err.append, self.environ,
+                nap=self.naps.append, gc=self.gc)
+
+    def tidy(self, *args):
+        return REAL_TIDY(*args, now=lambda: self.now,
+                         free=lambda folder: self.free)
+
+    def said(self, args, cwd=None):
+        if args[0] in self.git_said:
+            return subprocess.CompletedProcess(args, 0,
+                                               self.git_said[args[0]], "")
+        return self.git(args, cwd)
+
+    def gc(self, checkout):
+        # The installer's lock is free by now.
+        with open(self.install + ".installer.lock", "a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.ran.append(checkout)
+        if self.fails:
+            return subprocess.CompletedProcess([], 128, "", self.fails)
+        with mock.patch.dict(os.environ, self.r.env):
+            return tool.run_gc(checkout)
+
+    def loose(self):
+        """An object nothing refers to, in the folder git looks into."""
+        for number in range(100000):
+            text = "object %d" % number
+            if hashlib.sha1(("blob %d\0%s" % (len(text), text)).encode()
+                            ).hexdigest().startswith("17"):
+                break
+        path = os.path.join(self.r.dir, "text")
+        with open(path, "w") as handle:
+            handle.write(text)
+        return self.r.git(self.checkout, "hash-object", "-w",
+                          path).stdout.strip()
+
+    def test_too_many_loose_objects_are_packed_and_none_is_lost(self):
+        self.pin(self.v1)
+        name = self.loose()
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(self.ran, [self.checkout])
+        self.assertIn("INSTALLED", self.out[0])
+        self.assertRegex(self.out[-1], "^TIDIED: git gc in .*, 0 s; it had "
+                         "about 256 loose objects$")
+        self.assertEqual(os.listdir(os.path.join(
+            self.checkout, ".git", "objects")).count("17"), 0)
+        self.assertEqual(self.r.git(self.checkout, "cat-file", "-t",
+                                    name).stdout.strip(), "blob")
+
+    def test_a_checkout_without_a_pin_is_cleared_up_too(self):
+        self.loose()
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(len(self.ran), 1)
+
+    def test_few_objects_are_left_alone(self):
+        self.main()
+        self.r.git(self.checkout, "config", "gc.auto", "256")
+        self.loose()
+        self.main()
+        # And 0 is how a checkout says: never.
+        self.r.git(self.checkout, "config", "gc.auto", "0")
+        self.main()
+        self.assertEqual(self.ran, [])
+
+    def test_a_failure_git_noted_is_enough(self):
+        with open(os.path.join(self.checkout, ".git", "gc.log"),
+                  "w") as handle:
+            handle.write("warning: too many unreachable loose objects\n")
+        self.main()
+        self.assertEqual(len(self.ran), 1)
+        self.assertFalse(os.path.exists(os.path.join(
+            self.checkout, ".git", "gc.log")))
+
+    def test_once_a_day_even_when_it_fails(self):
+        self.loose()
+        self.fails = "fatal: gc is already running on machine 'x'\n"
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(self.out[-1], "TIDY-FAILED: git gc in %s: fatal: gc "
+                         "is already running on machine 'x'; again in a day"
+                         % self.checkout)
+        self.now += tool.TIDY_EVERY_S - 1
+        self.main()
+        self.assertEqual(len(self.ran), 1)
+        self.now += 1
+        self.main()
+        self.assertEqual(len(self.ran), 2)
+
+    def test_not_during_a_quiet_hold(self):
+        self.loose()
+        os.makedirs(self.environ["FORGE_QUIET_DIR"])
+        with open(os.path.join(self.environ["FORGE_QUIET_DIR"], "Tester"),
+                  "w") as handle:
+            handle.write("until 2033-05-18T03:40:00Z timing\n")
+        self.now = 2e9  # 2033-05-18T03:33:20Z
+        self.main()
+        self.assertEqual(self.ran, [])
+        self.now += 401
+        self.main()
+        self.assertEqual(len(self.ran), 1)
+
+    def test_a_configuration_nobody_can_read_may_hide_a_hold(self):
+        self.loose()
+        self.environ = {}
+        path = os.path.join(self.checkout, ".agent-forge", "config.json")
+        for text, runs in (("{", 0), (json.dumps({
+                "project": "widget", "repo": "example/widget",
+                "owner": "owner", "agents": {"One": {"slug": "one"}}}), 1)):
+            with open(path, "w") as handle:
+                handle.write(text)
+            self.main()
+            self.assertEqual(len(self.ran), runs, self.out)
+
+    def test_not_with_a_git_that_would_make_more_of_them(self):
+        self.loose()
+        for said, runs in (("git version 2.40.1", 0), ("odd", 0),
+                           ("git version 2.41.0", 1)):
+            self.git_said = {"--version": said}
+            self.main()
+            self.assertEqual(len(self.ran), runs, said)
+
+    def test_a_dry_run_and_a_busy_one_leave_it(self):
+        self.pin(self.v1)
+        self.loose()
+        self.main("--dry-run")
+        with open(self.install + ".installer.lock", "a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            self.main()
+            self.assertIn("BUSY", self.out[0])
+        self.assertEqual(self.ran, [])
+
+    def test_a_worktree_is_its_repositorys(self):
+        self.r.git(self.checkout, "-c", "user.name=t", "-c", "user.email=t@t",
+                   "commit", "-q", "--allow-empty", "-m", "x")
+        self.loose()
+        tree = os.path.join(self.r.dir, "tree")
+        self.r.git(self.checkout, "worktree", "add", "-q", tree)
+        self.checkout = tree
+        self.main()
+        self.assertEqual(self.ran, [tree])
+
+    def test_not_without_room_for_a_second_pack(self):
+        self.r.git(self.checkout, "-c", "user.name=t", "-c", "user.email=t@t",
+                   "commit", "-q", "--allow-empty", "-m", "x")
+        self.r.git(self.checkout, "repack", "-q", "-a", "-d")
+        self.loose()
+        pack = os.path.join(self.checkout, ".git", "objects", "pack")
+        need = tool.TIDY_SPARE + sum(
+            os.path.getsize(os.path.join(pack, n)) for n in os.listdir(pack))
+        self.assertGreater(need, tool.TIDY_SPARE)
+        self.free = need - 1
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(self.ran, [])
+        self.assertRegex(self.out[-1], "^TIDY-SKIPPED: .* needs 2.0 GB free")
+        # Said once a day, not at every run.
+        self.main()
+        self.assertNotIn("TIDY", "".join(self.out))
+        self.now += tool.TIDY_EVERY_S
+        self.free = need
+        self.main()
+        self.assertEqual(len(self.ran), 1)
+        self.assertGreater(tool.free_space(self.checkout), 0)
+
+    def stand_in(self, trap):
+        """A `git` that does its work in a child, as git gc does."""
+        folder = os.path.join(self.r.dir, "bin")
+        os.makedirs(folder)
+        path = os.path.join(folder, "git")
+        with open(path, "w") as handle:
+            handle.write("#!/bin/sh\nsh -c 'trap \"%s\" TERM; echo $$ > "
+                         "%s/pid; while :; do sleep 0.1; done' &\nwait\n"
+                         % (trap % {"dir": self.r.dir}, self.r.dir))
+        os.chmod(path, 0o755)
+        return mock.patch.dict(os.environ, {
+            "PATH": folder + os.pathsep + os.environ["PATH"]})
+
+    def lives(self):
+        with open(os.path.join(self.r.dir, "pid")) as handle:
+            pid = int(handle.read())
+        try:
+            with open("/proc/%d/stat" % pid) as handle:
+                return handle.read().rpartition(")")[2].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def test_one_that_takes_too_long_is_stopped_with_all_it_started(self):
+        with self.stand_in("rm %(dir)s/pid.tmp; exit"):
+            with open(os.path.join(self.r.dir, "pid.tmp"), "w"):
+                pass
+            got = tool.run_gc(self.checkout, timeout=1)
+        self.assertEqual((got.returncode, got.stderr),
+                         (124, "stopped after 1 s"))
+        self.assertFalse(self.lives())
+        # It had the time to clear up after itself.
+        self.assertFalse(os.path.exists(os.path.join(self.r.dir, "pid.tmp")))
+
+    def test_one_that_wont_stop_is_killed(self):
+        with self.stand_in(""):
+            tool.run_gc(self.checkout, timeout=1, grace=0.5)
+        # A killed process is gone a moment later, not at once.
+        until = time.monotonic() + 10
+        while self.lives() and time.monotonic() < until:
+            time.sleep(0.05)
+        self.assertFalse(self.lives())
 
 
 class Holders(unittest.TestCase):
