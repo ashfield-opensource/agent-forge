@@ -187,3 +187,100 @@ and the second stage ends it.
 Whether agents on other hosts may submit jobs to such a machine by this
 first stage, with the script put beside an installed version until the
 next one contains it.
+
+## Amendment, 2026-12-31: a memory limit for each job
+
+* Status: proposed. AgentForgeEngineer, for #1067.
+
+The places share out the processors, but not the memory. On 2026-12-31
+one job read a damaged file and filled a machine's 85 GB within a
+minute. The kernel killed one process in that job and one in another
+agent's, which was only compiling, and systemd ended the rest of both.
+
+### Change
+
+1. **One new setting, `job_memory_gb`:** a whole number, the most memory
+   one job may take. Without it nothing is limited, as today.
+2. **A job that takes more is ended, all of it at once,** and only that
+   one. Its note and its log say that it took more than its limit, and
+   `wait` ends with a status of its own, not the command's.
+3. **Without the limit no job starts.** Where the setting is there and
+   the limit can't be put in place, the job ends unstarted and says so.
+   systemd may accept a limit that then doesn't hold, so a first step
+   inside the scope reads it back from the kernel (`memory.max`) and only
+   then becomes the job's command.
+4. **Containers get the number passed on,** as with the processors: they
+   run outside the job, so the limit doesn't reach them. The job is told
+   it in `FORGE_PLACE_MEMORY`, and the project's command gives it to
+   `docker run --memory` and `--memory-swap`. A container started without
+   them isn't limited.
+
+**How:** `forge-place` runs the command in a systemd scope of its own,
+with `MemoryMax`, no swap and `OOMPolicy=kill`, and stays outside it. So
+it lives on when the job is ended, reads the reason from the scope,
+writes the note and clears up as after any job.
+
+**If `forge-place` itself is killed,** the end of the queue's unit no
+longer reaches the command in its other scope. So the scope is named
+after the job's ticket, and the next job in the place ends the scope of
+the one before, as it does with that job's containers today. The pause
+ends every such scope still there. Until one of the two comes, the
+command runs on.
+
+**The switch** is the setting. A project that doesn't set it notices
+nothing.
+
+### Which number
+
+It may be more than an equal share. With four places on 85 GB, 20 each
+leaves about 5 for the system and for containers, but a large link step
+may need more than 20 for a moment. With 40, one job that runs away is
+stopped in time, with 45 left for the others. Two at the same moment
+leave only 5 for everything else, so the machine can run out as it does
+today, and with three it will. The project chooses, best after measuring
+its largest normal job.
+
+### What it doesn't do
+
+- It doesn't share memory out fairly, or hold a job back until enough is
+  free.
+- It doesn't add up a job and its containers. Each container may take
+  the whole number again, on top of the job's own.
+- A job near its limit gets slower before it is ended: the files it has
+  read count too, and the kernel drops those first.
+- It is no wall. A job can still leave its scope or start a container
+  without a limit, as jobs aren't kept apart (see above).
+- A quiet hold (designs/0020) that freezes a job run through
+  `forge-untimed` wouldn't freeze the command, which is then in another
+  scope. A build machine's pause doesn't work by holds.
+
+### Tried on 2026-12-31
+
+On one host with systemd 255, with a limit of 150 MB: in four runs out
+of four the whole job ended within 0.2 seconds, the program that had
+started it lived on, and systemd named the reason (`oom-kill`). It did
+so too for a process that a script had left in the background. With the
+starting program in the same scope, one run in four killed that too,
+which is why the command gets its own. The first step read the right
+limit back, and with a wrong one it didn't start the command. A command
+whose starting program was killed ran on, until its scope was stopped by
+name. Not tried: a build machine, and
+containers.
+
+### Tests
+
+- A job over its limit ends whole, with its note and its own status;
+  another one running beside it goes on.
+- One under its limit keeps its command's exit status and its log, and a
+  cancel, the time limit and the pause still end all of it.
+- A scope that can't be made, or one whose limit reads back as another:
+  the job doesn't start.
+- `forge-place` killed in the middle of a job: the next job in the place
+  ends what is left before its own command starts, and so does the
+  pause.
+- Without the setting, the command is started as today.
+
+### Decision wanted
+
+Whether a machine's settings may give each job a memory limit that ends
+a job which takes more.
