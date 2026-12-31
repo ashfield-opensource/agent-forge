@@ -7515,6 +7515,12 @@ def carried_base(repo, state_dir, last, main_tip, github, run=sh,
     before = list(cache.items())
     entries = [e for e in (last or {}).get("entries") or ()
                if isinstance(e, dict)]
+    # While a red train is searched, `last` is the trains as they were
+    # kept when it began, and `ahead` holds the search's predictions.
+    searched = [e for e in ahead.get("entries") or ()
+                if isinstance(e, dict) and isinstance(e.get("sha"), str)] \
+        if ahead is not last and (ahead.get("batch") or {}).get("suspects") \
+        else []
     by, read, strange = [], [], []
     for sha in reversed(shas):
         # A kept train's own merge (`train_onto`): the trains behind it
@@ -7531,6 +7537,18 @@ def carried_base(repo, state_dir, last, main_tip, github, run=sh,
                 base = chain
                 read.append("graph:" + base)
                 continue
+            if at is None and searched and git(
+                    repo, "merge-base", "--is-ancestor", chain,
+                    searched[-1]["sha"], run=run).returncode == 0:
+                # The search's own green prefix, on a chain the trains
+                # as kept don't have, since a suspect ahead of it left.
+                # `searched` may start behind it, once a tick has seen
+                # the merge; an ancestor of its last is in its chain.
+                entries, at = searched, 0
+                if chain != searched[-1]["sha"]:
+                    base = chain
+                    read.append("graph:" + base)
+                    continue
             if at is not None:
                 by.append(None)
                 break

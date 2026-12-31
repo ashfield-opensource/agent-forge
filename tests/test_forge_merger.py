@@ -13992,6 +13992,62 @@ class KeepTrains(TrainSetup):
                          self.last["entries"][0]["graph"])
         self.assertFalse(set(old) & set(cache))
 
+    def test_a_searchs_prefix_keeps_it_though_a_suspect_left(self):
+        # One project, 2026-12-31: the first suspect left, the next one
+        # was green and merged on the kept base, and the merge counted as
+        # no kept train's: a run of 46 minutes was thrown away.
+        self.repo.branch("third", "main")
+        third = self.repo.commit("h.txt", "third\n", "third")
+        self.repo.publish_pr(7, third)
+        self.repo.branch("main", "main")
+        tip = self.move_main()
+        self.labelled[tip] = 11009
+        queue = self.queue[1:] + [dict(pr(7, head=third), title="seven")]
+        searched = m.predict_ahead(self.repo.path, self.tip, queue)
+        self.assertGreater(len(searched), 1)
+        self.github = FakeGitHub({SLUG + "/pulls/%d" % queue[0]["number"]: {
+            "merged": True}})
+        got = m.train_merge(self.repo.path, self.state, searched[:1],
+                            queue, self.tip, {"results": {"r": {
+                                "ok": True, "tree": searched[0]["tree"]}}},
+                            self.github, self.git, lambda s: None,
+                            self.lines.append, main=tip)
+        self.assertEqual(got, ([queue[0]["number"]], []))
+        top = self.github.writes[0][1].rsplit("/", 1)[1]
+        merge = run_git(self.repo.path, "commit-tree", top + "^{tree}",
+                        "-p", tip, "-p", top, "-m", "Merge train")
+        chain = searched[0]["sha"]
+        ahead = {"base": self.tip, "main": tip, "entries": searched,
+                 "batch": {"size": 1, "suspects": True},
+                 "kept_trains": self.last}
+        self.lines.clear()
+        self.assertEqual(self.carried(ahead, merge), chain)
+        # The next tick predicts the others on that chain: the same
+        # commits, so their runs stand, and so does the base.
+        rest = m.predict_ahead(self.repo.path, chain, queue[1:])
+        self.assertEqual([e["sha"] for e in rest],
+                         [e["sha"] for e in searched[1:]])
+        later = dict(ahead, base=chain, main=merge, entries=rest)
+        self.assertEqual(self.carried(later, merge), chain)
+        self.assertEqual(self.lines, [])
+        # With nobody left behind it, no search, or a search on another
+        # chain, all are cut again.
+        for other in (dict(ahead, entries=searched[:1]),
+                      dict(ahead, batch={"size": 1}),
+                      dict(ahead, entries=m.predict_ahead(
+                          self.repo.path, self.tip, queue[1:]))):
+            self.assertEqual(self.carried(other, merge), merge)
+        # A labelled merge after it has to fit the search's last top, not
+        # that of the trains as kept, which still holds the one that left.
+        run_git(self.repo.path, "checkout", "-q", "--detach", merge)
+        with open(os.path.join(self.repo.path, "f.txt"), "w") as handle:
+            handle.write("not the one that left\n")
+        run_git(self.repo.path, "add", "f.txt")
+        run_git(self.repo.path, "commit", "-q", "-m", "labelled")
+        moved = run_git(self.repo.path, "rev-parse", "HEAD")
+        self.labelled[moved] = 11010
+        self.assertEqual(self.carried(ahead, moved), chain)
+
     def test_a_merge_it_does_not_know_is_named_once(self):
         # agent-forge #951: a search's base was given up without a word.
         tip = self.move_main()
