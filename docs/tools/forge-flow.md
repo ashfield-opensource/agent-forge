@@ -147,11 +147,16 @@ GitHub when the configuration names the repository):
     was not spent was red, or a culprit was found, **re-cut**
     otherwise, and **running** while it is still in the trains. A red
     one says whether the Merger's culprit search ran in its time and
-    who the culprit was.
+    who the culprit was;
+  * while the Merger searches a red train for the culprit, the row says
+    "red, searching, round N" in place of its top's last run. The runs
+    side by side are one round; one that starts once a run of the round
+    has its verdict begins the next.
   In `flow.json` as `recent_trains` (`cut`, `end`, `minutes`, `prs`,
   `carriages`, `outcome`, `why`, `members` by number with `outcome`,
   `why`, `at`, `tops` (each with `spent`, the members that left
-  during it, when there were any), `searched`).
+  during it, when there were any), `searched`, and `search_round` while
+  it is being searched).
 * **Trains now**, from `merger/ahead.json`: one row per train, the
   one merging next first, drawn as a train: an engine at the front,
   then its carriages, each a box on wheels coupled to the next, and

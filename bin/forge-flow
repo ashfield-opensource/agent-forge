@@ -1889,7 +1889,11 @@ class Flow:
         merged = kinds["merged"]
         culprits = sorted(int(k) for k, m in members.items()
                           if m["outcome"] == "culprit")
-        if end is None:
+        search = self.search_round(t, runs, tops) if end is None else None
+        if search is not None:
+            outcome = "running"
+            why = "its top went red, and the Merger is looking for the culprit"
+        elif end is None:
             outcome = "running"
             why = "still on its way"
         elif merged == len(t["prs"]):
@@ -1916,11 +1920,41 @@ class Flow:
             why += "; %d re-cut into a later train" % kinds["recut"]
         if kinds["left"] and outcome != "re-cut":
             why += "; %d left" % kinds["left"]
-        return {"cut": stamp(t["cut_t"]), "end": stamp(end) if end else None,
-                "minutes": int((until - t["cut_t"]).total_seconds() // 60),
-                "prs": t["prs"], "carriages": t["carriages"],
-                "outcome": outcome, "why": why, "members": members,
-                "tops": tops, "searched": searched}
+        story = {"cut": stamp(t["cut_t"]),
+                 "end": stamp(end) if end else None,
+                 "minutes": int((until - t["cut_t"]).total_seconds() // 60),
+                 "prs": t["prs"], "carriages": t["carriages"],
+                 "outcome": outcome, "why": why, "members": members,
+                 "tops": tops, "searched": searched}
+        if search is not None:
+            story["search_round"] = search
+        return story
+
+    def search_round(self, t, runs, tops):
+        """Which round of the Merger's culprit search the train `t` is in
+        now, from 1, or None when it isn't being searched: ahead.json's
+        batch is a search's and starts with one of its members, and one
+        of its `tops` was red (agent-forge #1075). `runs` are the runs
+        `tops` tell of, in the same order. A round is what runs side by
+        side: a run started once one of the round has its verdict begins
+        the next. One that was stopped says nothing, and ends none."""
+        first = (self.ahead.get("entries") or [{}])[0]
+        if not (self.ahead.get("batch") or {}).get("suspects") \
+                or first.get("pr") not in t["current"]:
+            return None
+        red = next((r["end"]["t"] for r, x in zip(runs, tops)
+                    if x["res"].startswith("red") and not x.get("spent")),
+                   None)
+        if red is None:
+            return None
+        found, ended = 1, None
+        for r in sorted((r for r in runs if r["t"] >= red),
+                        key=lambda r: r["t"]):
+            if ended is not None and r["t"] >= ended:
+                found, ended = found + 1, None
+            if r["end"] and r["end"]["res"].startswith(("red", "green")):
+                ended = min(ended or r["end"]["t"], r["end"]["t"])
+        return found
 
     def hourly(self, hours=24):
         """The last `hours` clock hours, oldest first: each hour's
@@ -2954,7 +2988,9 @@ def recent_html(data):
         tops = t.get("tops") or []
         last = tops[-1] if tops else None
         top = ""
-        if last:
+        if t.get("search_round"):
+            top = " · red, searching, round %d" % t["search_round"]
+        elif last:
             top = " · top run %s%s%s" % (
                 esc(last["res"]), " after %s" % duration_text(
                     last["ran"] // 60) if last.get("ran") else "",

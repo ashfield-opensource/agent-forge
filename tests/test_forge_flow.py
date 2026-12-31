@@ -1162,11 +1162,11 @@ class RecentTrains(Base):
             train_events=["main moved", "cut"]),
     ]
 
-    def left_flow(self, verdicts, worker=()):
+    def left_flow(self, verdicts, worker=(), ahead=None):
         worker = [header("10:01:00", 3, "3", 1, ahead=True),
                   header("10:11:00", 2, "2", 2, ahead=True)] + list(worker)
         return self.flow(worker=worker, verdicts=verdicts,
-                         records=self.LEFT_RECORDS)
+                         records=self.LEFT_RECORDS, ahead=ahead)
 
     def test_a_member_that_left_is_not_a_red_test(self):
         for end in ("STOPPED #3 3333333333 after 660s: superseded; no "
@@ -1259,6 +1259,67 @@ class RecentTrains(Base):
         self.assertEqual(got["members"]["3"]["outcome"], "left")
         html = tool.recent_html({"recent_trains": [got]})
         self.assertIn('o-red">red</span> cut', html)
+
+    def searched(self, worker=(), verdicts=(), ahead=None):
+        """The train #1 to #4, whose top went red at 10:10Z."""
+        records = [
+            rec("10:00:00", [1, 2, 3, 4], [], trains=[[1, 2, 3, 4]],
+                train_events=["cut"]),
+            rec("10:11:00", [1, 2, 3, 4], [d("WAIT", 1)])]
+        return self.flow(
+            worker=[header("10:01:00", 4, "4", 1, ahead=True)] + list(worker),
+            verdicts=["2026-11-04T10:10:00Z VERDICT AHEAD #4 4444444444: "
+                      "red(test) waited=0s ran=540s"] + list(verdicts),
+            records=records, ahead=ahead or {
+                "batch": {"size": 2, "suspects": True},
+                "entries": [{"pr": n, "head": sha(str(n))}
+                            for n in (1, 2, 3, 4)]}).recent_trains()[0]
+
+    def test_a_train_being_searched_says_so_and_its_round(self):
+        # agent-forge #1075: "top run running" gave no reason why it
+        # took so long.
+        two = [header("10:12:00", 2, "2", 1, ahead=True),
+               header("10:13:00", 3, "3", 2, ahead=True)]
+        verdict = "2026-11-04T10:20:00Z VERDICT AHEAD #3 3333333333: " \
+            "red(test) waited=0s ran=420s"
+        stopped = "2026-11-04T10:20:00Z STOPPED #3 3333333333 after " \
+            "420s: superseded; no verdict"
+        third = [header("10:21:00", 1, "1", 2, ahead=True)]
+        # The first of two side by side ends first: still one round.
+        first = "2026-11-04T10:20:00Z VERDICT AHEAD #2 2222222222: " \
+            "green waited=0s ran=480s"
+        for worker, verdicts, want in (
+                ([], [], 1), (two, [], 1), (two, [verdict], 1),
+                (two, [first], 1), (two + third, [first], 2),
+                (two + third, [verdict], 2), (two + third, [stopped], 1)):
+            got = self.searched(worker, verdicts)
+            self.assertEqual((got["outcome"], got["search_round"]),
+                             ("running", want))
+            html = tool.recent_html({"recent_trains": [got]})
+            self.assertIn("red, searching, round %d ·" % want, html)
+            self.assertNotIn("top run red", html)
+
+    def test_a_train_not_being_searched_has_no_round(self):
+        entries = [{"pr": 1, "head": sha("1")}]
+        for ahead in (
+                {"batch": {"size": 1}, "entries": entries},
+                {"batch": {"size": 1, "suspects": True}, "entries": []},
+                # Another train's search.
+                {"batch": {"size": 1, "suspects": True},
+                 "entries": [{"pr": 9, "head": sha("9")}]}):
+            got = self.searched(ahead=ahead)
+            self.assertNotIn("search_round", got)
+            self.assertIn("top run red", tool.recent_html(
+                {"recent_trains": [got]}))
+        # A search, but no red top of its own: none yet, or one whose
+        # tree held #3, which left while it ran.
+        search = {"batch": {"size": 1, "suspects": True}, "entries": entries}
+        with mock.patch.object(self, "LEFT_RECORDS", self.LEFT_RECORDS[:2]):
+            for verdicts in ([], ["2026-11-04T10:15:00Z VERDICT AHEAD #3 "
+                                  "3333333333: red(test) waited=0s "
+                                  "ran=840s"]):
+                got = self.left_flow(verdicts, ahead=search)
+                self.assertNotIn("search_round", got.recent_trains()[0])
 
     def test_the_page_tells_them(self):
         data = {"recent_trains": self.flow_of().recent_trains()}
