@@ -101,6 +101,11 @@ user, and the whole command of a job stands in the command line of its
 with that word in its command. Such a job exits with 143, and its note
 says `ended by a signal from outside the job; nobody cancelled it`.
 
+**When the machine runs out of memory,** the kernel kills one process or
+more, and the system may then end the whole job they belonged to, also
+one that took little itself. It exits with 143 as well, and its note
+begins with `ended for want of memory`. Nothing limits a job's memory.
+
 **Git in a job.** The checkout is a worktree of the machine's clone, so
 its settings are shared: a plain `git config` in a job reaches the other
 jobs, until the next submission clears it away. Use `git -c`, or a

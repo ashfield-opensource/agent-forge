@@ -1020,6 +1020,52 @@ class Run(Place):
         self.assertEqual(self.docker_calls()[-1],
                          "rm --force --volumes " + ONE)
 
+    def test_a_job_ended_for_want_of_memory_says_so(self):
+        def ended(*_):
+            raise fp.Stopped()
+        self.addCleanup(signal.signal, signal.SIGTERM,
+                        signal.getsignal(signal.SIGTERM))
+        memory = ("ended for want of memory: the kernel killed a process of "
+                  "this job, and the system ended the rest")
+        for kills, text in (([0, 1], memory), ([2, 3], memory),
+                            ([2, 2], OUTSIDE)):
+            with self.subTest(kills=kills), \
+                    mock.patch.object(fp, "supervise", ended), \
+                    mock.patch.object(fp, "memory_kills",
+                                      side_effect=list(kills)):
+                self.lines.clear()
+                self.assertEqual(self.go("true"), 143)
+                self.assertEqual(self.note()["text"], text)
+                self.assertIn("forge-place: " + text, self.lines)
+        self.cancel_mark()
+        with mock.patch.object(fp, "supervise", ended), \
+                mock.patch.object(fp, "memory_kills", side_effect=[0, 1]):
+            self.assertEqual(self.go("true"), 143)
+        self.assertEqual(self.note()["text"], "cancelled")
+
+    def test_the_kernels_count_is_read_from_the_own_group(self):
+        own = os.path.join(self.dir, "cgroup")
+        events = os.path.join(self.dir, "root", "a.slice", "b.scope")
+        os.makedirs(events)
+
+        def count(group, text):
+            with open(own, "w", encoding="utf-8") as handle:
+                handle.write(group)
+            with open(os.path.join(events, "memory.events"), "w",
+                      encoding="utf-8") as handle:
+                handle.write(text)
+            return fp.memory_kills(own, os.path.join(self.dir, "root"))
+        two = "low 0\noom 5\noom_kill 2\noom_group_kill 0\n"
+        self.assertEqual(count("0::/a.slice/b.scope\n", two), 2)
+        self.assertEqual(count("5:memory:/x\n0::/a.slice/b.scope\n", two), 2)
+        for group, text in (("0::/a.slice/other\n", two), ("", two),
+                            ("5:memory:/a.slice/b.scope\n", two),
+                            ("0::/a.slice/b.scope\n", "oom 5\n"),
+                            ("0::/a.slice/b.scope\n", "oom_kill x\n")):
+            with self.subTest(group=group, text=text):
+                self.assertEqual(count(group, text), 0)
+        self.assertEqual(fp.memory_kills(own + "-none"), 0)
+
     def test_a_job_ended_while_it_waits_says_so(self):
         def ended(_seconds):
             raise fp.Stopped()
