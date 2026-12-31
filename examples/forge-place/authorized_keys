@@ -1,2 +1,2 @@
-restrict,command="/usr/local/bin/forge-place gate --agent LeadDev" ssh-ed25519 AAAA...the-agents-public-key LeadDev
-restrict,command="/usr/local/bin/forge-place gate --agent Tester" ssh-ed25519 AAAA...the-agents-public-key Tester
+restrict,command="/usr/local/bin/forge-place gate --agent LeadDev" ssh-ed25519 AAAA...the-public-key-of-LeadDev LeadDev
+restrict,command="/usr/local/bin/forge-place gate --agent Tester" ssh-ed25519 AAAA...the-public-key-of-Tester Tester

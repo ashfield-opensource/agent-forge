@@ -45,7 +45,7 @@ On the build machine, none of it typed by an agent:
     forge-place [--settings FILE] gate --agent NAME
     forge-place [--settings FILE] run -- COMMAND...
     forge-place [--settings FILE] close
-    forge-place [--settings FILE] check
+    forge-place [--settings FILE] check [--keys FILE]
 
 `gate` is an ssh key's forced command, `run` is what a job runs in its
 place, `close` is for a timer, and `check` says whether the settings
@@ -67,6 +67,7 @@ hold together.
 | `--tail N` | `wait`, `log` | 40; all | How much of the log to show, in lines. |
 | `--done` | `list` | off | Add the jobs that ended in the last day. |
 | `--agent NAME` | `gate` | required | Whose key it is. |
+| `--keys FILE` | `check` | off | Compare the key lines in this file with the queue's agents. |
 
 ## What a job gets
 
@@ -181,6 +182,14 @@ together; a place of four such cores is `0-3,16-19`.
 user. A job that is running then ends the containers as well, but
 without the timer one that was left behind earlier would go on when no
 job is running. `close` refuses at any time outside `stop` to `open`.
+
+**Every agent stands in two places:** its key line, and `agents` in the
+queue's configuration, spelled the same. With only the first, its key
+lets it in and its jobs are refused. `forge-place check --keys FILE`
+fails on a key line without such an agent, on one that isn't in the form
+above, and on a key that two lines have. An agent without a key line is
+only mentioned. A line with a `--settings` of its own is compared with
+the settings `check` was started with, not with its own.
 
 **Before the first agent's key goes in,** a security reader checks that
 nothing the machine can reach on other machines answers without a login,

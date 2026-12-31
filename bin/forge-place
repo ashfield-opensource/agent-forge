@@ -88,6 +88,13 @@ CONTAINER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 # A job's name goes into lists and into a systemd unit's description.
 NAME_DROP_RE = re.compile(r"[^A-Za-z0-9 .,:/#@+()=_-]")
 NAME_MAX = 60
+# A key line as the guide has it, and nothing beside it: any other option
+# could give the key more than the gate. The login's shell reads the
+# command, so its paths hold no character that means something to a shell.
+KEY_LINE_RE = re.compile(
+    r'restrict,command="/(?:[A-Za-z0-9._-]+/)*forge-place'
+    r'(?: --settings /[A-Za-z0-9._/-]+)? gate --agent (?P<agent>%s)" '
+    r'[a-z0-9@.-]+ (?P<key>[^\s"]+)(?: .*)?' % AGENT_RE.pattern)
 # Where the fetched branches are kept: a name no git command a build
 # types writes to by itself.
 BRANCHES = "refs/forge-place/heads/"
@@ -279,6 +286,44 @@ def check_queue(settings):
     need(whole(limit, 1) and limit >= least,
          "%s: timeout_minutes is %r, and must be %d or more: the pause, "
          "limit_minutes and %d to spare", path, limit, least, SPARE_MINUTES)
+
+
+def check_keys(settings, path, out):
+    """The key lines in the file `path` have to be in the guide's form and
+    to name agents of the queue's configuration, or forge-queue takes no
+    job of theirs. An agent without a line is only mentioned."""
+    agents = read_json(settings["queue_config"],
+                       "the queue's configuration").get("agents")
+    need(isinstance(agents, dict) and agents, "%s: no 'agents'",
+         settings["queue_config"])
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError as err:
+        raise Broken("the key lines: %s" % err)
+    named, keys, wrong = set(), {}, []
+    for number, line in enumerate(lines, 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        got = KEY_LINE_RE.fullmatch(line.strip())
+        if not got:
+            wrong.append("line %d isn't in the guide's form" % number)
+            continue
+        agent, key = got["agent"], got["key"]
+        named.add(agent)
+        if agent not in agents:
+            wrong.append("line %d: %s is no agent in %s" % (
+                number, agent, settings["queue_config"]))
+        # sshd goes by the first line that has the key.
+        if key in keys:
+            wrong.append("line %d has the same key as line %d" % (
+                number, keys[key]))
+        keys.setdefault(key, number)
+    need(named or wrong, "%s: no key line", path)
+    need(not wrong, "%s: %s", path, "; ".join(wrong))
+    missing = sorted(set(agents) - named)
+    if missing:
+        out("%s: no key line for %s" % (PROG, ", ".join(missing)))
 
 
 # The pause.
@@ -1138,7 +1183,9 @@ def parse(argv):
     p.add_argument("--agent", required=True, help="whose key it is")
     sub.add_parser("run", help="what a job runs in its place")
     sub.add_parser("close", help="end the containers during the pause")
-    sub.add_parser("check", help="whether the settings hold together")
+    p = sub.add_parser("check", help="whether the settings hold together")
+    p.add_argument("--keys", metavar="FILE", help="the key lines too, "
+                   "against the agents in the queue's configuration")
     # Everything after the first `--` is the command, never options.
     cut = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:cut])
@@ -1178,7 +1225,9 @@ def main(argv=None):
         if args.cmd == "close":
             return close(args.settings, say)
         if args.cmd == "check":
-            load_settings(args.settings)
+            settings = load_settings(args.settings)
+            if args.keys is not None:
+                check_keys(settings, args.keys, say)
             say("%s: %s holds together" % (PROG, args.settings))
             return 0
         if args.cmd == "submit":

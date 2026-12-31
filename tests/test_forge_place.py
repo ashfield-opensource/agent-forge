@@ -139,6 +139,83 @@ class Settings(Place):
             self.assertRegex(line, r'^restrict,command="/usr/local/bin/'
                              r'forge-place gate --agent [A-Za-z]+" ssh-')
 
+    def keys(self, *lines):
+        path = os.path.join(self.dir, "keys")
+        with open(path, "w") as handle:
+            handle.write("".join(line + "\n" for line in lines))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = fp.main(["--settings", self.path, "check", "--keys",
+                            path])
+        return code, out.getvalue() + err.getvalue()
+
+    def line(self, agent, key="AAAAC3Nz"):
+        return ('restrict,command="/usr/local/bin/forge-place gate --agent '
+                '%s" ssh-ed25519 %s %s' % (agent, key + agent, agent))
+
+    def test_the_key_lines_and_the_queues_agents_are_compared(self):
+        one, two = self.line("One"), self.line("Two")
+        code, said = self.keys("# the agents", "", one, two)
+        self.assertEqual((code, said.count("\n")), (0, 1), said)
+        # A second key of the same agent is fine, as for a second host.
+        self.assertEqual(self.keys(one, two, self.line("One", "B"))[0], 0)
+        code, said = self.keys(one)
+        self.assertEqual(code, 0)
+        self.assertIn("no key line for Two", said)
+        for lines, why in (
+                ([one, self.line("Three")], "line 2: Three is no agent in"),
+                ([one, self.line("one")], "line 2: one is no agent in"),
+                ([one, one.replace("agent One", "agent Two")],
+                 "line 2 has the same key as line 1"),
+                ([], "no key line"), (["# none yet"], "no key line")):
+            with self.subTest(why=why):
+                code, said = self.keys(*lines)
+                self.assertEqual(code, fp.BROKEN)
+                self.assertIn(why, said)
+
+    def test_a_key_line_that_gives_more_than_the_gate_is_found(self):
+        one = self.line("One")
+        for line in ("ssh-ed25519 AAAA One", one.replace("restrict,", ""),
+                     one.replace("restrict,", "restrict,pty,"),
+                     'environment="A=B",' + one,
+                     one.replace('One" ', 'One",pty '),
+                     one.replace('One" ', 'One; sh" '),
+                     one.replace("/usr/local/bin/forge-place",
+                                 "/bin/sh;/usr/local/bin/forge-place"),
+                     one.replace("/usr/local/bin/forge-place",
+                                 "/$(id)/forge-place"),
+                     one.replace(" gate", " --settings /a;/bin/sh gate"),
+                     one.replace(" gate", " --settings /`id` gate"),
+                     one.replace("--agent One", "--agent One;id"),
+                     one.replace("--agent One", "--agent $One"),
+                     one.replace("--agent One", "--agent 1One"),
+                     one.replace("gate", "run"),
+                     one.replace("/usr/local/bin/forge-place", "/bin/sh"),
+                     one.replace("/usr/local/bin/", "")):
+            with self.subTest(line=line):
+                code, said = self.keys(self.line("Two"), line)
+                self.assertEqual(code, fp.BROKEN)
+                self.assertIn("line 2 isn't in the guide's form", said)
+        self.assertEqual(self.keys(one.replace(
+            " gate", " --settings /etc/other.json gate"))[0], 0)
+
+    def test_key_lines_that_cant_be_read_are_no_good_ones(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(fp.main(["--settings", self.path, "check",
+                                      "--keys", self.dir + "/none"]),
+                             fp.BROKEN)
+        self.assertIn("the key lines", err.getvalue())
+        self.queue["agents"] = {}
+        self.save()
+        self.assertIn("no 'agents'", self.keys(self.line("One"))[1])
+
+    def test_the_examples_key_lines_name_the_examples_agents(self):
+        said = []
+        fp.check_keys({"queue_config": str(EXAMPLES / "queue.json")},
+                      str(EXAMPLES / "authorized_keys"), said.append)
+        self.assertEqual(said, [])
+
     def test_a_missing_unknown_or_empty_setting_stops_everything(self):
         for key in fp.REQUIRED:
             broken = dict(self.settings)
