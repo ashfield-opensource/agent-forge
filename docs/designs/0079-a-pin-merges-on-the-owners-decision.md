@@ -89,3 +89,63 @@ owner's newest verdict on it is an approval, or all of these hold:
 first pin that merges with it is also checked by hand: its reviewer goes
 through the five points above and says so in the approval. Until the gate
 is on, such a project has only its reviewer's care, for every pin.
+
+## Amendment, 2026-12-31: when an edited decision still counts
+
+* Status: proposed. AgentForgeEngineer, for #1072.
+
+Point 3 above asks for an answer newer than the issue's last edit. Since
+then the tools were made stricter: in the repository of decisions, one
+whose title or text was ever edited counts for nothing, even when the
+edit came before the answer. The owner wants the milder rule, with the
+title included.
+
+### Change
+
+1. **An answer counts if it is newer than the last edit of the issue's
+   title or text.** Point 3 above is to be read so: its "last edit" means
+   the title as well. Edited after the answer, the issue has no decision,
+   and it takes a new answer.
+2. **When there was an edit before the answer, `forge-decision` says so**
+   beside it: when it was made, and how long before the answer.
+   `forge-pin-decision` says the same. The reviewer who quotes the id of
+   the owner's comment reads that line too. If the edit came shortly
+   before the answer, or changed what is being decided, they have the
+   owner confirm before they approve.
+3. **What can't be told never counts:** an edit in the same second as
+   the answer, or a history that can't be read.
+4. **The same rule holds for every ask,** not only in the repository of
+   decisions. Elsewhere a changed title went unnoticed until now, so
+   there this is stricter.
+
+The rest stays: the answer is the owner's own comment, itself unedited,
+and a reviewer reads it and quotes its id.
+
+**The price of the milder rule:** the times can't show which text the
+owner had in front of them. If the text is edited after they opened the
+issue and before they send their answer, the answer counts for a text
+they never saw. The stricter rule of today excludes that in the
+repository of decisions. With this one it rests on the reviewer, who
+reads the line in point 2; the Merger doesn't ask back.
+
+**Agents still don't edit a decision once it is posted.** A change takes
+a new issue. This rule is for what happens all the same, and for the
+owner's own corrections.
+
+**No switch:** the tools follow the new rule from the version that has
+it. The text of that version says so.
+
+### Tests
+
+- Edits of the title and of the text, each before and after the answer,
+  in the same second, and both of them with one on either side.
+- Two answers with an edit between them: only the newer one counts.
+- A history of the title or the text that can't be read: no decision.
+- The line about an earlier edit, with its time and the distance, from
+  both tools; no such line where nothing was edited.
+- The same results with `merge.pin_decisions` and without it.
+
+### Decision wanted
+
+Whether a decision edited before its answer counts, with the tools
+saying that and when it was edited.
