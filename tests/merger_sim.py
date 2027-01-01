@@ -945,7 +945,11 @@ class SimCheck:
                 break
             batches.append(entries[at:at + n])
             at += n
-        return entries, batches
+        # designs/0060: the train that bypasses a search, after its tops.
+        bypass = (said.get("bypass") or {}).get("entries") or []
+        if bypass:
+            batches.append(bypass)
+        return entries + bypass, batches
 
     def verdict(self, tree):
         names = self.world.files(tree)
@@ -1024,6 +1028,7 @@ class SimCheck:
         while self.queue and len(self.running) < self.slots:
             run = self.queue.pop(0)
             run["done"] = now + self.length(run["pr"], run["top"])
+            run["started"] = iso(now)
             self.running.append(run)
             self.runs += 1
             if run["top"]:
@@ -1044,7 +1049,8 @@ class SimCheck:
         posted on a head: a quick run's carries its tier."""
         ok = self.verdict(run["tree"])
         result = {"tree": run["tree"], "ok": ok, "pr": run["pr"],
-                  "ahead": run["top"], "finished": iso(now)}
+                  "ahead": run["top"], "finished": iso(now),
+                  "started": run["started"]}
         if self.quick and not run["top"]:
             result["tier"] = "quick"
             self.quick_runs += 1
@@ -1105,6 +1111,7 @@ class SimCheck:
             if run in self.queue:
                 self.queue.remove(run)
             length = run.get("length")
+            run["started"] = iso(now)
             run["done"] = now + (datetime.timedelta(minutes=length)
                                  if length else
                                  self.length(run["pr"], run["top"]))

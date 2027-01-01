@@ -197,7 +197,8 @@ TEST_AHEAD = {"depth": int, "max_age_hours": int, "spare_slots_only": bool,
               "train_slots": int, "layers_need_own_green": bool,
               "own_green_to_board": bool, "left_top_covers": bool,
               "search_cuts": int, "window": dict,
-              "bypass_search": bool, "wait_runs": int,
+              "bypass_search": bool, "prefix_wait_minutes": int,
+              "wait_runs": int,
               "try_base_steps": bool,
               "urgent_spare": bool, "suspects_own_first": bool,
               "blocked_by": bool}
@@ -2342,6 +2343,16 @@ def _check_test_ahead(ahead, checks, problems):
             problems.append("%s.try_base_steps needs checks.main \"every\" "
                             "or \"newest\": only then does a train's base "
                             "have a verdict" % where)
+    if _is(ahead.get("prefix_wait_minutes"), int):
+        # designs/0060, amendment of 2027-01-01.
+        if ahead["prefix_wait_minutes"] < 0:
+            problems.append("%s.prefix_wait_minutes must be at least 0"
+                            % where)
+        elif ahead["prefix_wait_minutes"] \
+                and ahead.get("bypass_search") is not True:
+            problems.append("%s.prefix_wait_minutes needs bypass_search: a "
+                            "search's green prefix waits for the train that "
+                            "bypasses the search" % where)
     if ahead.get("suspects_own_first") is True \
             and ahead.get("hand_back_red_suspect") is False:
         # designs/0073: an early red changes nothing without the

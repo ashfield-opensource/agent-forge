@@ -17,6 +17,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from tests import merger_sim as ms
 
@@ -195,6 +196,45 @@ class HeldSuspect(unittest.TestCase):
         self.assertEqual(states, {1: "MERGED", 2: "OPEN", 3: "MERGED",
                                   4: "MERGED", 5: "OPEN", 6: "MERGED",
                                   7: "MERGED"}, "\n".join(got.lines))
+
+
+class PrefixWait(unittest.TestCase):
+    """merge.test_ahead.prefix_wait_minutes (designs/0060, amendment of
+    2027-01-01): a red train of eight, searched, and eight more that come
+    during the search and bypass it."""
+
+    def test_the_bypass_train_merges_before_the_small_prefix(self):
+        m = ms.load_merger()
+        m.configure(ms.project(
+            {"own_head_green": False}, batch=8, batches=2, depth=30,
+            train_merge=True, bypass_search=True, search_cuts=3,
+            layers_need_own_green=False, prefix_wait_minutes=40))
+        # Two trains of two first: how long a green run takes.
+        s = [(36 * k, "open", (100 + 10 * k + j,))
+             for k in (0, 1) for j in (0, 1)]
+        # #2 and #6 clash: the train is red, and #6 is the one.
+        s += [(72, "open", (n, None, False, False, False, True,
+                            "x" if n in (2, 6) else None))
+              for n in range(1, 9)]
+        s += [(117, "open", (n,)) for n in range(20, 28)]
+        with tempfile.TemporaryDirectory() as root, \
+                mock.patch.object(m, "PREFIX_WAIT_RUNS", 2):
+            sim = ms.Sim(m, root, s, slots=5, later_first=2,
+                         minutes=lambda n, top: 30 if top else 3,
+                         stop_spent=True)
+            lines = sim.run(200, whole=True, idle=5).lines
+            left = [n for n, p in sim.world.prs.items()
+                    if p["state"] == "OPEN"]
+        said = "\n".join(lines)
+        # #1..#2 are green fifteen minutes before the eight are.
+        self.assertEqual(
+            [l.split(" ", 1)[1].split(":")[0] for l in lines
+             if "TRAIN-MERGE" in l][2:],
+            ["TRAIN-MERGE #20..#27", "TRAIN-MERGE #1..#8"], said)
+        self.assertEqual(sum("PREFIX-WAIT" in l for l in lines), 1, said)
+        # The search went on after the train's merge, to its end.
+        self.assertNotIn("SEARCH-ENDED", said)
+        self.assertEqual(left, [6], said)
 
 
 class Trains(unittest.TestCase):

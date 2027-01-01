@@ -857,6 +857,15 @@ one is handed back, and the trains it kept are cut again on the new
 tip, without it and without what the bypass train merged, so its
 green members are run once more there. Any other commit moving the
 default branch puts the search on the tip, as before.
+**With `merge.test_ahead.prefix_wait_minutes`** (amendment of
+2027-01-01; default 0, off), a green prefix of the search doesn't merge
+while that train runs, as its merge would cut the train again:
+`PREFIX-WAIT #a..#b: ...`. Only for a train of at least twice as many
+pull requests, whose run can end in time (were it as long as the longest
+of the last five green ones), and for that many minutes in a whole
+search; never a prefix with an urgent pull request or a mend of a red
+default branch in it. Green, the train merges first; red, cut again or
+late, the prefix merges in the next tick.
 **While the default branch is red, its mends go first** (amendment of
 2026-12-30): with a pull request that closes the red-default-branch
 issue (`main_red.fixes`) among those that could board, the train holds
@@ -1374,6 +1383,15 @@ WAIT_RUNS = 6
 # merged as a train when green. The search then stays on its base; its
 # green members are cut again on the new tip when it ends.
 BYPASS_SEARCH = False
+# merge.test_ahead.prefix_wait_minutes (designs/0060, amendment of
+# 2027-01-01): how long a search's green prefix waits at most, in all,
+# for a started train that bypasses the search and holds at least
+# PREFIX_WAIT_TIMES as many pull requests; 0: it never waits. Only for a
+# run that can end in that time, were it as long as the longest of the
+# last PREFIX_WAIT_RUNS green ones.
+PREFIX_WAIT_MINUTES = 0
+PREFIX_WAIT_TIMES = 2
+PREFIX_WAIT_RUNS = 5
 # merge.test_ahead.try_base_steps (designs/0011, amendment of
 # 2026-12-31): a red train's base is asked about the scoped steps it
 # left out (`ask_base`), and ends the search when it is red in them.
@@ -1551,6 +1569,8 @@ TRAIN_WAIT_REASON = ("in a train of %d that merges as one; not updated, "
                      "it waits for the train's top")
 # merge.test_ahead.train_merge: a suspect of a red train is not updated
 # while the search runs (amendment of 2026-11-12, second).
+PREFIX_WAIT_REASON = ("found green by the search; waits for the train "
+                      "%s that bypasses it, until %s at most")
 SUSPECT_WAIT_REASON = ("a suspect of the red train %s; not updated while "
                        "the search runs")
 # The most ticks one run makes: it ticks again straight after a merge.
@@ -1928,7 +1948,7 @@ def configure(project):
     global RERUN_LABEL, TRAINS, TRAINS_WITHIN, GATED, OWN_HEAD_GREEN
     global TRAIN_MERGE, TRAIN_BRANCH, STALL_RUN_FACTOR, LAYERS_OWN_GREEN
     global AREA_GENERAL
-    global LEFT_TOP_COVERS, BYPASS_SEARCH, URGENT_SPARE
+    global LEFT_TOP_COVERS, BYPASS_SEARCH, PREFIX_WAIT_MINUTES, URGENT_SPARE
     global TRY_BASE_STEPS
     global OWN_GREEN_TO_BOARD, APPROVAL
     global GATE_TIER, HEAD_CONTEXT, STEP_TIERS, GREENS_FILE
@@ -2022,6 +2042,7 @@ def configure(project):
     TRAIN_MERGE = (ahead or {}).get("train_merge") is True
     LEFT_TOP_COVERS = (ahead or {}).get("left_top_covers") is not False
     BYPASS_SEARCH = (ahead or {}).get("bypass_search") is True
+    PREFIX_WAIT_MINUTES = (ahead or {}).get("prefix_wait_minutes", 0)
     TRY_BASE_STEPS = (ahead or {}).get("try_base_steps") is True
     URGENT_SPARE = (ahead or {}).get("urgent_spare") is True
     LAYERS_OWN_GREEN = (ahead or {}).get("layers_need_own_green") \
@@ -10789,6 +10810,83 @@ def bypass_last(last):
                       "trees": [e.get("tree") for e in entries]}}
 
 
+def longest_runs(check_state, count):
+    """The longest of the last `count` green full runs of a prediction
+    (a train's top or a search's prefix) in the build check's state, as a
+    timedelta, or None with fewer than `count`. A verdict that only
+    matched or covered its tree was no run."""
+    runs = []
+    for r in ((check_state or {}).get("results") or {}).values():
+        if not isinstance(r, dict) or r.get("ok") is not True \
+                or not r.get("ahead") or r.get("matched") \
+                or r.get("covered") or r.get("tier") == "quick":
+            continue
+        try:
+            began, ended = parse_time(r["started"]), parse_time(r["finished"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        runs.append((ended, ended - began))
+    if len(runs) < count:
+        return None
+    runs.sort(key=lambda run: run[0])
+    return max(took for _, took in runs[-count:])
+
+
+def prefix_wait(saved, entries, last, check_state, queue, main_tip, when):
+    """merge.test_ahead.prefix_wait_minutes (designs/0060, amendment of
+    2027-01-01): whether `entries`, a green prefix of the search `saved`
+    that could merge now, waits for the train that bypasses the search
+    (`last`, ahead.json's `bypass`), as {top, since, until, pr}, or None.
+
+    Its merge would cut that train again. So it waits while the train's
+    top has started and has no verdict, the train holds at least
+    PREFIX_WAIT_TIMES as many pull requests, none of the prefix is
+    urgent or mends a red default branch, and the run can end in the
+    time left. That time is one for the whole search: `saved`'s
+    `prefix_wait` keeps when it began (`since`). Once the top is green
+    (`green`), the prefix it was waited with lets the train merge first,
+    for one tick: if it can't, the prefix merges in the next."""
+    said = (last or {}).get("batch") or {}
+    train = bypass_last(last)
+    if not PREFIX_WAIT_MINUTES or not BYPASS_SEARCH or not saved \
+            or not entries or said.get("suspects") is not True \
+            or train is None or train.get("base") != main_tip:
+        return None
+    top = train["entries"][-1]
+    was = saved.get("prefix_wait")
+    was = was if isinstance(was, dict) else {}
+    try:
+        since = parse_time(was["since"])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        since = when
+    until = since + datetime.timedelta(minutes=PREFIX_WAIT_MINUTES)
+    waits = {"top": top.get("sha"), "since": iso(since), "until": iso(until),
+             "pr": [train["entries"][0]["pr"], top["pr"]]}
+    verdict = tree_verdict(check_state, top.get("tree"))
+    if verdict is not None:
+        return dict(waits, green=True) if verdict \
+            and was.get("top") == top.get("sha") \
+            and not was.get("green") else None
+    started = ((check_state or {}).get("ahead_started") or {}).get(
+        top.get("sha"))
+    if ahead_given_up(check_state, top.get("sha")) \
+            or len(train["entries"]) < PREFIX_WAIT_TIMES * len(entries):
+        return None
+    numbers = {e["pr"] for e in entries}
+    if numbers & main_red_fixes(check_state) or any(
+            urgent(pr) for pr in queue if pr["number"] in numbers):
+        return None
+    longest = longest_runs(check_state, PREFIX_WAIT_RUNS)
+    if longest is None or when >= until:
+        return None
+    try:
+        ends = parse_time(started) + longest
+    except (TypeError, ValueError, AttributeError):
+        # Not started, or nobody says when.
+        return None
+    return waits if ends <= until else None
+
+
 def bypass_carriages(boarding, saved, layers_of=None):
     """merge.test_ahead.bypass_search (designs/0060): the carriages of
     `boarding` (`train_carriages`) that may board a train bypassing the
@@ -10884,7 +10982,10 @@ def suspect_wait(saved, pr, last, check_state, main_tip=None):
     a suspect only makes it a new head, and on 2026-11-12 one took the
     first suspect out of the search, which ended, and every train was
     cut again with new pull requests in it. One the search found green
-    may be updated: it merges, alone or because the train couldn't."""
+    may be updated: it merges, alone or because the train couldn't. Not
+    so once a bypass train has merged (designs/0060): its green is on the
+    base before that, the search goes on there, and its new head would
+    end the search with the red one still unfound."""
     batch = (last or {}).get("batch") or {}
     entries = ((last or {}).get("entries") or [])[:batch.get("size", 0)]
     if not saved:
@@ -10908,7 +11009,9 @@ def suspect_wait(saved, pr, last, check_state, main_tip=None):
     if not any(e["pr"] == pr["number"] and e["head"] == pr["headRefOid"]
                for e in saved.get("suspects") or ()):
         return None
-    if entries and batch.get("suspects") is True \
+    bypassed = saved.get("bypass_tops") and main_tip \
+        and (last or {}).get("base") != main_tip
+    if entries and batch.get("suspects") is True and not bypassed \
             and [e.get("tree") for e in entries] == batch.get("trees") \
             and tree_verdict(check_state, entries[-1].get("tree")) is True \
             and any(e.get("pr") == pr["number"] for e in entries):
@@ -13465,6 +13568,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                             entries[k - 1]["pr"], entries[k]["pr"], why,
                             entries[0]["pr"], entries[k - 1]["pr"]))
         return entries[:k]
+    # merge.test_ahead.prefix_wait_minutes: why each member of a search's
+    # green prefix that waits for the bypass train does.
+    prefix_held = {}
     # Handed back this tick by `gated_train`: not judged again below.
     refused = set()
 
@@ -13562,6 +13668,20 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                     batch[0]["pr"], batch[-1]["pr"],
                     ", ".join("#%d" % n for n in stale)))
             last_ahead = forget_batch(state_dir, last_ahead)
+        waits = prefix_wait(saved, entries, last_ahead, check_state, members,
+                            main_tip, when)
+        if waits:
+            train = "#%d..#%d" % tuple(waits["pr"])
+            why = PREFIX_WAIT_REASON % (train, waits["until"])
+            prefix_held = {e["pr"]: (why, waits["top"]) for e in entries}
+            if not waits.get("green") and waits["top"] != (
+                    saved.get("prefix_wait") or {}).get("top"):
+                out("PREFIX-WAIT #%d..#%d: %s" % (
+                    entries[0]["pr"], entries[-1]["pr"], why))
+            saved["prefix_wait"] = {k: waits[k] for k in (
+                "top", "since", "green") if k in waits}
+            record["prefix_wait"] = sorted(prefix_held)
+            entries = None
         if entries:
             top_tree = entries[-1]["tree"]
             entries = cleared_train(entries)
@@ -13790,6 +13910,17 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         if suspected:
             decision = {"action": "WAIT", "pr": pr["number"],
                         "head": pr["headRefOid"], "reason": suspected}
+        if pr["number"] in prefix_held and decision["action"] in (
+                "UPDATE", "MERGE", "WAIT"):
+            # Nor is one of a green prefix that waits merged on its own:
+            # that would cut the bypass train again all the same. It
+            # holds the queue, as the first one waiting does, so that
+            # none behind it merges either. Timed as that train's run
+            # (stalled_for).
+            why, top = prefix_held[pr["number"]]
+            decision = {"action": "WAIT", "pr": pr["number"],
+                        "head": pr["headRefOid"], "reason": why,
+                        "train_top": top}
         # Merged on its own, one outside the first train would move the
         # default branch under that train's started run. A red default
         # branch's or nightly's fix goes all the same. One labelled urgent

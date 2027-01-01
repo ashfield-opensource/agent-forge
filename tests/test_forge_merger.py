@@ -6775,6 +6775,218 @@ class TickAhead(RepoCase):
         self.assertEqual(record["trains"], [[5]])
         self.assertEqual(self.ahead_json()["base"], tip)
 
+    def green_prefix(self, wait=40, runs=(20, 30, 25, 10, 20), **more):
+        """A search of the red #5..#6 that found #5 green, beside the
+        started bypass train #8..#9, with prefix_wait_minutes `wait` and
+        green runs of `runs` minutes before: the check_state. The train
+        started at minute 2, `self.top` is its top."""
+        m.configure(project(ci_workflow="", test_ahead=dict({
+            "batch": 2, "batches": 2, "trains": "live", "train_merge": True,
+            "bypass_search": True, "prefix_wait_minutes": wait}, **more)))
+        self.prs = [self.item(), self.other_pr()]
+        self.tick(self.prs, conclusions=(None,), live=True)
+        top = self.ahead_json()["entries"][1]
+        at = lambda minute: m.iso(self.NOON + datetime.timedelta(
+            minutes=minute))
+        state = {"results": {top["sha"]: {"tree": top["tree"], "ok": False}},
+                 "ahead_started": {}}
+        for k, took in enumerate(runs):
+            state["results"]["%040d" % k] = {
+                "tree": "old%d" % k, "ok": True, "ahead": True,
+                "started": at(-took - k), "finished": at(-k)}
+        self.tick(self.prs, conclusions=(None,), live=True, minutes=1,
+                  check_state=state)
+        self.prs += [self.own_pr(8, "b.txt"), self.own_pr(9, "c.txt")]
+        self.tick(self.prs, conclusions=(None,), live=True, minutes=2,
+                  check_state=state)
+        ahead = self.ahead_json()
+        self.top = ahead["bypass"]["entries"][-1]
+        self.assertEqual([e["pr"] for e in ahead["bypass"]["entries"]],
+                         [8, 9])
+        state["ahead_started"][self.top["sha"]] = at(2)
+        first = ahead["entries"][0]
+        state["results"][first["sha"]] = {"tree": first["tree"], "ok": True}
+        return state
+
+    NOON = datetime.datetime(2026, 10, 7, 12, 0, 0,
+                             tzinfo=datetime.timezone.utc)
+
+    def merged(self, state, minutes, land=True):
+        """A tick at `minutes`: the trains it merges, or only tries to
+        without `land`, and its lines."""
+        calls = []
+
+        def merge(repo, state_dir, entries, members, base, *args, **kwargs):
+            calls.append([e["pr"] for e in entries])
+            args[5]["top"] = entries[-1]["sha"]
+            if not land:
+                args[5]["refused"] = True
+                return [], []
+            return calls[-1], []
+        with mock.patch.object(m, "train_merge", merge):
+            self.record, lines = self.tick(
+                self.prs, conclusions=(None,), live=True, minutes=minutes,
+                check_state=state)
+        return calls, lines
+
+    def test_a_green_prefix_waits_for_a_started_bypass_train(self):
+        # designs/0060, amendment of 2027-01-01.
+        state = self.green_prefix()
+        calls, lines = self.merged(state, 10)
+        self.assertEqual(calls, [])
+        said = [l for l in lines if l.startswith("PREFIX-WAIT")]
+        self.assertEqual(said, [
+            "PREFIX-WAIT #5..#5: found green by the search; waits for the "
+            "train #8..#9 that bypasses it, until 2026-10-07T12:50:00Z at "
+            "most"])
+        self.assertEqual(self.record["prefix_wait"], [5])
+        waits = [d for d in self.record["decisions"] if d["pr"] == 5]
+        self.assertEqual([(d["action"], d["train_top"]) for d in waits],
+                         [("WAIT", self.top["sha"])])
+        # The search and the train stay as they are; said once.
+        self.assertIs(self.ahead_json()["batch"]["suspects"], True)
+        self.assertEqual(self.ahead_json()["bypass"]["entries"][-1],
+                         self.top)
+        self.assertEqual(self.merged(state, 49)[0], [])
+        self.assertEqual(self.merged(state, 50)[0], [[5]])
+
+    def test_the_prefix_waits_on_until_the_run_is_judged(self):
+        state = self.green_prefix()
+        self.merged(state, 10)
+        calls, lines = self.merged(state, 25)
+        self.assertEqual(calls, [])
+        self.assertFalse([l for l in lines if "PREFIX-WAIT" in l])
+        # Green: the train goes in, and the prefix with it waits.
+        state["results"][self.top["sha"]] = {"tree": self.top["tree"],
+                                             "ok": True}
+        self.assertEqual(self.merged(state, 30)[0], [[8, 9]])
+
+    def test_a_suspect_green_before_a_bypass_merge_is_not_updated(self):
+        # Its new head would end the search.
+        entries = [{"pr": 5, "head": "a", "tree": "t5"}]
+        last = {"base": "old", "entries": entries, "batch": {
+            "size": 1, "trees": ["t5"], "suspects": True}}
+        saved = {"suspects": [{"pr": 5, "head": "a"},
+                              {"pr": 6, "head": "b"}]}
+        green = {"results": {"x": {"tree": "t5", "ok": True}}}
+        five = {"number": 5, "headRefOid": "a"}
+        wait = lambda saved, tip: m.suspect_wait(saved, five, last, green,
+                                                 tip)
+        self.assertIsNone(wait(saved, "new"))
+        bypassed = dict(saved, bypass_tops=["t"])
+        self.assertEqual(wait(bypassed, "new"),
+                         m.SUSPECT_WAIT_REASON % "#5..#6")
+        self.assertIsNone(wait(bypassed, "old"))
+
+    def test_a_train_that_cannot_merge_holds_the_prefix_no_longer(self):
+        state = self.green_prefix()
+        self.merged(state, 10)
+        state["results"][self.top["sha"]] = {"tree": self.top["tree"],
+                                             "ok": True}
+        self.assertEqual(self.merged(state, 30, land=False)[0], [[8, 9]])
+        self.assertEqual(self.merged(state, 32)[0], [[5]])
+
+    def test_a_red_bypass_train_lets_the_prefix_go(self):
+        state = self.green_prefix()
+        self.merged(state, 10)
+        state["results"][self.top["sha"]] = {"tree": self.top["tree"],
+                                             "ok": False}
+        self.assertEqual(self.merged(state, 30)[0], [[5]])
+
+    def test_a_green_prefix_merges_at_once(self):
+        for why, more, edit in (
+                ("no setting", {"wait": 0}, None),
+                ("the run ends too late", {"wait": 20}, None),
+                ("a long run among the last five", {
+                    "runs": (20, 60, 25, 10, 20)}, None),
+                ("four runs known", {"runs": (20, 30, 25, 10)}, None),
+                ("the train hasn't started", {}, lambda s: s[
+                    "ahead_started"].clear()),
+                ("an urgent member", {}, lambda s: self.prs.__setitem__(
+                    0, labelled(self.prs[0], "Priority:urgent"))),
+                ("a mend", {}, lambda s: s.update(main_red={
+                    "issue": 3, "fixes": [5]}))):
+            with self.subTest(why):
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+                state = self.green_prefix(**more)
+                if edit:
+                    edit(state)
+                with mock.patch.object(m, "URGENT_LABEL", "Priority:urgent"):
+                    self.assertEqual(self.merged(state, 10)[0], [[5]])
+
+    def test_a_sixth_run_back_says_nothing(self):
+        # Newest first: the run of 90 minutes is the sixth.
+        state = self.green_prefix(runs=(20, 30, 25, 10, 20, 90))
+        self.assertEqual(self.merged(state, 10)[0], [])
+
+    def test_longest_runs(self):
+        at = lambda minute: m.iso(self.NOON + datetime.timedelta(
+            minutes=minute))
+        run = {"ok": True, "ahead": True, "started": at(0),
+               "finished": at(12)}
+        state = {"results": {"a": run, "b": dict(run, finished=at(7))}}
+        self.assertEqual(m.longest_runs(state, 2),
+                         datetime.timedelta(minutes=12))
+        for no in ({"ok": False}, {"ahead": False}, {"matched": "c"},
+                   {"covered": "#1..#2"}, {"tier": "quick"},
+                   {"started": None}):
+            with self.subTest(no):
+                state["results"]["b"] = dict(run, **no)
+                self.assertIsNone(m.longest_runs(state, 2))
+        self.assertIsNone(m.longest_runs(None, 1))
+
+    def test_prefix_wait(self):
+        m.configure(project(test_ahead={
+            "batch": 4, "batches": 2, "trains": "live", "train_merge": True,
+            "bypass_search": True, "prefix_wait_minutes": 40}))
+        now = self.NOON
+        at = lambda minute: m.iso(now + datetime.timedelta(minutes=minute))
+        entry = lambda n: {"pr": n, "head": "h%d" % n, "sha": "s%d" % n,
+                           "tree": "t%d" % n}
+        train = [entry(n) for n in (7, 8, 9)]
+        last = {"batch": {"suspects": True}, "bypass": {
+            "base": "tip", "entries": train}}
+        state = {"ahead_started": {"s9": at(-10)}, "results": {
+            str(k): {"ok": True, "ahead": True, "started": at(-90 - k),
+                     "finished": at(-60 - k)} for k in range(5)}}
+        saved = {"suspects": [{"pr": 1, "head": "h1"}]}
+
+        def wait(prefix=(1,), saved=saved, last=last, state=state, main="tip",
+                 minute=0):
+            return m.prefix_wait(saved, [entry(n) for n in prefix], last,
+                                 state, [], main, now + datetime.timedelta(
+                                     minutes=minute))
+        self.assertEqual(wait(), {"top": "s9", "since": at(0),
+                                  "until": at(40), "pr": [7, 9]})
+        # Three are at least twice one, not twice two.
+        self.assertIsNone(wait((1, 2)))
+        self.assertIsNone(wait(()))
+        self.assertIsNone(wait(saved=None))
+        self.assertIsNone(wait(main="moved"))
+        self.assertIsNone(wait(last=dict(last, batch={})))
+        self.assertIsNone(wait(last={"batch": {"suspects": True}}))
+        # One time for the whole search: for another top too.
+        began = dict(saved, prefix_wait={"top": "s3", "since": at(-15)})
+        self.assertEqual(wait(saved=began)["until"], at(25))
+        began["prefix_wait"]["since"] = at(-25)
+        self.assertIsNone(wait(saved=began))
+        # A run already over its time ends any minute, until the end.
+        late = dict(state, ahead_started={"s9": at(-35)})
+        self.assertIsNotNone(wait(saved=began, state=late, minute=14))
+        self.assertIsNone(wait(saved=began, state=late, minute=15))
+        with mock.patch.object(m, "ahead_given_up", lambda *a: True):
+            self.assertIsNone(wait())
+        # A green top goes first only for a prefix that waited for it.
+        green = dict(state, results=dict(state["results"], x={
+            "tree": "t9", "ok": True}))
+        self.assertIsNone(wait(state=green))
+        waited = dict(saved, prefix_wait={"top": "s9", "since": at(-50)})
+        self.assertIs(wait(state=green, saved=waited)["green"], True)
+        waited["prefix_wait"]["green"] = True
+        self.assertIsNone(wait(state=green, saved=waited))
+
     def test_suspect_wait(self):
         entries = [{"pr": 5, "head": "a", "tree": "t5"},
                    {"pr": 6, "head": "b", "tree": "t6"}]

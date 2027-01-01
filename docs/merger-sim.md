@@ -71,6 +71,9 @@ Merger's writes, GitHub's answers and the build check's verdicts meet.
   that go before heads; it gets its cover back if it stops being a
   suspect before its run starts.
 
+  The top of a train that bypasses a search (`bypass_search`,
+  designs/0060) runs after the search's own tops.
+
   With `stop_spent`, a run of a top the Merger no longer predicts, or
   of a head no pull request has any more, stops. `background` is
   other work in the same slots, queued at its minute.
@@ -244,6 +247,25 @@ row. The result is the same, which a test checks. Most of the time
 left is the Merger's own git calls, about two hundred a tick with two
 hundred pull requests, so a busy day (about 200 pull
 requests, 1,440 minutes) takes six to eight minutes on one core.
+
+## What a wait for the bypass train gains
+
+`merge.test_ahead.prefix_wait_minutes` (designs/0060, amendment of
+2027-01-01), on made-up queues: a red train of eight with one culprit,
+and more pull requests that come during its search and bypass it. Minutes
+from the red train's opening until a pull request had merged, on average
+and for the last one, and the full runs it took:
+
+| Full run | Slots | More | Wait 0 | Wait 20 | Wait 40 |
+|---|---|---|---|---|---|
+| 30 min | 5 | 8 | 104 / 123, 11 runs | 96 / 120, 8 runs | 96 / 120, 8 runs |
+| 30 min | 5 | 16 | 106 / 124, 10 runs | 107 / 126, 9 runs | 98 / 127, 9 runs |
+| 45 min | 5 | 8 | 156 / 183, 11 runs | 140 / 180, 8 runs | 140 / 180, 8 runs |
+| 30 min | 4 | 8 | 104 / 123, 11 runs | 97 / 123, 8 runs | 97 / 123, 8 runs |
+
+Waiting lets the larger train in first and saves full runs; the last pull
+request merges at about the same time. `tests/test_merger_sim.py`
+(`PrefixWait`) keeps the first of these.
 
 ## Comparing two versions on the library's days
 

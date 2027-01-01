@@ -122,6 +122,24 @@ class Check(unittest.TestCase):
                                        "trains": "off"}
         self.assertEqual(config.check(data), [])
 
+    def test_test_ahead_prefix_wait_minutes_needs_bypass_search(self):
+        # designs/0060, amendment of 2027-01-01.
+        data = example()
+        ahead = data.setdefault("merge", {})["test_ahead"] = {
+            "trains": "live", "train_merge": True, "bypass_search": True,
+            "prefix_wait_minutes": 40}
+        self.assertEqual(config.check(data), [])
+        ahead["bypass_search"] = False
+        self.assertEqual(config.check(data), [
+            "merge.test_ahead.prefix_wait_minutes needs bypass_search: a "
+            "search's green prefix waits for the train that bypasses the "
+            "search"])
+        ahead["prefix_wait_minutes"] = 0
+        self.assertEqual(config.check(data), [])
+        ahead["prefix_wait_minutes"] = -1
+        self.assertEqual(config.check(data), [
+            "merge.test_ahead.prefix_wait_minutes must be at least 0"])
+
     def test_test_ahead_try_base_steps_needs_trains_and_a_judged_base(self):
         # designs/0011, amendment of 2026-12-31.
         data = example()

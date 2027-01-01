@@ -4064,6 +4064,20 @@ class TickAhead(Tick):
                     waiting, behind_red=dict(kept["behind_red"], **what)),
                     **heads), ([SHA_A], []))
 
+    def test_a_slot_freed_for_the_batchs_top_too_is_the_tops(self):
+        # Both were freed for, and one is free yet: the batch's top goes
+        # before a train of mends.
+        mends = {"said": {"bypass": {
+            "base": "b" * 40, "size": 1, "trees": ["4" * 40], "mends": [9],
+            "entries": [entry(9, self.BYPASS, "4" * 40)]}}}
+        kept = {"behind_red": {"for": self.BYPASS, "victim": SHA_C,
+                               "at": pc.iso(T0)}}
+        runs = self.held_by((8, SHA_Q, "ahead"), self.TIP)
+        self.assertEqual(self.red_tick(runs, state=dict(
+            kept, preempting={"for": SHA_P, "victim": SHA_A,
+                              "at": pc.iso(T0)}), **mends), ([SHA_P], []))
+        self.assertEqual(self.state()["behind_red"], kept["behind_red"])
+
     def test_the_freed_slot_is_not_the_asked_steps(self):
         kept = {"behind_red": {"for": self.BYPASS, "victim": SHA_C,
                                "at": pc.iso(T0)}}
