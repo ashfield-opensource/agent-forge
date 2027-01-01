@@ -282,9 +282,12 @@ waiting or running, delete its folder in `clones` in `state_dir`. That
 is also the way out when submissions fail over a file such as
 `packed-refs.lock`, which a git that was killed can leave there.
 
-**`list` in forge-queue itself** says `NOT TOLD` of every job, since the
-machine has no relay to send a message through. `forge-place` leaves it
-out.
+**No relay, so no messages.** The machine has nothing to send a message
+through, so the queue's configuration says `"tell": false`, as in the
+example. Without it the process of every job stays for 22 hours after
+the job, trying to send one, and with hundreds of jobs a day they take
+the memory the builds need. `forge-queue` knows the setting from v0.4.281
+on. An older one refuses the configuration, and then no job is taken.
 
 ## Security
 

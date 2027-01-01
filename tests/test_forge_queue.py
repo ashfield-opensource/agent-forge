@@ -519,6 +519,57 @@ class Recover(QueueTest):
         self.assertEqual(len(self.sent), fq.RUNNER_TRIES)
         self.assertFalse(self.status(ticket)["delivered"])
 
+    def untold(self):
+        """From here on the project's configuration says no messages."""
+        with open(self.config) as f:
+            data = json.load(f)
+        data["queue"]["tell"] = False
+        with open(self.config, "w") as f:
+            json.dump(data, f)
+
+    def test_without_messages_the_runner_ends_with_its_job(self):
+        # agent-forge #1093: on a machine without a relay each job's
+        # runner stayed for 22 hours.
+        self.untold()
+        self.refuse = ["no relay"] * 50
+        ticket = self.submit("gate", "true")
+        self.assertEqual(self.run_ticket(ticket), 0)
+        self.assertEqual(self.sent, [])
+        self.assertLess(self.now, T0 + datetime.timedelta(hours=1))
+        self.assertEqual(self.status(ticket)["state"], "done")
+        # Nor does a later command try it, or call it untold.
+        self.now = T0 + datetime.timedelta(hours=3)
+        self.cli("recover")
+        self.cli("list", "--done")
+        self.assertIn(ticket, self.lines[-1])
+        self.assertNotIn("NOT TOLD", self.lines[-1])
+        self.cli("list", "--undelivered")
+        self.assertEqual(self.lines[-1], "nothing undelivered")
+        self.assertEqual(self.sent, [])
+
+    def test_without_messages_the_runner_loads_no_sender(self):
+        self.untold()
+        loaded = []
+        saved = fq._load_tool
+        fq._load_tool = loaded.append
+        self.addCleanup(setattr, fq, "_load_tool", saved)
+        ticket = self.submit("gate", "true")
+        job = self.job(ticket)
+        for tell, want in ((False, []), (True, ["forge-merger"])):
+            state.save(fq.ticket_path(self.sd, ticket), dict(job, tell=tell))
+            self.assertEqual(fq.run_ticket(
+                self.sd, ticket, self.run_fake, self.lines.append,
+                self.clock, self.fake_sleep, fq.relay_send, fq.spawn), 0)
+            self.assertEqual(loaded, want)
+
+    def test_a_ticket_from_before_the_setting_is_told(self):
+        ticket = self.submit("gate", "true")
+        job = self.job(ticket)
+        self.assertIs(job.pop("tell"), True)
+        state.save(fq.ticket_path(self.sd, ticket), job)
+        self.run_ticket(ticket)
+        self.assertEqual(len(self.sent), 1)
+
     def test_tools_are_loaded_once_per_process(self):
         fq._TOOLS.pop("forge-merger", None)
         self.addCleanup(fq._TOOLS.pop, "forge-merger", None)

@@ -71,6 +71,10 @@ process; it loads what delivery needs before its job starts, so an
 upgrade underneath doesn't split it (agent-forge #289). `list
 --undelivered` lists the tickets whose message hasn't landed.
 
+With `queue.tell` false no message is sent or tried, and the runner ends
+with its job: for a machine without a relay, where each runner would
+else stay for most of a day (agent-forge #1093).
+
 **list [QUEUE]** shows running and waiting jobs, in order; `--done`
 adds those that ended in the last day, and `--undelivered` lists only
 ended ones whose message never landed. **status TICKET** prints one
@@ -438,9 +442,18 @@ def relay_send(job, text):
         job["agent"], text)
 
 
+def tells(job):
+    """Whether the job's agent is sent a message when it ends: what
+    `queue.tell` said when it was submitted."""
+    return job.get("tell", True)
+
+
 def deliver(sd, job, send, clock, out):
     """One delivery attempt for an ended ticket, if one is due and no one
-    else is making it. True when the message has landed."""
+    else is making it. True when the message has landed, or none is to be
+    sent."""
+    if not tells(job):
+        return True
     ticket = job["ticket"]
     guard = locks.try_lock(job_file(sd, ticket, ".deliver"), str(os.getpid()))
     if guard is None:
@@ -525,7 +538,7 @@ def run_ticket(sd, ticket, run, out, clock, sleep, send, spawn_job):
         out("%s: %s already has a runner" % (PROG, ticket))
         return 0
     cancel_mark = job_file(sd, ticket, "cancel")
-    if send is relay_send:
+    if send is relay_send and tells(job):
         try:
             _load_tool("forge-merger")
         except Exception:  # delivery says why, when it comes to it
@@ -781,7 +794,7 @@ def submit(args, project, sd, environ, run, out, clock, cwd):
                "ref": None if args.dir else (args.at or "HEAD"),
                "repo": top, "worktree": worktree,
                "submitted": stamp(when), "config": project.path,
-               "settings": settings,
+               "settings": settings, "tell": section.get("tell", True),
                "remind_s": relay.get("remind_seconds", DEFAULT_REMIND_S),
                "env": kept_env(environ)}
         path = ticket_path(sd, ticket)
@@ -813,7 +826,7 @@ def describe(sd, job, status, when):
     elif how in ENDED:
         times += ", ended %s, exit %s" % (status.get("ended"),
                                           status.get("exit", "-"))
-        if not status.get("delivered"):
+        if tells(job) and not status.get("delivered"):
             times += ", NOT TOLD: %s" % status.get("delivery_error",
                                                   "not tried yet")
     return "%-10s %s  %s  %s  %s  %s" % (how, job["ticket"], job["agent"],
@@ -827,7 +840,7 @@ def list_jobs(sd, queue, done, undelivered, clock, out):
         rows = [(j, load_status(sd, j["ticket"])) for j in jobs(sd, name)]
         if undelivered:
             pick = [r for r in rows if r[1].get("state") in ENDED
-                    and not r[1].get("delivered")]
+                    and tells(r[0]) and not r[1].get("delivered")]
         else:
             pick = [r for r in rows if r[1].get("state") == "running"] + \
                 [r for r in rows if r[1].get("state") in WAITING]

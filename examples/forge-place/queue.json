@@ -7,6 +7,7 @@
     "Tester": {"slug": "tester"}
   },
   "queue": {
+    "tell": false,
     "queues": {
       "build": {"slots": 4, "timeout_minutes": 600}
     }

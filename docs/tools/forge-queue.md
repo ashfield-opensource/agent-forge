@@ -154,6 +154,12 @@ if delivery still fails with an import error, the runner can never
 deliver from that process, and leaves it to `recover` at once
 (`runner_gave_up` in the status; agent-forge #289).
 
+On a machine without a relay, set `queue.tell` to `false`. Then no
+message is tried, the runner ends with its job, and `list` doesn't say
+`NOT TOLD`. Without it each runner stays for 22 hours after its job, at
+some 70 MB (agent-forge #1093). It holds for jobs submitted from then
+on.
+
 **Listing.** `list` prints one line per job: state, ticket, agent,
 name, commit (or directory), and times. An ended job whose message
 hasn't landed says `NOT TOLD: <why>`. With nothing to show, it prints

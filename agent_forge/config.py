@@ -82,7 +82,8 @@ QUIET = {"dir": str, "max_minutes": int, "settle": list,
 # What a hold does to the work forge-untimed runs (designs/0020).
 QUIET_UNTIMED = {"enabled": bool, "default_on_hold": str, "slice": str}
 # forge-queue (designs/0023): named queues of slow jobs.
-QUEUE = {"queues": dict, "state_dir": str, "retain_days": int}
+QUEUE = {"queues": dict, "state_dir": str, "retain_days": int,
+         "tell": bool}
 QUEUE_ENTRY = {"slots": int, "nice": int, "timeout_minutes": int,
                "keep_worktree": bool}
 # A queue's name starts its tickets and names its directory.

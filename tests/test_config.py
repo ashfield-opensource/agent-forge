@@ -489,14 +489,16 @@ class Check(unittest.TestCase):
                                 "timeout_minutes": 90,
                                 "keep_worktree": True},
                        "timing": {}},
-            "state_dir": "~/q", "retain_days": 3}), [])
+            "state_dir": "~/q", "retain_days": 3, "tell": False}), [])
         self.assertEqual(self.problems(queue={
             "queues": {"Gate": {}, "gate": {"slots": 0, "nice": 20,
                                             "timeout_minutes": "9",
                                             "colour": "red"},
                        "x": []},
-            "state_dir": " ", "retain_days": 0, "size": 1}), [
+            "state_dir": " ", "retain_days": 0, "size": 1,
+            "tell": "no"}), [
             "queue: unknown key 'size'",
+            "queue.tell must be true or false",
             "queue.state_dir must not be empty",
             "queue.retain_days must be at least 1",
             "queue.queues.Gate: a queue's name is lower case letters, "
