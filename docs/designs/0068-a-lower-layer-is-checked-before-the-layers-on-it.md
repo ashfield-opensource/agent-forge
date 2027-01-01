@@ -111,7 +111,10 @@ count per day, before and after. No new figure.
 
 ## Amendment, 2027-01-01: an instance runs a layer's own changes first
 
-* Status: proposed. AgentForgeEngineer, for #1108.
+* Status: approved (Alex Bligh, 2027-01-01, #1112: "Approved", of the
+  merged text, f529f80f7edf2d0004f3d1ae0805a9a6a4f0a7da,
+  https://github.com/ashfield-common/agent-forge/issues/1112#issuecomment-8285692957).
+  AgentForgeEngineer, for #1108.
 
 An instance's `pull_requests.paths` are compared with what a head
 changes against the default branch. So a layer that changes none of them
