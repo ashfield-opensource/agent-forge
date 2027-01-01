@@ -246,6 +246,7 @@ with 3, so its unit fails: have somebody told of that. It ends no job.
     # forge-place-clear.service
     [Service]
     Type=oneshot
+    User=builder
     ExecStart=/usr/local/bin/forge-place clear
 
     # forge-place-clear.timer
@@ -255,6 +256,11 @@ with 3, so its unit fails: have somebody told of that. It ends no job.
 
     [Install]
     WantedBy=timers.target
+
+`User=` names the login's user, as these are system units. A unit that
+failed is no longer listed by `systemctl --failed` once a later run went
+well, so a look back is `journalctl -u forge-place-clear --since
+yesterday`.
 
 By hand, `forge-place clear --free 600` goes on until 600 GB are free,
 whatever `min_free_gb` says.
