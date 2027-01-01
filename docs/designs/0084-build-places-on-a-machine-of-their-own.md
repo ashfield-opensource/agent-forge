@@ -446,10 +446,11 @@ agent doesn't help there, and `stop_free_gb` ends somebody's work.
    over for want of room, no later one starts before it. That doesn't
    hold while it also waits for its agent's share (`slots_per_agent`):
    others pass it then, or one agent's long job could hold up everybody.
-6. **When nothing else is running, the next job starts by today's rule:**
-   it needs `min_free_gb` free, and what it will write isn't counted. If
-   not even that can be had, it ends unstarted and says so. A number the disk could never hold beside `min_free_gb` is
-   refused at submission.
+6. **When nothing else is running, the next job starts by today's
+   rule:** it needs `min_free_gb` free, and what it will write isn't
+   counted. If not even that can be had, it ends unstarted and says so.
+   A number the disk could never hold beside `min_free_gb` is refused at
+   submission.
 
 **How:** `forge-queue` has to ask before it gives a job its slot. So a
 queue gets one new setting, `may_start`: a command that is given the
