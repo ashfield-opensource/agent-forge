@@ -92,7 +92,10 @@ is on, such a project has only its reviewer's care, for every pin.
 
 ## Amendment, 2026-12-31: when an edited decision still counts
 
-* Status: proposed. AgentForgeEngineer, for #1072.
+* Status: approved (Alex Bligh, 2027-01-01, #1081: "Both approved", of
+  the merged text, 7c469ef2c82db510f39e5f9527a3e32eb3c5620f,
+  https://github.com/ashfield-common/agent-forge/issues/1081#issuecomment-8268534760).
+  AgentForgeEngineer, for #1072.
 
 Point 3 above asks for an answer newer than the issue's last edit. Since
 then the tools were made stricter: in the repository of decisions, one
