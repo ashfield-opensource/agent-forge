@@ -51,6 +51,12 @@ every container with its label.
 a disk that running jobs fill, or one nobody submits to any more, isn't
 looked at. It fails when it can't make the room.
 
+With `stop_free_gb` every running job also looks at the disk, twice a
+minute. Below that, one of them deletes kept folders as `clear` does; if
+that isn't enough and the running jobs are what fills the disk, the one
+whose folder grows most is ended. Never a second one before the first is
+gone and its folder can be deleted.
+
 With `job_memory_gb` the command runs in a systemd scope of its own that
 may take no more memory than that; if it does, all of it is ended and
 nothing else. This program stays outside, to say so and to clear up. Its
@@ -58,9 +64,10 @@ own `inside` is the scope's first step: it reads the limit back from the
 kernel, and becomes the command only if it holds.
 
 Exit status: `wait` and `run` give the command's own (128 + N for a
-signal N); 123 when it was ended for want of memory; 124 when it was
-ended at its time limit or for the pause; 125 when it was never started. Otherwise 2 for a request that is refused and
-3 for a failure of the machine.
+signal N); 122 when it was ended because the disk was nearly full; 123
+when it was ended for want of memory; 124 when it was ended at its time
+limit or for the pause; 125 when it was never started. Otherwise 2 for a
+request that is refused and 3 for a failure of the machine.
 """
 
 import argparse
@@ -80,6 +87,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 PROG = "forge-place"
@@ -97,6 +105,8 @@ AGENT_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,63}")
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 CLOCK_RE = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 CPUS_RE = re.compile(r"[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*")
+# A kept folder that is being deleted, beside its old place.
+GONE_RE = re.compile(r"[0-9]+\.gone-[0-9a-f]{8}")
 CONTAINER_RE = re.compile(r"[0-9a-f]{64}")
 CONTAINER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 # A job's name goes into lists and into a systemd unit's description.
@@ -130,7 +140,7 @@ WAITING = ("queued", "waiting")
 ENDED = ("done", "timed-out", "cancelled", "lost", "failed")
 STATES = (*WAITING, "running", *ENDED)
 REFUSED, BROKEN, ENDED_EARLY, NOT_STARTED = 2, 3, 124, 125
-NO_MEMORY = 123
+NO_MEMORY, NO_DISK = 123, 122
 # What the queue's own time limit needs beyond the pause and the
 # command's limit: for clearing the disk and for ending a job.
 SPARE_MINUTES = 30
@@ -147,6 +157,16 @@ POLL_S = 0.5
 OPEN_POLL_S = 15
 # How long a job that has ended may add up the size of its kept folder.
 MEASURE_S = 20
+# With `stop_free_gb`: how often a running job looks at the disk, how far
+# the two measurements of the jobs' folders are apart, and how long one
+# may take. Under CRAMPED_GB nothing waits for the second.
+LOOK_S, APART_S, MEASURE_RUNNING_S = 30, 60, 60
+CRAMPED_GB = 5
+PEEK_S = 1
+GB = 1e9
+# The size of the file the jobs tell each other about the disk in. It
+# keeps that size, so that a full disk still takes what is written.
+DISK_NOTE_BYTES = 4096
 # How long a command has between SIGTERM and SIGKILL. forge-queue gives
 # this whole program ten seconds when a job is cancelled.
 KILL_WAIT_S = 3
@@ -209,7 +229,7 @@ def clock_minutes(text):
 REQUIRED = ("state_dir", "queue_program", "queue_config", "repos", "cpus",
             "limit_minutes", "min_free_gb", "max_log_mb", "max_request_kb",
             "max_waiting", "docker_host", "keep_containers", "pause")
-OPTIONAL = ("docker", "job_memory_gb")
+OPTIONAL = ("docker", "job_memory_gb", "stop_free_gb")
 
 
 def read_json(path, what):
@@ -244,8 +264,11 @@ def load_settings(path):
                 "max_request_kb", "max_waiting"):
         need(whole(data[key], 1), "%s: %r isn't a whole number above 0",
              path, key)
-    need("job_memory_gb" not in data or whole(data["job_memory_gb"], 1),
-         "%s: 'job_memory_gb' isn't a whole number above 0", path)
+    for key in ("job_memory_gb", "stop_free_gb"):
+        need(key not in data or whole(data[key], 1),
+             "%s: %r isn't a whole number above 0", path, key)
+    need(data.get("stop_free_gb", 0) < data["min_free_gb"],
+         "%s: 'stop_free_gb' must be smaller than 'min_free_gb'", path)
     repos = data["repos"]
     need(isinstance(repos, dict) and repos, "%s: 'repos' names none", path)
     for name, repo in repos.items():
@@ -957,18 +980,27 @@ def remove_tree(path):
     return not os.path.lexists(path)
 
 
-def folder_size(path, until):
+def folder_size(path, until, halt=None):
     """(bytes on the disk, whether that is all of it) of `path`: a file
     with two names counts once, and adding up stops at `until`, by the
-    monotonic clock."""
+    monotonic clock, or when `halt` is set. What goes away meanwhile, as
+    in a build, is left out, and nothing else with it."""
     total, whole_of_it, seen, todo = 0, True, set(), [path]
     while todo:
+        folder = todo.pop()
         try:
-            with os.scandir(todo.pop()) as entries:
+            with os.scandir(folder) as entries:
                 for entry in entries:
-                    if time.monotonic() >= until:
+                    if time.monotonic() >= until or \
+                            halt is not None and halt.is_set():
                         return total, False
-                    got = entry.stat(follow_symlinks=False)
+                    try:
+                        got = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        whole_of_it = False
+                        continue
                     if stat.S_ISDIR(got.st_mode):
                         todo.append(entry.path)
                     elif got.st_nlink > 1:
@@ -976,6 +1008,8 @@ def folder_size(path, until):
                             continue
                         seen.add((got.st_dev, got.st_ino))
                     total += got.st_blocks * 512
+        except FileNotFoundError:
+            whole_of_it = whole_of_it and folder != path
         except OSError:
             whole_of_it = False
     return total, whole_of_it
@@ -1064,19 +1098,23 @@ def kept_folder(settings, agent):
 
 def clear_disk(settings, out, free=free_gb):
     """Delete kept folders nobody is using, the longest unused first,
-    until min_free_gb are free; whether they are."""
+    until min_free_gb are free; whether they are. Each is renamed first:
+    whoever deletes may be ended in the middle, and no job is to start in
+    what is left. The next one to clear deletes that before all else."""
     need(whole(settings.get("min_free_gb"), 1), "no 'min_free_gb'")
     state, least = settings["state_dir"], settings["min_free_gb"]
     base = os.path.join(state, "kept")
     with contextlib.closing(lock(os.path.join(state, "clear.lock"))):
-        if free(state) >= least:
-            return True
         found = []
         for agent in sorted(os.listdir(base)):
             for name in sorted(os.listdir(os.path.join(base, agent))):
+                if GONE_RE.fullmatch(name):
+                    remove_tree(os.path.join(base, agent, name))
                 if re.fullmatch(r"[0-9]+\.lock", name):
                     path = os.path.join(base, agent, name)
                     found.append((os.stat(path).st_mtime, path))
+        if free(state) >= least:
+            return True
         for _, path in sorted(found):
             folder = path[:-len(".lock")]
             if not os.path.isdir(folder):
@@ -1085,10 +1123,11 @@ def clear_disk(settings, out, free=free_gb):
             if held is None:
                 continue
             with contextlib.closing(held):
-                gone = remove_tree(folder)
+                aside = "%s.gone-%s" % (folder, os.urandom(4).hex())
+                os.rename(folder, aside)
+                gone = remove_tree(aside)
                 with contextlib.suppress(OSError):
-                    # Its time stays: what couldn't be deleted is still
-                    # the longest unused.
+                    # Its time stays: no job has used it since.
                     was = os.fstat(held.fileno())
                     mark(held, "")
                     os.utime(held.fileno(),
@@ -1122,6 +1161,233 @@ def clear(path, gb, out, free=free_gb):
     return 0
 
 
+class DiskWatch:
+    """With `stop_free_gb`: what a running job does for the disk beside
+    its command, in a thread of its own. One job at a time acts, under
+    disk.lock. The one it ends reads so in disk.json, where it stays
+    until that job is gone, whoever acts by then."""
+
+    def __init__(self, settings, ticket, out):
+        self.settings, self.ticket, self.out = settings, ticket, out
+        self.state = settings["state_dir"]
+        self.path = os.path.join(self.state, "disk.json")
+        self.over = threading.Event()
+        self.began, self.told = time.time(), set()
+        self.thread = None
+        # Its room is taken now, while there is some.
+        held = self.lock()
+        if held is not None:
+            with contextlib.closing(held):
+                self.write(self.read())
+
+    def start(self):
+        thread = threading.Thread(target=self.run, daemon=True)
+        try:
+            thread.start()
+        except RuntimeError as err:
+            self.say("can't look after the disk: %s" % err)
+            return
+        self.thread = thread
+
+    def stop(self):
+        self.over.set()
+        if self.thread is not None:
+            self.thread.join(PEEK_S)
+
+    def run(self):
+        while not self.over.wait(LOOK_S):
+            try:
+                self.look()
+            except Exception as err:  # whatever it is, the next may go well
+                self.say("can't look after the disk: %s: %s" % (
+                    type(err).__name__, err))
+
+    def say(self, text):
+        """In the job's log, once, and not when the job is over: a thread
+        that prints as the program ends can bring it down."""
+        if text not in self.told and not self.over.is_set():
+            self.told.add(text)
+            with contextlib.suppress(OSError):
+                self.out("%s: %s" % (PROG, text))
+
+    def free(self):
+        return free_gb(self.state)
+
+    def lock(self):
+        return lock(os.path.join(self.state, "disk.lock"), wait=False)
+
+    def read(self):
+        """{} also for one that is damaged: then no job has read in it
+        that it is to end."""
+        try:
+            with open(self.path, "rb") as handle:
+                said = json.loads(handle.read(DISK_NOTE_BYTES))
+        except (OSError, ValueError, RecursionError):
+            return {}
+        return said if isinstance(said, dict) else {}
+
+    def write(self, said):
+        data = json.dumps(said).encode().ljust(DISK_NOTE_BYTES)
+        need(len(data) == DISK_NOTE_BYTES, "%s: too much to write", self.path)
+        handle = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC,
+                         0o600)
+        try:
+            if os.pwrite(handle, data, 0) != len(data):
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        finally:
+            os.close(handle)
+
+    def asked(self):
+        """Why this job is to end, or None."""
+        said = self.read()
+        if said.get("ticket") != self.ticket:
+            return None
+        return str(said.get("text"))
+
+    def in_use(self):
+        """{ticket: (its kept folder, whether its job reads disk.json)} of
+        the jobs that have one. Under clear.lock, as `kept_folder` may
+        meet a lock this takes for a moment."""
+        base, found = os.path.join(self.state, "kept"), {}
+        with contextlib.closing(lock(os.path.join(self.state,
+                                                  "clear.lock"))):
+            for agent in os.listdir(base):
+                for name in os.listdir(os.path.join(base, agent)):
+                    if not re.fullmatch(r"[0-9]+\.lock", name):
+                        continue
+                    path = os.path.join(base, agent, name)
+                    held = lock(path, wait=False)
+                    if held is not None:
+                        held.close()
+                        continue
+                    with open(path, encoding="utf-8") as handle:
+                        note = folder_note(handle)
+                    found[str(note.get("ticket"))] = (
+                        path[:-len(".lock")], note.get("listens") is True)
+        return found
+
+    def gone(self, ticket):
+        """Whether the job that was ended has left nothing: no folder in
+        use, no container and no scope. What a killed one left is ended
+        here, as its place's next job would."""
+        if ticket in self.in_use():
+            return False
+        base = os.path.join(self.state, "places")
+        for name in os.listdir(base):
+            path = os.path.join(base, name)
+            with open(path, encoding="utf-8") as handle:
+                if handle.read().strip() != ticket:
+                    continue
+            held = lock(path, wait=False)
+            if held is None:
+                return False
+            with contextlib.closing(held):
+                held.seek(0)
+                if held.read().strip() != ticket:
+                    continue
+                if self.settings.get("job_memory_gb"):
+                    end_scope(ticket)
+                end_labelled(self.settings, ticket)
+                mark(held, "")
+        return True
+
+    def look(self):
+        said, least = self.read(), self.settings["stop_free_gb"]
+        other = said.get("outside")
+        if isinstance(other, (int, float)) and other >= self.began:
+            self.say("the disk is nearly full, and the folders of the jobs "
+                     "here don't account for it, so none is ended; builds "
+                     "may fail for want of room")
+        if self.free() >= least:
+            return
+        held = self.lock()
+        if held is None:
+            return
+        with contextlib.closing(held):
+            said = self.read()
+            if said.get("ticket"):
+                if not self.gone(str(said["ticket"])):
+                    return
+                clear_disk(self.settings, self.out_once, lambda _: self.free())
+                said = {k: v for k, v in said.items() if k == "outside"}
+                self.write(said)
+            elif self.free() < least:
+                clear_disk(self.settings, self.out_once, lambda _: self.free())
+            if self.free() >= least or self.over.is_set():
+                return
+            jobs = {ticket: folder for ticket, (folder, listens)
+                    in self.in_use().items() if listens}
+            ticket, text = self.choose(jobs) if jobs else (None, None)
+            if self.over.is_set() or text is None:
+                return
+            if ticket is None:
+                self.write(dict(said, outside=time.time()))
+                return
+            # One that has ended by itself makes room too.
+            if not set(jobs) <= set(self.in_use()):
+                return
+            self.write(dict(said, ticket=ticket, text=text))
+
+    def out_once(self, text):
+        self.say(text.removeprefix(PROG + ": "))
+
+    def measure(self, jobs, hurry=False):
+        """{ticket: (bytes, whether it was cut short)} of the folders, all
+        at once. With `hurry`, until next to nothing is free."""
+        until, halt, got = time.monotonic() + MEASURE_RUNNING_S, \
+            threading.Event(), {}
+
+        def one(ticket, folder):
+            size, all_of_it = folder_size(folder, until, halt)
+            # What can't be read is left out both times, and no matter.
+            got[ticket] = size, not all_of_it and (
+                halt.is_set() or time.monotonic() >= until)
+        threads = [threading.Thread(target=one, args=each, daemon=True)
+                   for each in jobs.items()]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            while thread.is_alive():
+                thread.join(PEEK_S)
+                if self.over.is_set() or hurry and self.free() < CRAMPED_GB:
+                    halt.set()
+        return got
+
+    def choose(self, jobs):
+        """(ticket, why) of the job to end; (None, why) when their
+        folders don't account for what is written, and (None, None) when
+        none need end."""
+        began, before = time.monotonic(), self.free()
+        first = self.measure(jobs)
+        while self.free() >= CRAMPED_GB and \
+                time.monotonic() < began + APART_S:
+            if self.over.wait(PEEK_S):
+                return None, None
+        after, apart = self.free(), time.monotonic() - began
+        second = self.measure(jobs, hurry=True) if after >= CRAMPED_GB \
+            else {}
+        now = self.free()
+        if self.over.is_set() or now >= self.settings["stop_free_gb"]:
+            return None, None
+        head = "ended because the disk was nearly full: %.0f GB were free" \
+            % now
+        if now < CRAMPED_GB:
+            size, ticket = max(
+                (max(each.get(t, (0, True))[0] for each in (first, second)),
+                 t) for t in jobs)
+            return ticket, "%s, and its folder was the largest, with at " \
+                "least %.1f GB" % (head, size / GB)
+        if not second or after >= before:
+            return None, None
+        grown = {t: 0 if first[t][1] or second[t][1]
+                 else max(0, second[t][0] - first[t][0]) / GB for t in jobs}
+        if sum(grown.values()) * 2 < before - after:
+            return None, "not the folders, as far as they were measured"
+        ticket = max(grown, key=grown.get)
+        return ticket, "%s, and its folder had grown most, by %.1f GB in " \
+            "%.0f seconds" % (head, grown[ticket], apart)
+
+
 def take_place(settings, sleep=time.sleep):
     """(number, lock) of a free place. forge-queue lets no more jobs run
     than there are places, so one is free, or is just being left."""
@@ -1146,11 +1412,12 @@ def mark(place, ticket):
 
 
 def supervise(settings, command, env, sink, clock=now_utc, sleep=time.sleep,
-              ticket=None):
-    """Run `command` to its end, its time limit or the pause; (exit
-    status, why it was ended or None). Its output goes to `sink` until
-    max_log_mb are full. With job_memory_gb it runs in the scope of
-    `ticket`, or not at all: Broken when that can't be had."""
+              ticket=None, asked=lambda: None):
+    """Run `command` to its end, its time limit, the pause or what
+    `asked` gives; (exit status, why it was ended or None). Its output
+    goes to `sink` until max_log_mb are full. With job_memory_gb it runs
+    in the scope of `ticket`, or not at all: Broken when that can't be
+    had."""
     limit, ready, tell, argv = settings.get("job_memory_gb"), None, (), command
     if limit:
         ready, passed = os.pipe()
@@ -1198,7 +1465,7 @@ def supervise(settings, command, env, sink, clock=now_utc, sleep=time.sleep,
                      .encode())
         return not ended
 
-    why, ended = None, False
+    why, ended, early = None, False, ENDED_EARLY
     if limit:
         try:
             # Nothing, when the last who could write has gone.
@@ -1222,6 +1489,10 @@ def supervise(settings, command, env, sink, clock=now_utc, sleep=time.sleep,
                 why = "ended for the pause at %s" % clock_text(
                     settings["pause"][1])
                 break
+            why = asked()
+            if why:
+                early = NO_DISK
+                break
             if ended:
                 sleep(POLL_S)
             else:
@@ -1233,7 +1504,7 @@ def supervise(settings, command, env, sink, clock=now_utc, sleep=time.sleep,
         pass
     code = child.wait()
     child.stdout.close()
-    return (ENDED_EARLY if why else 128 - code if code < 0 else code), why
+    return (early if why else 128 - code if code < 0 else code), why
 
 
 def of_own_group(name, cgroup="/proc/self/cgroup", root="/sys/fs/cgroup"):
@@ -1304,7 +1575,7 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
 
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0,
                                             0)
-    started, place, kept = False, None, None
+    started, place, kept, watch, full = False, None, None, None, None
     kills = memory_kills()
     try:
         number, place = take_place(settings, sleep)
@@ -1319,7 +1590,7 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
             mark(place, ticket)
             os.sched_setaffinity(0, cpu_set(settings["cpus"][number]))
             kept, folder = kept_folder(settings, agent)
-            note_folder(kept, ticket=ticket)
+            note_folder(kept, ticket=ticket, listens=False)
             while True:
                 if paused(settings, clock()):
                     text = "waits for the places to open at %s" % clock_text(
@@ -1334,6 +1605,9 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
                         "left to delete" % settings["min_free_gb"])
                 if not paused(settings, clock()):
                     break
+            if settings.get("stop_free_gb"):
+                watch = DiskWatch(settings, ticket, out)
+                note_folder(kept, listens=True)
         except (Broken, OSError) as err:
             return unstarted(str(err))
         env = {key: value for key, value in environ.items()
@@ -1345,9 +1619,12 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
             env.update(FORGE_PLACE_MEMORY="%dg" % limit)
         note("")
         started = True
+        if watch:
+            watch.start()
         try:
-            code, why = supervise(settings, command, env, sink, clock, sleep,
-                                  ticket)
+            code, why = supervise(
+                settings, command, env, sink, clock, sleep, ticket,
+                *([watch.asked] if watch else []))
             if limit and not why and out_of_memory(ticket):
                 # systemd's word is the same for both.
                 code, why = NO_MEMORY, (
@@ -1361,7 +1638,10 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
             note_folder(kept, bytes=size, all=all_of_it,
                         at=time_text(clock().timestamp()))
         os.utime(kept.fileno())
-        if why:
+        if why and code == NO_DISK:
+            # Said at the end: there may be no room for it now.
+            full = why
+        elif why:
             out("%s: %s" % (PROG, why))
             note(why)
         return code
@@ -1383,6 +1663,8 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
             out("%s: %s" % (PROG, text))
         return 128 + signal.SIGTERM
     finally:
+        if watch:
+            watch.stop()
         if started:
             with contextlib.suppress(ValueError):
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -1411,6 +1693,14 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
         for held in (kept, place):
             if held is not None:
                 held.close()
+        if full:
+            # Its own folder may go now too. Without that there may be no
+            # room for the log, nor for forge-queue to write the job's end.
+            with contextlib.suppress(Broken, OSError):
+                clear_disk(settings, out, lambda _: watch.free())
+            note(full)
+            with contextlib.suppress(OSError):
+                out("%s: %s" % (PROG, full))
 
 
 def close(path, out, clock=now_utc):

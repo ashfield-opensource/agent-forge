@@ -805,8 +805,8 @@ class Gate(Place):
                          ("waiting", False, "waits for the places"))
 
 
-class Run(Place):
-    """What a job runs in its place."""
+class Job(Place):
+    """One job, run in this process."""
 
     def setUp(self):
         super().setUp()
@@ -835,6 +835,10 @@ class Run(Place):
     def note(self):
         return json.loads(self.text("state/queue/build/%s/place.json"
                                     % TICKET))
+
+
+class Run(Job):
+    """What a job runs in its place."""
 
     def test_the_command_gets_its_place(self):
         self.save(docker_host="unix:///run/other.sock")
@@ -1301,6 +1305,592 @@ NO_MEMORY = ("ended for want of memory: it took more than its limit of 3 GB, "
              "or the machine had none left")
 
 
+class Disk(Job):
+    """`stop_free_gb`, on a small disk: a GB is a million bytes, and what
+    isn't in the kept folders or `self.other` is free."""
+
+    JOBS = ("build-20261231T080000Z-00%02d" % n for n in range(99))
+    SIZE = 20
+
+    def setUp(self):
+        super().setUp()
+        self.other = 0
+        for name, value in (
+                ("GB", 1e6), ("LOOK_S", 0.02), ("APART_S", 0.05),
+                ("PEEK_S", 0.01), ("CRAMPED_GB", 2), ("free_gb", self.free)):
+            patch = mock.patch.object(fp, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.save(min_free_gb=10, stop_free_gb=8)
+
+    def free(self, path):
+        used = fp.folder_size(os.path.join(self.state, "kept"),
+                              time.monotonic() + 60)[0]
+        return self.SIZE - self.other - used / 1e6
+
+    def write(self, folder, mb):
+        with open(os.path.join(folder, "f%d" % len(os.listdir(folder))),
+                  "wb") as handle:
+            handle.write(os.urandom(int(mb * 1000000)))
+
+    def job(self, agent, n, mb, listens=True, place=None):
+        """Another running job, as its files and locks show it."""
+        ticket = next(self.JOBS)
+        folder = self.folder(agent, n, n)
+        self.write(folder, mb)
+        kept = fp.lock(folder + ".lock")
+        self.addCleanup(kept.close)
+        fp.note_folder(kept, ticket=ticket, listens=listens)
+        held = None
+        if place is not None:
+            held = fp.lock(os.path.join(self.state, "places", str(place)))
+            self.addCleanup(held.close)
+            fp.mark(held, ticket)
+        return ticket, folder, kept, held
+
+    def watch(self, ticket=TICKET):
+        os.makedirs(os.path.join(self.state, "places"), exist_ok=True)
+        os.makedirs(os.path.join(self.state, "kept"), exist_ok=True)
+        return fp.DiskWatch(self.load(), ticket, self.lines.append)
+
+    def look(self, watch, *between):
+        """One look, with `between` done once the first measurement is."""
+        real, todo = watch.measure, list(between)
+
+        def measure(*args, **how):
+            got = real(*args, **how)
+            while todo:
+                todo.pop(0)()
+            return got
+        with mock.patch.object(watch, "measure", measure):
+            watch.look()
+        return watch.read().get("ticket")
+
+    def test_the_one_that_grows_most_is_asked_to_end(self):
+        one, two = self.job("One", 0, 7), self.job("Two", 0, 6)
+        watch = self.watch()
+        self.assertEqual(self.look(watch, lambda: self.write(one[1], 0.5),
+                                   lambda: self.write(two[1], 1.5)), two[0])
+        self.assertRegex(self.watch(two[0]).asked(), (
+            r"^ended because the disk was nearly full: 5 GB were free, and "
+            r"its folder had grown most, by 1\.5 GB in \d+ seconds$"))
+        self.assertIsNone(self.watch(one[0]).asked())
+
+    def test_kept_folders_nobody_uses_go_first(self):
+        one, old = self.job("One", 0, 9), self.folder("Two", 0, 1)
+        self.write(old, 5)
+        watch = self.watch()
+        with mock.patch.object(watch, "choose") as choose:
+            self.assertIsNone(self.look(watch))
+        choose.assert_not_called()
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(one[1]))
+        self.assertEqual(self.lines, [
+            "forge-place: deleted the kept folder Two/0 to make room"])
+
+    def test_with_enough_free_nothing_is_done(self):
+        self.job("One", 0, 5)
+        old = self.folder("Two", 0, 1)
+        self.write(old, 5)
+        watch = self.watch()
+        with mock.patch.object(watch, "lock") as lock:
+            self.assertIsNone(self.look(watch))
+        lock.assert_not_called()
+        self.assertTrue(os.path.exists(old))
+
+    def test_nobody_ends_when_it_no_longer_falls(self):
+        one = self.job("One", 0, 13)
+        self.assertIsNone(self.look(self.watch()))
+
+        # One grows, and something else makes more room than that.
+        def less():
+            self.other = -3
+        self.assertIsNone(self.look(
+            self.watch(), lambda: self.write(one[1], 1), less))
+        self.assertEqual(self.lines, [])
+
+    def test_nobody_ends_when_something_else_fills_it_and_all_say_so(self):
+        one, mine = self.job("One", 0, 12.5), self.watch()
+        other = self.watch(one[0])
+
+        def more():
+            self.other = 3
+        self.assertIsNone(self.look(mine, more, lambda: self.write(
+            one[1], 1)))
+        self.assertEqual(self.lines, [])
+        with mock.patch.object(fp.DiskWatch, "lock", lambda self: None):
+            for _ in range(2):
+                mine.look()
+                other.look()
+            self.assertEqual(len(self.lines), 2)
+            self.assertIn("don't account for it", self.lines[0])
+            # One that starts later isn't told of what was.
+            self.watch().look()
+        self.assertEqual(len(self.lines), 2)
+
+    def test_half_of_it_is_enough(self):
+        one = self.job("One", 0, 12.5)
+
+        def more(mb):
+            self.other += mb
+        self.assertIsNone(self.look(self.watch(), lambda: more(1.2),
+                                    lambda: self.write(one[1], 1)))
+        self.assertEqual(self.look(self.watch(), lambda: more(0.8),
+                                   lambda: self.write(one[1], 1)), one[0])
+
+    def test_with_next_to_nothing_free_the_largest_ends_at_once(self):
+        one, two = self.job("One", 0, 8), self.job("Two", 0, 10.5)
+        with mock.patch.object(fp, "APART_S", 600):
+            self.assertEqual(self.look(self.watch()), two[0])
+        self.assertRegex(self.watch(two[0]).asked(), r"^ended because the "
+                         r"disk was nearly full: 1 GB were free, and its "
+                         r"folder was the largest, with at least 10\.5 GB$")
+        self.assertNotEqual(one[0], two[0])
+
+    def test_it_doesnt_wait_when_that_comes_in_the_minute(self):
+        self.job("One", 0, 6)
+        two = self.job("Two", 0, 7)
+        with mock.patch.object(fp, "APART_S", 600):
+            self.assertEqual(self.look(self.watch(), lambda: self.write(
+                two[1], 6)), two[0])
+
+    def test_nor_in_the_second_measurement(self):
+        one = self.job("One", 0, 13)
+        watch = self.watch()
+        real, began = fp.folder_size, []
+
+        def slow(path, until, halt=None):
+            if halt is None:
+                return real(path, until)
+            began.append(path)
+            if len(began) == 2:
+                self.other = 6
+                self.assertTrue(halt.wait(30))
+                return 5, False
+            return real(path, until)
+        start = time.monotonic()
+        with mock.patch.object(fp, "folder_size", slow):
+            watch.look()
+        self.assertLess(time.monotonic() - start, 20)
+        self.assertEqual(watch.read()["ticket"], one[0])
+        self.assertIn("at least 13.0 GB", watch.read()["text"])
+
+    def test_a_measurement_cut_short_is_no_growth(self):
+        one, two = self.job("One", 0, 6), self.job("Two", 0, 7)
+        real = fp.folder_size
+
+        def cut(path, until, halt=None):
+            size = real(path, time.monotonic() + 60)[0]
+            if halt is None or path != one[1]:
+                return size, True
+            time.sleep(max(0, until - time.monotonic()))
+            return size, False
+        with mock.patch.object(fp, "folder_size", cut), \
+                mock.patch.object(fp, "MEASURE_RUNNING_S", 0.1):
+            self.assertEqual(self.look(
+                self.watch(), lambda: self.write(one[1], 1),
+                lambda: self.write(two[1], 1.5)), two[0])
+            os.unlink(os.path.join(self.state, "disk.json"))
+            self.assertIsNone(self.look(
+                self.watch(), lambda: self.write(one[1], 1.2),
+                lambda: self.write(two[1], 0.1)))
+
+    def test_what_cant_be_read_doesnt_hide_the_growth(self):
+        one = self.job("One", 0, 13)
+        real = fp.folder_size
+
+        def part(path, until, halt=None):
+            return real(path, until)[0], halt is None
+        with mock.patch.object(fp, "folder_size", part):
+            self.assertEqual(self.look(self.watch(), lambda: self.write(
+                one[1], 1)), one[0])
+
+    def test_one_that_wouldnt_read_it_isnt_asked(self):
+        self.job("One", 0, 13, listens=False)
+        two = self.job("Two", 0, 0.1)
+        watch = self.watch()
+        with mock.patch.object(watch, "choose", wraps=watch.choose) as chose:
+            self.look(watch)
+        chose.assert_called_once_with({two[0]: two[1]})
+
+    def test_one_that_ends_by_itself_is_enough(self):
+        one, two = self.job("One", 0, 6), self.job("Two", 0, 7)
+        self.assertIsNone(self.look(
+            self.watch(), lambda: self.write(one[1], 2),
+            lambda: self.write(two[1], 1), one[2].close))
+
+    def test_no_second_one_before_the_first_is_gone(self):
+        one = self.job("One", 0, 8, place=0)
+        two = self.job("Two", 0, 7, place=1)
+        watch = self.watch()
+        self.assertEqual(self.look(watch, lambda: self.write(one[1], 1)),
+                         one[0])
+        # Whoever acts next, and however much the other writes.
+        later = self.watch()
+
+        def again():
+            with mock.patch.object(later, "choose") as choose:
+                choose.return_value = None, None
+                later.look()
+            return choose.called, later.read().get("ticket")
+        self.assertEqual(again(), (False, one[0]))
+        # Its folder is free, its place isn't.
+        one[2].close()
+        self.assertEqual(again(), (False, one[0]))
+        # It was killed, and docker can't end what it left.
+        one[3].close()
+        self.running((ONE, "left"))
+        with open(os.path.join(self.dir, "docker.fails"), "w"):
+            pass
+        with self.assertRaises(fp.Broken):
+            again()
+        self.assertEqual(later.read()["ticket"], one[0])
+        os.unlink(os.path.join(self.dir, "docker.fails"))
+        # Its containers are ended, then its folder goes: room enough.
+        self.assertEqual(again(), (False, None))
+        self.assertIn("rm --force --volumes " + ONE, self.docker_calls())
+        self.assertEqual(self.text("state/places/0"), "")
+        self.assertFalse(os.path.exists(one[1]))
+        self.assertTrue(os.path.exists(two[1]))
+
+    def test_a_folder_still_in_use_keeps_it_too(self):
+        one = self.job("One", 0, 13)
+        watch = self.watch()
+        self.assertEqual(self.look(watch, lambda: self.write(one[1], 1)),
+                         one[0])
+        self.assertFalse(watch.gone(one[0]))
+        one[2].close()
+        self.assertTrue(watch.gone(one[0]))
+
+    def test_a_killed_ones_scope_is_ended_too(self):
+        self.save(job_memory_gb=1)
+        one = self.job("One", 0, 1, place=0)
+        for handle in one[2:]:
+            handle.close()
+        with mock.patch.object(fp, "end_scope") as ended:
+            self.assertTrue(self.watch().gone(one[0]))
+        ended.assert_called_once_with(one[0])
+
+    def test_a_place_that_was_taken_anew_meanwhile_is_left_alone(self):
+        one = self.job("One", 0, 1, place=0)
+        for handle in one[2:]:
+            handle.close()
+        watch, real = self.watch(), fp.lock
+
+        def taken(path, wait=True):
+            held = real(path, wait)
+            if os.path.dirname(path).endswith("places"):
+                fp.mark(held, TICKET)
+            return held
+        with mock.patch.object(fp, "lock", taken):
+            self.assertTrue(watch.gone(one[0]))
+        self.assertEqual(self.text("state/places/0"), TICKET)
+        self.assertEqual(self.docker_calls(), [])
+
+    def test_a_job_that_starts_meets_no_lock_of_its_own(self):
+        """A folder's lock is only tried under clear.lock, for which a
+        job waits before it takes every folder to be in use."""
+        self.job("One", 0, 1)
+        watch, seen = self.watch(), []
+        asks = threading.Thread(target=lambda: seen.append(watch.in_use()))
+        with fp.lock(os.path.join(self.state, "clear.lock")):
+            asks.start()
+            asks.join(0.3)
+            self.assertEqual(seen, [])
+        asks.join(30)
+        self.assertEqual(len(seen[0]), 1)
+
+    def test_room_made_meanwhile_ends_nobody(self):
+        one, watch = self.job("One", 0, 13), self.watch()
+        real, calls = watch.measure, []
+
+        def measure(*args, **how):
+            got = real(*args, **how)
+            calls.append(1)
+            if len(calls) == 1:
+                self.write(one[1], 1)
+            else:
+                self.other = -5
+            return got
+        with mock.patch.object(watch, "measure", measure):
+            watch.look()
+        self.assertEqual((len(calls), watch.read()), (2, {}))
+
+    def test_the_end_of_the_job_ends_a_measurement(self):
+        one, watch = self.job("One", 0, 1), self.watch()
+        began = time.monotonic()
+        with mock.patch.object(fp, "folder_size", lambda path, until, halt: (
+                halt.wait(30), False)):
+            threading.Timer(0.1, watch.over.set).start()
+            self.assertTrue(watch.measure({one[0]: one[1]})[one[0]][1])
+        self.assertLess(time.monotonic() - began, 20)
+        halt = threading.Event()
+        halt.set()
+        self.assertEqual(fp.folder_size(one[1], time.monotonic() + 60, halt),
+                         (0, False))
+
+    def test_a_full_disk_doesnt_stop_it(self):
+        def full(text):
+            raise OSError(28, "No space left on device")
+        fp.DiskWatch(self.load(), TICKET, full).say("x")
+
+    def test_a_job_says_whether_it_reads_the_file(self):
+        listens = ["sh", "-c", 'grep -o "listens.: [a-z]*" '
+                   '"$FORGE_PLACE_CACHE.lock"']
+        self.assertEqual(self.go(*listens), 0)
+        del self.settings["stop_free_gb"]
+        self.save()
+        self.assertEqual(self.go(*listens), 0)
+        self.assertEqual(self.sunk.decode().splitlines(), [
+            'listens": true', 'listens": false'])
+
+    def test_nothing_looks_any_more_when_the_job_is_over(self):
+        made, real = [], fp.DiskWatch
+
+        def watch(*args):
+            made.append(real(*args))
+            return made[-1]
+        with mock.patch.object(fp, "DiskWatch", watch):
+            self.assertEqual(self.go("true"), 0)
+        made[0].thread.join(10)
+        self.assertFalse(made[0].thread.is_alive())
+
+    def test_it_must_be_under_the_other_limit(self):
+        for wrong in (10, 11, 0, 1.5, "8", True, None):
+            self.save(stop_free_gb=wrong)
+            with self.assertRaisesRegex(fp.Broken, "stop_free_gb"):
+                self.load()
+
+    def test_one_acts_at_a_time(self):
+        one = self.job("One", 0, 13)
+        mine, other = self.watch(), self.watch()
+        seen = []
+
+        def meanwhile():
+            with mock.patch.object(other, "choose") as choose:
+                other.look()
+                seen.append(choose.called)
+            self.write(one[1], 1)
+        self.assertEqual(self.look(mine, meanwhile), one[0])
+        self.assertEqual(seen, [False])
+
+    def test_the_file_takes_no_more_room_later(self):
+        watch = self.watch()
+        path = os.path.join(self.state, "disk.json")
+        size = os.path.getsize(path)
+        inode = os.stat(path).st_ino
+        watch.write({"ticket": TICKET, "text": "x" * 300})
+        self.assertEqual((os.path.getsize(path), os.stat(path).st_ino),
+                         (size, inode))
+        self.assertEqual(watch.asked(), "x" * 300)
+        # A later job finds it, and leaves what it says.
+        self.assertEqual(self.watch().asked(), "x" * 300)
+        for damaged in (b"{", b"[]", b""):
+            with open(path, "wb") as handle:
+                handle.write(damaged)
+            self.assertIsNone(watch.asked())
+
+    def test_the_job_itself(self):
+        """Its own forge-place may be the one that ends it."""
+        self.running((ONE, "its"))
+        stays = self.job("Two", 0, 1)
+        code = self.go(sys.executable, "-uc", (
+            "import os, time\nprint('began')\n"
+            "for n in range(400):\n"
+            "    open(os.path.join(os.environ['FORGE_PLACE_CACHE'], "
+            "str(n)), 'wb').write(os.urandom(100000))\n"
+            "    time.sleep(0.02)"))
+        self.assertEqual(code, fp.NO_DISK)
+        self.assertEqual(self.sunk, b"began\n")
+        self.assertIn("ended because the disk was nearly full",
+                      self.note()["text"])
+        self.assertEqual(self.lines[-1],
+                         "forge-place: " + self.note()["text"])
+        # Its folder went before that was written, as it had to.
+        self.assertIn("forge-place: deleted the kept folder One/0 to make "
+                      "room", self.lines[:-1])
+        self.assertTrue(os.path.exists(stays[1]))
+        self.assertIn("rm --force --volumes " + ONE, self.docker_calls())
+        # The next starts as ever, and isn't the one that is meant.
+        other = self.environ["FORGE_QUEUE_TICKET"] = next(self.JOBS)
+        os.makedirs(os.path.join(self.state, "queue", "build", other))
+        self.assertEqual(self.go("sleep", "0.3"), 0)
+
+    def measuring(self, *command):
+        """`command` in a job whose folder takes long to measure, started
+        so that it can see {dir}/measuring when that has begun."""
+        real = fp.folder_size
+        self.other = 15
+
+        def slow(path, until, halt=None):
+            if halt is None:
+                return real(path, until)
+            with open(os.path.join(self.dir, "measuring"), "w"):
+                pass
+            halt.wait(30)
+            return 0, False
+        began = time.monotonic()
+        with mock.patch.object(fp, "folder_size", slow):
+            code = self.go("sh", "-c", 'while ! [ -e "%s/measuring" ]; do '
+                           'sleep 0.05; done; echo told; %s' % (
+                               self.dir, " ".join(command)))
+        self.assertLess(time.monotonic() - began, 20)
+        return code
+
+    def test_the_log_and_the_end_dont_wait_for_it(self):
+        self.assertEqual(self.measuring("exit 4"), 4)
+        self.assertEqual(self.sunk, b"told\n")
+
+    def test_nor_does_the_time_limit(self):
+        self.save(limit_minutes=1)
+        real = fp.load_settings
+        with mock.patch.object(fp, "load_settings", lambda path: dict(
+                real(path), limit_minutes=0.03)):
+            self.assertEqual(self.measuring("exec sleep 60"),
+                             fp.ENDED_EARLY)
+        self.assertIn("time limit", self.note()["text"])
+
+    def test_nor_does_a_cancel(self):
+        old = signal.signal(signal.SIGTERM, fp.stopped)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        self.assertEqual(self.measuring("kill -TERM %d; exec sleep 60"
+                                        % os.getpid()),
+                         128 + signal.SIGTERM)
+
+    def test_what_goes_wrong_is_said_once_and_tried_again(self):
+        watch, looks = self.watch(), []
+
+        def look():
+            looks.append(1)
+            if len(looks) == 4:
+                watch.over.set()
+            if len(looks) == 2:
+                raise KeyError(1)
+            raise fp.Broken("docker ps: no daemon")
+        with mock.patch.object(watch, "look", look):
+            watch.run()
+        self.assertEqual((len(looks), self.lines), (4, [
+            "forge-place: can't look after the disk: Broken: docker ps: no "
+            "daemon", "forge-place: can't look after the disk: KeyError: 1"]))
+
+    def test_a_thread_that_cant_start_is_said(self):
+        with mock.patch.object(threading.Thread, "start",
+                               side_effect=RuntimeError("no more")):
+            self.assertEqual(self.go("true"), 0)
+        self.assertEqual(self.lines, [
+            "forge-place: can't look after the disk: no more"])
+
+    def test_files_that_come_and_go_dont_change_the_size(self):
+        folder = self.folder("One", 0, 1)
+        for n in range(300):
+            self.write(folder, 0.01)
+        still = fp.folder_size(folder, time.monotonic() + 60)
+        self.assertTrue(still[1])
+        over = threading.Event()
+
+        def build():
+            while not over.is_set():
+                names = [os.path.join(folder, "tmp%d" % n)
+                         for n in range(50)]
+                for name in names:
+                    open(name, "w").close()
+                for name in names:
+                    os.unlink(name)
+        builds = threading.Thread(target=build)
+        builds.start()
+        try:
+            for _ in range(30):
+                size = fp.folder_size(folder, time.monotonic() + 60)[0]
+                self.assertLess(abs(size - still[0]), 100000)
+        finally:
+            over.set()
+            builds.join()
+
+    def test_one_that_vanished_hides_nothing_and_one_unreadable_says_so(
+            self):
+        folder = self.folder("One", 0, 1)
+        real = os.scandir
+
+        class Entry:
+            def __init__(self, entry):
+                self.entry, self.path = entry, entry.path
+
+            def stat(self, **how):
+                if self.entry.name.startswith("f"):
+                    raise error
+                return self.entry.stat(**how)
+
+        def scandir(path):
+            found = sorted(real(path), key=lambda e: e.name)
+            return contextlib.nullcontext([Entry(e) for e in found])
+        self.write(folder, 1)
+        with open(os.path.join(folder, "g"), "wb") as handle:
+            handle.write(os.urandom(1000000))
+        for error, whole in ((FileNotFoundError(), True),
+                             (PermissionError(), False)):
+            with mock.patch.object(fp.os, "scandir", scandir):
+                size, all_of_it = fp.folder_size(folder,
+                                                 time.monotonic() + 60)
+            self.assertIs(all_of_it, whole)
+            self.assertTrue(1000000 <= size < 1100000, size)
+        # A folder that is gone, and one that isn't there at all.
+        with mock.patch.object(fp.os, "scandir", lambda path: real(
+                path if path == folder else "/nonexistent")):
+            self.assertIs(fp.folder_size(folder, time.monotonic() + 60)[1],
+                          True)
+        self.assertEqual(fp.folder_size("/nonexistent",
+                                        time.monotonic() + 60), (0, False))
+
+    def test_without_the_setting_nobody_looks(self):
+        del self.settings["stop_free_gb"]
+        self.save()
+        with mock.patch.object(fp, "DiskWatch") as watch:
+            self.assertEqual(self.go("true"), 0)
+        watch.assert_not_called()
+        self.assertFalse(os.path.exists(os.path.join(self.state,
+                                                     "disk.json")))
+
+    def test_two_real_ones(self):
+        """Each in a process of its own: the one that fills the disk is
+        ended, by whichever looks first, and the other ends well."""
+        wrapper = os.path.join(self.dir, "wrapper.py")
+        with open(wrapper, "w") as handle:
+            handle.write(
+                "import importlib.machinery, importlib.util, os, sys, time\n"
+                "loader = importlib.machinery.SourceFileLoader('fp', %r)\n"
+                "fp = importlib.util.module_from_spec("
+                "importlib.util.spec_from_loader('fp', loader))\n"
+                "loader.exec_module(fp)\n"
+                "fp.GB, fp.LOOK_S, fp.APART_S = 1e6, 0.05, 0.2\n"
+                "fp.PEEK_S, fp.CRAMPED_GB = 0.02, 2\n"
+                "fp.free_gb = lambda path: 20 - fp.folder_size(%r, "
+                "time.monotonic() + 60)[0] / 1e6\n"
+                "sys.exit(fp.main())\n" % (
+                    str(ROOT / "bin" / "forge-place"),
+                    os.path.join(self.state, "kept")))
+        fill = ("import os, sys, time\nfor n in range(int(sys.argv[1])):\n"
+                "    open(os.path.join(os.environ['FORGE_PLACE_CACHE'], "
+                "str(n)), 'wb').write(os.urandom(int(sys.argv[2])))\n"
+                "    time.sleep(0.02)")
+        # clear_disk's default is the real free space: enough here.
+        self.save(pause="none")
+        found = {}
+        for agent, size in (("One", "1000"), ("Two", "100000")):
+            ticket = next(self.JOBS)
+            os.makedirs(os.path.join(self.state, "queue", "build", ticket))
+            found[agent] = ticket, subprocess.Popen(
+                [sys.executable, wrapper, "--settings", self.path, "run",
+                 "--", sys.executable, "-c", fill, "400", size],
+                env=dict(self.environ, FORGE_QUEUE_TICKET=ticket,
+                         FORGE_AGENT=agent),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        said = {agent: (job.communicate(timeout=90)[0], job.returncode)
+                for agent, (_, job) in found.items()}
+        self.assertEqual({a: code for a, (_, code) in said.items()},
+                         {"One": 0, "Two": fp.NO_DISK}, said)
+        self.assertIn("its folder had grown most", said["Two"][0])
+
+
 class Memory(Run):
     """A job with a memory limit; systemd is a stand-in. Every test of a
     job without one is run again, as nothing else may change."""
@@ -1655,6 +2245,28 @@ class Clear(Place):
         self.assertEqual(self.lines, [
             "forge-place: deleted the kept folder Two/0 to make room",
             "forge-place: 2 GB free"])
+
+    def test_a_deletion_cut_off_leaves_nothing_a_job_would_start_in(self):
+        """A job's thread deletes too, and goes when the job ends."""
+        old, kept = self.folder("One", 0, 1), self.folder("Two", 0, 2)
+        aside = []
+
+        def cut(path):
+            aside.append(path)
+            raise KeyboardInterrupt()
+        with mock.patch.object(fp, "remove_tree", cut), \
+                self.assertRaises(KeyboardInterrupt):
+            self.clear(0.5)
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(aside[0]))
+        held, folder = fp.kept_folder(self.load(), "One")
+        held.close()
+        self.assertEqual((folder, os.listdir(folder)), (old, []))
+        # It is no folder to `list`, and goes first, room or no room.
+        self.assertEqual(len(fp.folder_lines(self.load(), ())), 3)
+        self.assertEqual(self.clear(1, 1), 0)
+        self.assertFalse(os.path.exists(aside[0]))
+        self.assertTrue(os.path.exists(kept))
 
     def test_with_enough_free_nothing_goes(self):
         kept = self.folder("One", 0, 1)

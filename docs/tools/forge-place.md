@@ -120,6 +120,12 @@ The files a job has read count too, but the kernel drops those first, so
 a job near its limit gets slower before it is ended. When the limit
 can't be put in place, the job doesn't start (125).
 
+**When the running jobs fill the disk,** and the machine has
+`stop_free_gb`, the job whose folder grows most is ended. It exits with
+122. Its note and its log say how much was free and how much its folder
+had grown. Its kept folder may be deleted too. If something else fills
+the disk, no job is ended, and the logs of the running ones say so once.
+
 **Git in a job.** The checkout is a worktree of the machine's clone, so
 its settings are shared: a plain `git config` in a job reaches the other
 jobs, until the next submission clears it away. Use `git -c`, or a
@@ -165,6 +171,7 @@ comes meanwhile keeps it, and `list` says that it waits.
 | Status | Meaning |
 | --- | --- |
 | the command's own | From `wait`, for a job that ran to its end (128 + N for a signal N). |
+| 122 | `wait`: ended because the disk was nearly full, with `stop_free_gb`. |
 | 123 | `wait`: ended for want of memory, with `job_memory_gb`. |
 | 124 | `wait`: ended at `limit_minutes`, or for the pause. The log and the state's `note` say which. |
 | 125 | `wait`: never started, for want of disk space, a memory limit that can't be put in place, or a broken setting. |
@@ -205,6 +212,7 @@ Three files, all of them root's, as in
 | `cpus` | Each place's processors; as many places as there are entries. No two may share one. |
 | `limit_minutes` | How long a command may run. |
 | `min_free_gb` | How much disk must be free before a job starts, and how much `clear` makes free. |
+| `stop_free_gb` | Optional: below this much free disk, a running job may be ended; smaller than `min_free_gb`. Without it no job is ended for the disk. |
 | `job_memory_gb` | Optional: the most memory one job may take, in GB of 1024³ bytes. Without it nothing is limited. |
 | `max_log_mb`, `max_request_kb` | The largest log and request. What a job prints after its log is full is dropped, and the log says so. |
 | `max_waiting` | How many jobs one agent may have waiting. |
@@ -234,6 +242,35 @@ as the login's user. It starts `true` the way a job's command is
 started, has the kernel say whether the limit holds, and exits with 3 if
 it doesn't. A plain `check` doesn't look at this.
 
+**How much disk to keep free?** `min_free_gb` only stops new jobs, so
+those already running can still fill the disk. `stop_free_gb` is for
+them:
+
+* Each running job looks at the free space twice a minute. Below the
+  limit, one of them first deletes the kept folders no job is using,
+  until `min_free_gb` are free.
+* If that isn't enough, it measures the running jobs' folders twice, a
+  minute apart. If the free space fell, and their growth makes up at
+  least half of that, the job whose folder grew most is ended.
+* With less than 5 GB free it doesn't wait for the second measurement:
+  the job with the largest folder is ended, whatever fills the disk.
+* No second job is ended before the first is gone, with its containers,
+  and the unused folders have been deleted again.
+
+That takes three to four minutes, more when a large folder has to be
+deleted, so allow for what your jobs write in that time. Three large
+builds together have written more than 20 GB a minute for some minutes,
+which makes about 100 GB. On such a machine `stop_free_gb` should be 150
+or above, and `min_free_gb` well above that. It sees only the kept
+folders, and only the disk that holds `state_dir`. A folder that takes
+longer than a minute to measure doesn't count as grown. Jobs that were
+running when the setting went in neither look nor are ended.
+
+`slots_per_agent` in the queue's configuration
+([forge-queue](forge-queue.md)) ends nobody's work: it keeps one agent
+from taking every place. **Before the machine goes back to an older
+version,** take both settings out, as it refuses them.
+
 **A timer at the pause's second time** runs `forge-place close` as that
 user. A job that is running then ends the containers as well, but
 without the timer one that was left behind earlier would go on when no
@@ -245,7 +282,8 @@ whose `forge-place` was killed. `close` refuses at any time outside
 deletes kept folders by the same rule as a job's start: never one a job
 is using, the longest unused first, until `min_free_gb` are free.
 Without this timer nothing looks at the disk while running jobs fill it,
-or when nobody submits any more. When the room can't be made, it exits
+or when nobody submits any more; `stop_free_gb` looks only while a job
+with that setting runs. When the room can't be made, it exits
 with 3, so its unit fails: have somebody told of that. It ends no job.
 
     # forge-place-clear.service
