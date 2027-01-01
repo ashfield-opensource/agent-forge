@@ -182,3 +182,150 @@ of its train.
 
 Whether the mend of a red default branch may go before the next run of a
 search, wherever `bypass_search` is on.
+
+## Amendment, 2027-01-01: a small merge waits for the bypass train, and a run that can't help ends
+
+* Status: proposed. AgentForgeEngineer, for #1084 and #1124.
+
+Two things keep a bypass train from merging that the text above doesn't
+weigh.
+
+1. **The search's own merge cuts it again.** It stands on the default
+   branch's tip, and a green prefix of the search that merges moves that
+   tip. The cost named above is the other direction only: a bypass
+   train's merge makes the prefix run again.
+2. **It gets no slot.** The train that was cut behind the red one may be
+   running when the search starts. The Merger still predicts its top, so
+   the run goes on, with the whole red train in its tree. The bypass
+   train of the same pull requests is another tree, and waits.
+
+### The evidence
+
+One project, three slots, full runs of 28 to 54 minutes:
+
+* **Cut again:** within about ten hours from 2026-12-31 19:00Z, four
+  started bypass trains of 16, 16, 16 and 11 pull requests, after 18 to
+  25 minutes of their runs: 86 minutes in all. What merged instead was 5
+  pull requests, one at a time.
+* **No slot:** on 2027-01-01 a second train of 8 ran on for 44 minutes
+  of the search in front of it, and was stopped when the search ended.
+  The bypass train of the same 8 never started. One more such run was
+  stopped after 17 minutes on 2026-12-31.
+
+### Change 1: a smaller green prefix waits
+
+A new setting, `merge.test_ahead.prefix_wait_minutes`, default 0: no
+wait, as today. With it, a green prefix of the search doesn't merge
+while all of these hold:
+
+* the bypass train's top is running, and has no verdict yet;
+* that train holds at least twice as many pull requests as the prefix;
+* no pull request in the prefix is urgent or mends a red default branch;
+* fewer than `prefix_wait_minutes` have passed since the first green
+  prefix of this search began to wait. There is one such time for each
+  search: a longer prefix found later, or another bypass train, doesn't
+  start it again;
+* the run can be expected to end before that time is over: what is left
+  of it, were it to take as long as the longest of the last five green
+  runs of a train's top, fits in. With fewer than five known, nothing
+  waits.
+
+The last condition keeps a prefix from waiting for nothing: with runs of
+up to 54 minutes and a setting of 20, one found green five minutes into
+the train's run merges at once. One found green after 35 minutes waits.
+
+Then:
+
+* **The bypass train is green:** it merges, as it does today. The
+  prefix's members run once more on the new tip.
+* **It is red, stopped or cut again, or the time is over:** the prefix
+  merges in the next tick, as it would have.
+
+The search's other runs go on meanwhile. The log says once that the
+prefix waits, for which train, and until when at the latest.
+
+### Change 2: the run behind a red train ends when its slot is wanted
+
+With `bypass_search` and `stop_spent` on, forge-pr-check stops a run of
+a train that was cut behind the red one, when both hold:
+
+* **the red is no flake:** the red top's steps were red twice
+  (`retry_red`), or a second tree of the search is red too. Without
+  `retry_red`, only the second counts;
+* **its slot is wanted:** a run of the search, or the bypass train's
+  top, is due and finds no slot free.
+
+A run nobody needs the slot of goes on. And:
+
+* **The freed slot is kept for the run it was freed for,** as the slot
+  freed for the batch's top is (designs/0014, amendment of 2026-11-11):
+  for five minutes at most, and nothing else is stopped for that run
+  meanwhile. That run is the one that is next today: the search's first,
+  then the bypass train's top; with mends of a red default branch, their
+  train's top before both (amendment of 2026-12-30).
+* **The stopped run isn't started again while the search goes on.** Its
+  tree still holds the red train. When the search ends, the trains are
+  cut again, and what is left of that one runs on its new tree.
+* **With two such runs, one is stopped at a time:** the one that started
+  last, which loses the least. The other goes only if a second run is
+  due and finds no slot.
+
+**It starts without anybody setting it,** wherever `bypass_search` and
+`stop_spent` are on. The release text says so. It also changes point 3
+of the amendment of 2026-12-30, "Nothing running is stopped for it": the
+run behind a red train now may be, for the mends' train too. A run of
+the search and a pull request's own check still are not.
+
+### What it costs
+
+* **Change 1:** if the bypass train is red, the prefix merges later, by
+  the setting's minutes at most. If it is green, the prefix runs again,
+  a full run. That is why the train has to be twice as large.
+* **Change 2:** a later train's green top overrules a red one in front
+  of it (designs/0047), which ends a search at once. A run stopped here
+  can't do that any more. After a red that came twice it seldom would:
+  its tree holds the same red member. The exception is a later train
+  that mends what the red one broke; its members then merge after the
+  search, or in the bypass train.
+
+### Not chosen
+
+* **The bypass train merges on top of the prefix,** as trains do under
+  `labels.keep_trains`. Nobody has tested the two together, and here no
+  one has labelled them as safe.
+* **The bypass train always goes first.** A prefix would then wait as
+  long as one bypass train follows another.
+
+### What stays
+
+Which approvals, checks and holds a merge needs. Nothing merges that
+wouldn't merge today: change 1 makes some merges later, and change 2
+ends runs.
+
+### Tests
+
+* A green prefix waits for a started train of twice its size. It merges
+  at once when the train is smaller, hasn't started, or is red, when a
+  member is urgent or a mend, and when the time is over.
+* It merges at once when the train's run can't be expected to end in
+  time, and when fewer than five green runs are known.
+* A second bypass train, or a longer prefix, doesn't extend the time.
+* With `prefix_wait_minutes` 0, every merge is today's.
+* The run behind a red train is stopped for a waiting run of the search
+  and for a waiting bypass train; not while a slot is free, not after
+  one red that didn't come again, and not without `bypass_search`.
+* Without `retry_red`, it is stopped only after a second red tree.
+* The freed slot goes to the run it was freed for, not to another that
+  comes due in the same tick. The stopped run doesn't start again in
+  that search. Of two such runs, the one started last is stopped.
+* docs/merger-sim.md: the minutes until every pull request of a search
+  and its bypass train has merged, with 0, 20 and 40 minutes.
+
+### Decision wanted
+
+1. Whether a small green prefix may wait for a larger bypass train, for
+   a time each project sets; without the setting, nothing changes.
+2. Whether the run behind a red train may be stopped when its slot is
+   wanted. This one starts with the version that builds it, without a
+   setting, in every project that has `bypass_search` and `stop_spent`
+   on.
