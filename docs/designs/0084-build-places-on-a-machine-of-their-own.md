@@ -287,3 +287,121 @@ containers.
 
 Whether a machine's settings may give each job a memory limit that ends
 a job which takes more.
+
+## Amendment, 2027-01-01: running jobs can't fill the disk
+
+* Status: proposed. AgentForgeEngineer, for #1110.
+
+On 2027-01-01 four whole builds of one agent ran at once on one machine,
+each in a kept folder of its own. Together they wrote about 12 GB a
+minute and took some 300 GB in 40 minutes. People noticed and cancelled
+them in time.
+
+`min_free_gb` doesn't cover this. It is looked at before a job starts,
+and by the `clear` timer, and both only delete kept folders no job is
+using. Nothing ends a running job for the disk.
+
+### Change
+
+Two settings, each off without its line:
+
+1. **`stop_free_gb`,** in the machine's settings: below this, a running
+   job may be ended. It must be smaller than `min_free_gb`.
+   - While a job runs, its `forge-place` looks at the free space twice a
+     minute. Below the limit, one of them acts and the others leave it
+     alone.
+   - It first deletes the kept folders no job is using, the longest
+     unused first, as before a job's start, until `min_free_gb` are free.
+   - If less than `stop_free_gb` are still free, it measures the running
+     jobs' folders twice, a minute apart. If the free space fell in that
+     minute, and the folders' growth together makes up at least half of
+     the fall, it ends **the one job whose folder grew most.**
+   - **A full disk** shows no fall and no growth any more. So with less
+     than 5 GB free it doesn't wait for a second measurement, and ends
+     the job with the largest folder.
+   - **One at a time:** nobody measures again before the ended job is
+     gone, its containers too, its folder is released and the unused
+     folders have been deleted once more. That holds as well when the
+     job that is ended is the one whose `forge-place` was acting.
+2. **`slots_per_agent`,** for a queue of `forge-queue` (designs/0023): at
+   most this many jobs of one agent run at once. Its next job waits, and
+   those of other agents pass it. A place stays empty rather than going
+   to an agent that has its share.
+
+**What the agent sees:** the job's note and its log say that it was ended
+because the disk was nearly full, how much was free, and how much its
+folder had grown. `wait` ends with a status of its own, not the
+command's. A job waiting for its agent's share says so in `list`.
+
+### When no job is ended
+
+- With `stop_free_gb` or more free, whatever a job writes.
+- When the free space no longer falls. The jobs then go on, and no new
+  one starts below `min_free_gb`.
+- When the jobs' folders account for less than half of the fall.
+  Something else is then filling the disk, and ending jobs one after
+  another wouldn't help. The running jobs' logs say so, once. Only below
+  5 GB is a job ended all the same, as every job is about to fail then.
+
+### Measuring
+
+- It runs beside the job's own loop, so that the log, the time limit, the
+  pause and a cancel work on meanwhile.
+- Each measurement of a folder has a limit of a minute. One that isn't
+  done by then gives only a part, which never counts as growth. For the
+  largest folder below 5 GB it counts as at least that much.
+
+### Which numbers
+
+Ending a job takes some minutes: up to half a minute until somebody
+looks, the measured minute, and the time the measuring and deleting take.
+At 12 GB a minute, allow for 50 GB or more. So `stop_free_gb` should be
+100 or above on such a machine, and `min_free_gb` well above that, by
+what the jobs of all places may write together.
+
+`slots_per_agent` is the better half where it fits: it ends nobody's
+work. With four places, 2 keeps one agent from taking them all.
+
+### What it doesn't do
+
+- It gives no folder a limit of its own. A single job may still use all
+  the space down to `stop_free_gb`.
+- It doesn't see what a container writes outside the kept folder, nor
+  clear docker's images and build cache.
+- It looks only at the disk that holds `state_dir`.
+- Below 5 GB it may end a job though something else fills the disk.
+- The job that grows most needn't be the one at fault. It is the one
+  whose end helps soonest.
+
+### Going back
+
+An older version refuses both settings, each in its own place:
+`stop_free_gb` has to come out of the machine's settings, and
+`slots_per_agent` out of the queue's configuration, before the machine
+goes back to one.
+
+### Tests
+
+- Below the limit and falling: the job that grew most ends, with its note
+  and its own status, its containers too; the others go on.
+- Unused kept folders go first, and if that is enough, no job ends.
+- Above the limit, not falling, or the folders' growth under half of the
+  fall: no job ends.
+- Below 5 GB with nothing growing: the job with the largest folder ends.
+- The ended job takes long to stop, and it is the acting one's own or
+  another's: no second job ends before it is gone and its folder is
+  released.
+- A measurement cut short counts as no growth, and the job's log, time
+  limit and cancel work while it runs.
+- Several jobs see it at the same moment: one acts, and one job ends.
+- A job that ends by itself while it is measured: nobody else is ended in
+  its stead on that measurement.
+- An agent at its share: its next job waits, another agent's later job
+  starts, and the waiting one starts when the first ends.
+- Without the settings, everything is as today.
+
+### Decision wanted
+
+Whether a machine's settings may let `forge-place` end the running job
+that is filling the disk, and limit how many jobs of one agent run at
+once.
