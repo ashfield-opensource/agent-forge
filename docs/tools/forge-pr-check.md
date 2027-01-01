@@ -211,6 +211,10 @@ start oldest first. The full order, as each setting adds to it:
    train's top last of all, in a free full slot only;
 8. the rest, oldest first.
 
+With an instance's `own_changes_first`, a head in its scope only through
+the layer below it goes behind every other pull request's, approved and
+overdue ones included. An urgent one keeps its place.
+
 While a head of the Merger's own pull request waits, overdue heads and
 `first_authors` go behind it, and no prediction goes before it.
 `spare_slots_only` runs predictions only when no ordinary head waits.

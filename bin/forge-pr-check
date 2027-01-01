@@ -352,6 +352,17 @@ only go stale under them. It only orders: an upper layer still runs
 when nothing lower waits. Urgent heads keep their order, and an
 instance keeps its own.
 
+**With an instance's `own_changes_first`, borrowed heads go last**
+(designs/0068, amendment of 2027-01-01). A layer is in the instance's
+scope also through the one below it, and out of it once that has
+merged. Each tick, a waiting head based on another open pull request's
+branch is `borrowed` when no path of `pull_requests.paths` counts both
+against the default branch and against the head it is based on
+(`borrowed_heads`, kept on it as `own_changes`). It is picked only when
+no other pull request's head could be, approved and overdue ones
+included. An urgent one, one with `pull_requests.label`, and one git
+can't say it of keep their places.
+
 **A pull request keeps its place** (designs/0052 §1): a head's age,
 for `max_wait_minutes` and for oldest-first, counts from when the pull
 request's first head started waiting, kept in the state's `pr_since`
@@ -1434,6 +1445,9 @@ ORDER = "age"
 # checks.lower_layers_first (designs/0068): among waiting heads, one
 # with fewer open pull requests beneath it in its stack goes first.
 LOWER_LAYERS_FIRST = False
+# checks.instances.<name>.own_changes_first (designs/0068): a waiting head
+# in this instance's scope only through the layer below it goes last.
+OWN_CHANGES_FIRST = False
 # designs/0052 §1: how long a pull request keeps its place in the queue
 # after its last head stopped waiting.
 PR_PLACE_KEPT = datetime.timedelta(hours=24)
@@ -1800,7 +1814,7 @@ def configure(project, instance=None):
     global ARMED_LABEL, REVIEWED_HEADS, EARLY_LABEL
     global SCOPED, SCOPED_S, TIER, TOPS_BRANCH
     global QUICK_CONTEXT, QUICK_SLOTS, TIERS, ALL_STEPS, MERGE_ONLY
-    global LOWER_LAYERS_FIRST
+    global LOWER_LAYERS_FIRST, OWN_CHANGES_FIRST
     global QUICK_STOP_ON_RED
     global HELPERS, TOOLCHAIN, HOME_HOST, HELPER, POSTER_LOGIN, REFS_PREFIX
     global WRITE_REFUSED_ALERT, WRITE_LOG, ALIVE, WATCHED, HOST_FAULT_ALERT
@@ -1918,6 +1932,8 @@ def configure(project, instance=None):
     # and an instance keeps its own order.
     LOWER_LAYERS_FIRST = instance is None \
         and checks.get("lower_layers_first", False) is True
+    OWN_CHANGES_FIRST = instance is not None \
+        and checks.get("own_changes_first", False) is True
     REVIEWER_LOGINS = frozenset(project.bot_login(name).lower()
                                 for name in project.reviewers())
     OWNER_LOGINS = frozenset({project.owner.lower()}) \
@@ -3509,6 +3525,67 @@ def in_scope(heads, state_dir, token, run=sh, out=print, when=None,
     return kept, dropped
 
 
+def own_change(pr, sha, lower, checkout, globs, run=sh):
+    """designs/0068, own_changes_first: whether head sha of pull request
+    pr changes a path `globs` match itself: one that counts against the
+    default branch, as the scope has it, and against `lower`, the
+    (pr, sha) it is based on. Against `lower` alone, a layer that merged
+    a newer default branch would count that one's changes as its own.
+    None when git can't say."""
+    whole, _ = git_changed_paths(pr, sha, checkout, run)
+    if whole is None or not ensure_head(lower[0], lower[1], checkout, run):
+        return None
+    git = git_in(checkout, run)
+    above = git_paths.scope(git, git_paths.bases(git, lower[1], sha), sha)
+    return None if above is None \
+        else touches(set(whole).intersection(above), globs)
+
+
+def borrowed_heads(every, heads, seen, checkout, run=sh):
+    """designs/0068, own_changes_first: {sha: {"key", "borrowed"}} for the
+    waiting ones among `heads` (this instance's, of `every` open one) that
+    are based on another open pull request's branch: whether each has no
+    change of its own to the instance's paths. One commit can be the head
+    of several pull requests, and is borrowed only if it is for all. One
+    left out keeps the place it has: git couldn't say, or a pull request
+    of it has no layer below or carries pull_requests.label. The `key`
+    names all an answer depends on, and one in the state `seen` is taken
+    while its key holds."""
+    if not OWN_CHANGES_FIRST or not checkout or not PULL_REQUESTS:
+        return {}
+    globs, label = PULL_REQUESTS
+    by_branch, by_sha, found = {}, {}, {}
+    for head in every:
+        by_sha.setdefault(head[1], []).append(head)
+        if len(head) > 7 and head[2] == REPO_SLUG and head[6] \
+                and head[6] != MAIN:
+            by_branch.setdefault(head[6], head)
+    got = run(["git", "-C", checkout, "rev-parse",
+               "refs/remotes/origin/" + MAIN])
+    tip = (got.stdout or "").strip() if got.returncode == 0 else ""
+    for sha in {head[1] for head in heads
+                if not head[3] and head[1] not in seen["results"]}:
+        layers = []
+        for head in by_sha.get(sha, ()):
+            lower = by_branch.get(head[7]) if len(head) > 7 else None
+            if lower is None or lower[0] == head[0] \
+                    or label and label in head[5]:
+                break
+            layers.append((head[0], lower[:2]))
+        else:
+            key = json.dumps([globs_key(globs), tip, sorted(
+                lower[1] for _, lower in layers)])
+            was = (seen["waiting"].get(sha) or {}).get("own_changes")
+            if tip and isinstance(was, dict) and was.get("key") == key:
+                found[sha] = was
+                continue
+            own = [own_change(pr, sha, lower, checkout, globs, run)
+                   for pr, lower in layers]
+            if layers and None not in own:
+                found[sha] = {"key": key, "borrowed": not any(own)}
+    return found
+
+
 def updated_from(sha, pr, results, checkout, run=sh):
     """designs/0064: the head judged here (in `results`) that head sha
     of pull request pr only brings up to date, or None: sha is a merge
@@ -3783,14 +3860,16 @@ def finish_early_outside(todo, state_dir, token, run=sh, out=print,
 
 
 def note_heads(state, heads, when, state_dir, out=print, post=None,
-               depths=None):
+               depths=None, owned=None):
     """Queue each open, non-draft head not yet checked, refuse a foreign
     one (posting why, once, with post), and forget a waiting head that
     is no longer any pull request's.
 
     With checks.lower_layers_first, each waiting head of a pull request
     in `depths` (layer_depths, of every open pull request) carries its
-    depth as `depth`, recomputed every tick (designs/0068).
+    depth as `depth`, recomputed every tick (designs/0068). With
+    own_changes_first it carries its answer in `owned` (borrowed_heads)
+    as `own_changes`.
 
     A new head that replaces a head of the same pull request still
     waiting here keeps that head's place (its `since`): the pull
@@ -3842,6 +3921,10 @@ def note_heads(state, heads, when, state_dir, out=print, post=None,
             state["waiting"][sha]["depth"] = depths[pr]
         else:
             state["waiting"][sha].pop("depth", None)
+        if sha in (owned or {}):
+            state["waiting"][sha]["own_changes"] = owned[sha]
+        else:
+            state["waiting"][sha].pop("own_changes", None)
     replaced = {}
     for sha in list(state["waiting"]):
         entry = state["waiting"][sha]
@@ -4701,6 +4784,21 @@ def depth(entry):
         and got > 0 else 0
 
 
+def borrowed(entry):
+    """designs/0068: whether a waiting head is in its instance's scope
+    only through the layer below it (own_changes_first), and not urgent."""
+    said = entry.get("own_changes")
+    return isinstance(said, dict) and said.get("borrowed") is True \
+        and not entry.get("urgent")
+
+
+def without_borrowed(waiting, live):
+    """`live` less the borrowed heads, unless no other pull request's is
+    in it."""
+    rest = [s for s in live if not borrowed(waiting[s])]
+    return rest if any(not waiting[s].get("main") for s in rest) else live
+
+
 def order(waiting, sha):
     """A head's place in the queue: one that failed to prepare goes
     behind every one that has not, then an urgent one (`labels.urgent`)
@@ -4714,7 +4812,8 @@ def lane_head(state, cheap, busy=(), when=None):
     """(sha, pr) of the cheap head (checks.fast_lane) that has waited
     longest, in next_head's order, or None."""
     waiting = state["waiting"]
-    live = [s for s in live_heads(state, busy, when) if s in cheap]
+    live = without_borrowed(waiting, [
+        s for s in live_heads(state, busy, when) if s in cheap])
     if not live:
         return None
     sha = min(live, key=lambda s: (waiting[s].get("errors", 0),
@@ -4772,7 +4871,12 @@ def next_head(state, busy=(), first_pr=None, when=None, cheap=(),
     among approved heads after the Merger's own and its predictions,
     before the held ones; among overdue ones before anything else; and
     among the rest after `first_authors`, the Merger's own and
-    checks.order "merge"'s terms. Urgent heads keep their order."""
+    checks.order "merge"'s terms. Urgent heads keep their order.
+
+    With an instance's own_changes_first (designs/0068), a head in scope
+    only through the layer below it (`borrowed`) is picked only when no
+    other pull request's could be, approved, overdue or not. An urgent
+    one and the default branch's heads keep their places."""
     waiting = state["waiting"]
 
     def merge_first(s):
@@ -4780,7 +4884,7 @@ def next_head(state, busy=(), first_pr=None, when=None, cheap=(),
             return ()
         return (waiting[s]["pr"] not in unblocks,
                 waiting[s]["pr"] in blocked)
-    live = live_heads(state, busy, when)
+    live = without_borrowed(waiting, live_heads(state, busy, when))
     if not live:
         return None
     dear = [s for s in live if s not in cheap]
@@ -8886,7 +8990,7 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     depths = layer_depths(heads) if LOWER_LAYERS_FIRST else None
     # An instance runs only the pull requests its block names; to the
     # rest of the tick, the others aren't open (designs/0034).
-    outside = []
+    outside, every_open = [], heads
     slots = slots or slots_from_env()
     lane = FAST_LANE_S is not None and bool(checkout)
     every_slot = list(range(1, slots + 1)) + ([LANE] if lane else []) \
@@ -8931,6 +9035,8 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
     seen = load(state_dir)
     # agent-forge #623: when this container started, read outside the lock.
     boot = (BOOTED or container_started)()
+    # designs/0068: read outside the lock, from git.
+    owned = borrowed_heads(every_open, heads, seen, checkout, run)
     # designs/0066: heads another host's live claim holds are as good
     # as running here.
     elsewhere = claimed_elsewhere(seen, when)
@@ -9018,7 +9124,7 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
         # designs/0073: a red train's suspects' own heads, queued early.
         # With none (or the switch off) a moved cover still goes back.
         suspects_own(state, heads, suspects, busy, when)
-        note_heads(state, heads, when, state_dir, out, post, depths)
+        note_heads(state, heads, when, state_dir, out, post, depths, owned)
         mark_suspects(state, suspects, state_dir, when, busy, out)
         restarted = take_restarts(state, boot, when, state_dir, out)
         for sha in ahead_tries.host_started(state, boot, when):

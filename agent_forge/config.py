@@ -244,6 +244,7 @@ CHECKS = {"context": str, "poster": str, "steps": list, "caches": dict,
           "main_paths": bool, "reviewed_heads": (bool, dict),
           "tier": str, "train_wait_minutes": int, "helpers": dict,
           "merge_only": dict, "lower_layers_first": bool,
+          "own_changes_first": bool,
           "write_refused_alert": dict, "host_fault_alert": dict,
           "publish_results": dict,
           "alive": dict}
@@ -403,8 +404,11 @@ INSTANCE_CHECKS_ONLY = ("first_authors", "merger_first",
 # request is approved by a reviewer agent, armed, or asked for early.
 # `tier` (designs/0057): "train" checks the Merger's trains' tops, and
 # gates the train, not each head.
+# `own_changes_first` (designs/0068): a head in scope only through the
+# layer below it goes behind every other.
 INSTANCE_ONLY = ("pull_requests", "gate", "main_paths", "reviewed_heads",
-                 "tier", "train_wait_minutes", "alive")
+                 "tier", "train_wait_minutes", "alive",
+                 "own_changes_first")
 # An instance's host's own exclusive lock, which agents sharing the
 # machine take with `mkdir` (agent-forge issue 54): {dir, wait_minutes}.
 # Instance-only, and checked here rather than as a `checks` key.
@@ -1714,6 +1718,18 @@ def _check_checks(checks, data, problems, where="checks"):
                             "\"newest\": otherwise default-branch heads "
                             "are run only when a record needs them"
                             % (where, where))
+    if checks.get("own_changes_first") is True:
+        if where == "checks":
+            problems.append("checks.own_changes_first: only an instance may "
+                            "set it, since checks.context runs every head, "
+                            "whatever it changes")
+        elif not (checks.get("pull_requests") or {}).get("paths"):
+            problems.append("%s.own_changes_first needs "
+                            "%s.pull_requests.paths: they are what a head's "
+                            "own changes are compared with" % (where, where))
+        elif checks.get("tier") == "train":
+            problems.append("%s.own_changes_first: not with tier \"train\", "
+                            "where a head runs only on request" % where)
     if "gate" in checks and where == "checks":
         problems.append("checks.gate: only an instance may set it; the "
                         "Merger always requires checks.context")
