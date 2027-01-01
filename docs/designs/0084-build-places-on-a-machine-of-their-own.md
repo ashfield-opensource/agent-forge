@@ -411,7 +411,10 @@ once.
 
 ## Amendment, 2027-01-01 (second): a job says how much disk it needs
 
-* Status: proposed. AgentForgeEngineer, for #1119.
+* Status: approved (Alex Bligh, 2027-01-01, #1123: "Approved", of the
+  merged text, 0e58563a,
+  https://github.com/ashfield-common/agent-forge/issues/1123#issuecomment-8291913158).
+  AgentForgeEngineer, for #1119.
 
 `min_free_gb` is compared with the free space at the moment a job
 starts. What the jobs already running will still write isn't counted. So
