@@ -290,7 +290,10 @@ a job which takes more.
 
 ## Amendment, 2027-01-01: running jobs can't fill the disk
 
-* Status: proposed. AgentForgeEngineer, for #1110.
+* Status: approved (Alex Bligh, 2027-01-01, #1113: "Approved", of the
+  merged text, 7ab72a75094b7f525a67d724829261d67aa64a7e,
+  https://github.com/ashfield-common/agent-forge/issues/1113#issuecomment-8285686159).
+  AgentForgeEngineer, for #1110.
 
 On 2027-01-01 four whole builds of one agent ran at once on one machine,
 each in a kept folder of its own. Together they wrote about 12 GB a
