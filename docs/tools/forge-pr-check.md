@@ -17,7 +17,8 @@ a run.
                    [--state-dir DIR] [--merger-dir DIR]
     forge-pr-check --relabel-host OLD [--instance NAME] [--checkout DIR]
     forge-pr-check --worker SHA --pr N [--slot K] [--post]
-                   [--ahead | --main [--warm] | --quick] [...]
+                   [--ahead | --main [--warm | --only STEP] | --quick]
+                   [...]
 
 Without `--worker` it is a **tick**: it queues the open heads, posts
 `pending` on new ones, and starts a detached worker for each head it
@@ -76,6 +77,7 @@ why (`NO-TRACE`).
 | `--main` | off | With `--worker`: SHA is the default branch's head, run with every step (under the tracer with `checks.depends`, writing its dependency record). |
 | `--quick` | off | With `--worker`: a quick run of a pull request's head (`checks.quick`): only its `"head"` and `"both"` steps, posted as `checks.quick.context`. |
 | `--warm` | off | With `--worker`; implies `--main`. Build SHA again in `--slot` only to bring the slot's caches up to it (`checks.warm`): untraced, posted nowhere, kept apart from its verdict. |
+| `--only STEP` | none | With `--worker` and `--main`, repeatable: run only this scoped step, and those it needs, on a commit that has a verdict, and add what it says to that verdict. Ticks start it when the Merger asks for steps the default branch left out ([designs/0011](../designs/0011-say-when-the-default-branch-is-red.md), last amendment). |
 | `--state-dir DIR` | `~/.local/state/agent-forge/<project>/pr-check` (`pr-check-<name>` for an instance) | Where the queue, the verdicts and the logs live. Passed on to workers and chained ticks. |
 | `--merger-dir DIR` | `~/.local/state/agent-forge/<project>/merger` | The Merger's state directory: its `next.json` names the pull request to check first and its `ahead.json` lists its predictions. Read with `checks.merger_first`, `merge.test_ahead`, `checks.merger_cpu_weight` or `checks.docker_slices`. |
 | `--instance NAME` | `$FORGE_PR_CHECK_INSTANCE`, else none | Run `checks.instances.NAME`, with its own context, steps, host and state directory. An unknown name is refused (`NO-INSTANCE`, exit 2). |
@@ -169,7 +171,9 @@ and *Contents: write* for `checks.helpers` and `publish_results`.
    ([designs/0020](../designs/0020-freeze-untimed-work-during-a-quiet-hold.md)).
 6. Otherwise starts heads in the free slots, in priority order, until
    no slot is free or nothing can start (`STARTED`, `STARTED-AHEAD`,
-   `STARTED-SPARE`, `STARTING`, `IDLE`).
+   `STARTED-SPARE`, `STARTING`, `IDLE`). Before them go the steps the
+   Merger asks for on a default-branch commit that left them out
+   (`STARTED-ASKED`; the answer is logged `ASKED`).
 7. With `step_alert` and `--post`, judges whether any step got slower.
 8. With `write_refused_alert` and `--post`, messages its agents if
    GitHub has refused the poster's writes for too long, or works again

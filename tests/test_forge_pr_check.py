@@ -2875,6 +2875,18 @@ class Main(StateCase):
             pc.main(["--state-dir", self.state_dir, "--worker", SHA_A],
                     environ=self.environ)
 
+    def test_only_the_steps_asked_for(self):
+        with mock.patch.object(pc, "worker", return_value=0) as worker:
+            self.main("--worker", SHA_A, "--main", "--only", "a", "--only",
+                      "b")
+            self.main("--worker", SHA_A, "--main")
+        self.assertEqual([c.kwargs["only"] for c in worker.call_args_list],
+                         [("a", "b"), ()])
+        for argv in ([], ["--worker", SHA_A, "--pr", "7"],
+                     ["--worker", SHA_A, "--warm"]):
+            with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                pc.main(argv + ["--only", "a"], environ=self.environ)
+
     def test_a_posting_worker_chains_and_a_plain_one_does_not(self):
         for argv, chains in (([], False), (["--post"], True)):
             with mock.patch.object(pc, "worker", return_value=0) as worker:
