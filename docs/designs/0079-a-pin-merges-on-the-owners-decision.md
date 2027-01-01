@@ -152,3 +152,90 @@ it. The text of that version says so.
 
 Whether a decision edited before its answer counts, with the tools
 saying that and when it was edited.
+
+## Amendment, 2027-01-01: a decision may name the version to go back to
+
+* Status: proposed. AgentForgeEngineer, for #1095.
+
+One decision takes every project to a new version. Going back needs the
+owner's approval in each project, since point 5 above asks for a newer
+commit. When a version turns out bad, every project then waits for the
+owner, at the worst moment. The owner wants one approval, given in
+advance, to cover the way back as well.
+
+### Change
+
+1. **A decision may have one line `May go back to: <commit>`,** outside
+   code, with all 40 characters. Without the line nothing changes. Two
+   such lines that differ count as none.
+2. **A pull request that moves the pin back passes `forge-pin-decision`
+   if all of these hold:**
+   - the present pin is the newer commit, which the same decision names
+     outside that line;
+   - the new pin is the commit in that line;
+   - that commit is on agent-forge's default branch and in the present
+     pin's history;
+   - the present pin was itself reached by a move forward: the pin the
+     project's default branch had before it is in its history;
+   - points 1, 3 and 4 above hold as for the way forward. The pull
+     request names the decision, the owner's newest comment there is the
+     answer, and a reviewer whose approval of this pull request quotes
+     its id has read it.
+3. **Every other older commit still needs the owner** on the pull
+   request. So does a second step back: after one, the pin before is the
+   newer one, and an earlier decision's line no longer helps. Without
+   that, a project could go back through one decision after another.
+   Where there is no pin before, or it can't be read, the owner is
+   needed too.
+4. **The line opens no way forward.** A commit named only there doesn't
+   count as the one the decision is for.
+
+### What the decision doesn't cover
+
+- **The project's configuration.** An older version refuses a setting it
+  doesn't know, and then its tools don't run. So whoever goes back first
+  runs the older version's `forge-config check` on the configuration as
+  it will be. If a setting has to go, that is a change under the
+  project's own rules, and with a code owner it needs their approval.
+  The way to avoid that: turn on a version's new settings only once the
+  version has proved itself.
+- **The hosts.** `forge-install` refuses an older version until somebody
+  who looks after the host runs it once by hand with `--allow-older`.
+  That stays so. Until then no scheduled job runs on that host, the
+  Merger included.
+- **A Merger that no longer merges.** The pull request that goes back is
+  merged by the version that is to be left. If that is what broke, the
+  owner is needed after all.
+
+**The price:** a project can go back without the owner hearing of it
+first, and so lose the gates the newer version brought. That is limited
+to the one commit the owner saw in the decision, and to one step. The decision's text
+says which gates are lost on the way back, and which go back to the
+looser form. And the same decision still allows the way forward again,
+to the version that was left, with a reviewer's approval. To prevent
+that, the owner writes a comment there: the newest one is what counts.
+
+**No switch:** a project takes part with `merge.pin_decisions`, and a
+decision without the line works as before.
+
+### Tests
+
+- The way back with the line; without it; to another older commit; from
+  a pin that isn't the decision's; to a commit the present pin doesn't
+  have in its history.
+- Two decisions, each with a line: back under the newer one passes, and
+  then back under the older one is refused. After a move forward again,
+  the way back is open again.
+- No pin before the present one, and a history that can't be read:
+  refused.
+- The line in code, with a short commit, twice the same, twice
+  different.
+- A commit named only in the line, as a way forward: refused.
+- The way forward under a decision with the line: as before.
+- The owner's newer comment, an edited decision, and an approval that
+  doesn't quote the answer: refused, as for the way forward.
+
+### Decision wanted
+
+Whether a decision may name one older version that every project can go
+back to on its reviewer's approval alone.
