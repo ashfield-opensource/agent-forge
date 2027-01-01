@@ -197,6 +197,7 @@ TEST_AHEAD = {"depth": int, "max_age_hours": int, "spare_slots_only": bool,
               "own_green_to_board": bool, "left_top_covers": bool,
               "search_cuts": int, "window": dict,
               "bypass_search": bool, "wait_runs": int,
+              "try_base_steps": bool,
               "urgent_spare": bool, "suspects_own_first": bool,
               "blocked_by": bool}
 TRAINS = ("dry-run", "live", "off")
@@ -2314,6 +2315,16 @@ def _check_test_ahead(ahead, checks, problems):
             problems.append("%s.bypass_search needs hand_back_red_suspect: "
                             "a search it ends early hands back the one "
                             "found red" % where)
+    if ahead.get("try_base_steps") is True:
+        # designs/0011, amendment of 2026-12-31.
+        if ahead.get("trains") != "live":
+            problems.append("%s.try_base_steps needs trains \"live\": it is "
+                            "a red train's base that is asked" % where)
+        if (checks if isinstance(checks, dict) else {}).get(
+                "main", "needed") not in ("every", "newest"):
+            problems.append("%s.try_base_steps needs checks.main \"every\" "
+                            "or \"newest\": only then does a train's base "
+                            "have a verdict" % where)
     if ahead.get("suspects_own_first") is True \
             and ahead.get("hand_back_red_suspect") is False:
         # designs/0073: an early red changes nothing without the

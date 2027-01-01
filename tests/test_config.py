@@ -122,6 +122,27 @@ class Check(unittest.TestCase):
                                        "trains": "off"}
         self.assertEqual(config.check(data), [])
 
+    def test_test_ahead_try_base_steps_needs_trains_and_a_judged_base(self):
+        # designs/0011, amendment of 2026-12-31.
+        data = example()
+        ahead = {"trains": "live", "try_base_steps": True}
+        data.setdefault("merge", {})["test_ahead"] = ahead
+        for main in ("every", "newest"):
+            data["checks"]["main"] = main
+            self.assertEqual(config.check(data), [])
+        data["checks"]["main"] = "needed"
+        ahead["trains"] = "off"
+        problems = ["merge.test_ahead.try_base_steps needs trains \"live\": "
+                    "it is a red train's base that is asked",
+                    "merge.test_ahead.try_base_steps needs checks.main "
+                    "\"every\" or \"newest\": only then does a train's base "
+                    "have a verdict"]
+        self.assertEqual(config.check(data), problems)
+        del data["checks"]["main"]
+        self.assertEqual(config.check(data), problems)
+        ahead["try_base_steps"] = False
+        self.assertEqual(config.check(data), [])
+
     def test_test_ahead_urgent_spare_needs_live_trains(self):
         # designs/0070. The build check runs a spare top only in a free
         # full slot (step 2), so train_slots and later_first may be

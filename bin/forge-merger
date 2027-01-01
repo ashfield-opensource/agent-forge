@@ -821,6 +821,21 @@ hour, each train top a tick no longer predicts, with its train's length
 and the cause (`main-moved:<sha>`, `push:#n`, `left:#n`, `urgent` or
 `re-cut`), which forge-pr-check logs when it stops that top's run.
 
+**With `merge.test_ahead.try_base_steps`, the default branch is asked
+about a step it left out** (designs/0011, amendment of 2026-12-31;
+default off; with `trains: "live"`). A scoped step
+(`steps[].pull_requests`) that no change on the default branch touched
+has no verdict there, so a pull request that broke it is found only by
+a later train that runs it, and the search would name one of that
+train's. When every step a red train's top failed is one its base's own
+verdict failed or left out as out of scope, ahead.json's `ask` names
+that commit and the steps left out (`BASE-ASKED`), and forge-pr-check
+runs them there in the next free slot. The search runs meanwhile. Red
+in all of them, the search ends and names nobody (`SEARCH-ENDED`), the
+trains leave that base, and a suspect it had named is released
+(`SUSPECT-RELEASED`, `release_named`) unless its own run failed another
+step too. Green in one, the search goes on.
+
 **With `merge.test_ahead.bypass_search`, one train runs past a red
 train's search** (designs/0060; default off; with `trains: "live"`,
 `train_merge` and `hand_back_red_suspect`). While a search runs, each
@@ -1359,6 +1374,12 @@ WAIT_RUNS = 6
 # merged as a train when green. The search then stays on its base; its
 # green members are cut again on the new tip when it ends.
 BYPASS_SEARCH = False
+# merge.test_ahead.try_base_steps (designs/0011, amendment of
+# 2026-12-31): a red train's base is asked about the scoped steps it
+# left out (`ask_base`), and ends the search when it is red in them.
+TRY_BASE_STEPS = False
+# forge-pr-check's word, in a verdict's `scoped`, for a step left out.
+OUT_OF_SCOPE = "skipped: out of scope"
 # merge.test_ahead.urgent_spare (designs/0070): an urgent pull request
 # that waits because every train is full rides a spare train, cut on the
 # last train's top, rather than waiting for a train to land and then a
@@ -1498,6 +1519,11 @@ SUSPECT_CLEARED_NOTE = ("The build check's run of %s, merged onto %s%s, "
                         "found it red on its own: that red looks like a "
                         "flake. This is back in the Merger's queue under "
                         "its approval.\n\n%s")
+SUSPECT_RELEASED_NOTE = ("The red batch's search that named this pull "
+                         "request found it red only in %s, and %s has since "
+                         "been run in the same and is red itself, at %s. So "
+                         "the red isn't this pull request's. It is back in "
+                         "the Merger's queue under its approval.\n\n%s")
 # designs/0011, amendment: a head red only where the tip it was merged
 # with is red itself waits for the tip to be fixed, not handed back.
 BASE_RED_REASON = ("%s is red only in %s, as %s is at %s; waits for it to "
@@ -1903,6 +1929,7 @@ def configure(project):
     global TRAIN_MERGE, TRAIN_BRANCH, STALL_RUN_FACTOR, LAYERS_OWN_GREEN
     global AREA_GENERAL
     global LEFT_TOP_COVERS, BYPASS_SEARCH, URGENT_SPARE
+    global TRY_BASE_STEPS
     global OWN_GREEN_TO_BOARD, APPROVAL
     global GATE_TIER, HEAD_CONTEXT, STEP_TIERS, GREENS_FILE
     global TRAIN_GATED, TOPS_BRANCH, TRAIN_WAIT
@@ -1995,6 +2022,7 @@ def configure(project):
     TRAIN_MERGE = (ahead or {}).get("train_merge") is True
     LEFT_TOP_COVERS = (ahead or {}).get("left_top_covers") is not False
     BYPASS_SEARCH = (ahead or {}).get("bypass_search") is True
+    TRY_BASE_STEPS = (ahead or {}).get("try_base_steps") is True
     URGENT_SPARE = (ahead or {}).get("urgent_spare") is True
     LAYERS_OWN_GREEN = (ahead or {}).get("layers_need_own_green") \
         is not False
@@ -11298,6 +11326,134 @@ def clear_red_suspects(state_dir, reds, prs, check_state, repo, github,
     return cleared
 
 
+def main_verdict(check_state, sha):
+    """The build check's verdict on the default-branch commit `sha`, a
+    matched one too, or {}."""
+    got = ((check_state or {}).get("results") or {}).get(sha) \
+        if isinstance(sha, str) else None
+    return got if isinstance(got, dict) and got.get("main") else {}
+
+
+def main_broken(check_state, sha):
+    """The steps the default-branch commit `sha` is red in."""
+    own = main_verdict(check_state, sha)
+    return set(own.get("failed") or ()) if own.get("ok") is False \
+        else set()
+
+
+def main_left_out(check_state, sha):
+    """The steps the verdict on the default-branch commit `sha` left
+    out as out of scope."""
+    scoped = main_verdict(check_state, sha).get("scoped")
+    return {n for n, why in scoped.items() if why == OUT_OF_SCOPE} \
+        if isinstance(scoped, dict) else set()
+
+
+def steps_to_ask(check_state, tried):
+    """merge.test_ahead.try_base_steps: the steps, sorted, to have run
+    on `tried`'s `base`, a default-branch commit: when every step it
+    `failed` is one that commit's verdict failed or left out, those left
+    out that nobody has asked for there. [] otherwise."""
+    base, failed = tried["base"], set(tried["failed"])
+    left = main_left_out(check_state, base)
+    if not failed or not failed <= left | main_broken(check_state, base):
+        return []
+    asked = main_verdict(check_state, base).get("asked")
+    return sorted(failed & left - set(asked or ()))
+
+
+def tried_on(check_state, tree, base):
+    """{base, failed}: the steps the red runs of `tree`, predicted on
+    `base`, failed (covers aside), for `steps_to_ask`."""
+    return {"base": base, "failed": sorted({
+        step for r in ((check_state or {}).get("results") or {}).values()
+        if isinstance(r, dict) and r.get("tree") == tree
+        and not r.get("covered") for step in r.get("failed") or ()})}
+
+
+def ask_base(check_state, saved, reds):
+    """merge.test_ahead.try_base_steps (designs/0011, amendment of
+    2026-12-31): {sha, steps} for forge-pr-check to run, or None: what
+    the red train of the search `saved` needs from its base, else what a
+    suspect in `reds` named by such a search does. Marks `saved`'s
+    `tried` as `asked` once there is something to ask, so that a suspect
+    named later is known to come from it."""
+    cases = [saved["tried"]] if saved and "tried" in saved else []
+    for case in cases + [reds[k]["tried"] for k in sorted(reds, key=int)
+                         if "tried" in reds[k]]:
+        steps = steps_to_ask(check_state, case)
+        if steps:
+            case["asked"] = True
+            return {"sha": case["base"], "steps": steps}
+    return None
+
+
+def base_is_red(check_state, tried):
+    """Whether the default branch's commit was asked about `tried`
+    (`ask_base`) and is red in every step it failed."""
+    return bool(tried and tried.get("asked")) and set(
+        tried["failed"]) <= main_broken(check_state, tried["base"])
+
+
+def named_while_asked(entry, saved, check_state, on):
+    """For RED_SUSPECT_FILE: `tried` for the suspect `entry`, found red
+    on its own in the search `saved` on the base `on`, when that
+    search's base has been asked (`ask_base`): the steps its own run
+    failed, and the base `on` that run was of. None otherwise."""
+    tried = saved.get("tried") or {}
+    run = red_result(check_state, entry.get("sha"), entry.get("tree"))
+    if not tried.get("asked") or run is None:
+        return None
+    return {"base": tried["base"], "asked": True,
+            "failed": sorted(run["failed"]),
+            "on": on if entry.get("tree") else run.get("base")}
+
+
+def release_named(state_dir, reds, prs, check_state, github, said, live,
+                  out):
+    """Release each suspect in `reds` named while its base was asked
+    (`named_while_asked`) when that base is red in every step its run
+    failed, unless the default-branch commit it ran on had run one of
+    them green. As `clear_red_suspects` does; logs `SUSPECT-RELEASED`
+    and says so on the pull request, if it was told of the red. Returns
+    the numbers released."""
+    heads = {str(pr["number"]): pr["headRefOid"] for pr in prs}
+    released = []
+    for key in sorted(reds, key=int):
+        entry = reds[key]
+        tried = entry.get("tried")
+        if not base_is_red(check_state, tried):
+            continue
+        on = main_verdict(check_state, tried["on"])
+        if on and not set(tried["failed"]) <= main_broken(
+                check_state, tried["on"]) | main_left_out(
+                    check_state, tried["on"]):
+            continue
+        steps = ", ".join(tried["failed"])
+        out("SUSPECT-RELEASED #%s: red only in %s, as %s is at %s; %sback "
+            "in the queue" % (key, steps, MAIN, tried["base"][:10],
+                              "" if live else "would be "))
+        told = not suspect_rerun_pending(entry)
+        del reds[key]
+        released.append(int(key))
+        before = said.get(key)
+        if isinstance(before, dict) and before.get("head") == heads[key] \
+                and before.get("reason") == entry.get("reason"):
+            del said[key]
+        if not live or not told:
+            continue
+        ok, why = github.write(
+            "POST", "repos/%s/issues/%s/comments" % (REPO_SLUG, key),
+            body=SUSPECT_RELEASED_NOTE % (
+                steps, MAIN, tried["base"][:10], SIGNATURE))
+        if not ok:
+            out("SUSPECT-RELEASED #%s: commenting refused: %s" % (key, why))
+    if released and live:
+        save_json(os.path.join(state_dir, RED_SUSPECT_FILE), reds)
+        save_json(os.path.join(state_dir, "handed-back.json"), said)
+    return released
+
+
 def own_red_suspect(saved, entries, queue, check_state):
     """agent-forge #596: (entry, index) for the first suspect of the
     running search, in the order predicted, whose own head the build
@@ -12933,6 +13089,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
     cleared = clear_red_suspects(
         state_dir, reds, prs, check_state, repo, github, said, live, out,
         run) if reds else []
+    if TRY_BASE_STEPS and reds:
+        cleared += release_named(state_dir, reds, prs, check_state, github,
+                                 said, live, out)
     rerun_backs = end_suspect_reruns(
         state_dir, reds, prs, approvals, check_state, github, said, live,
         when, out) if reds else []
@@ -13080,6 +13239,20 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         path = os.path.join(state_dir, AHEAD_FILE)
         if os.path.exists(path):
             forget_batch(state_dir, load_json(path, {}))
+    if saved and TRY_BASE_STEPS and base_is_red(check_state,
+                                                saved.get("tried")):
+        # designs/0011, amendment of 2026-12-31: the red is the default
+        # branch's own, so there is nobody to search for.
+        out("SEARCH-ENDED #%d..#%d: red only in %s, and %s is red in the "
+            "same at %s; it names nobody" % (
+                saved["suspects"][0]["pr"] if saved["suspects"] else 0,
+                saved["suspects"][-1]["pr"] if saved["suspects"] else 0,
+                ", ".join(saved["tried"]["failed"]), MAIN,
+                saved["tried"]["base"][:10]))
+        saved = None
+        os.remove(os.path.join(state_dir, SUSPECTS_FILE))
+        forget_batch(state_dir, load_json(os.path.join(
+            state_dir, AHEAD_FILE), {}))
     if saved:
         # A red batch's suspects lead while the search goes on: nothing
         # joins in front of them or among them (designs/0035, second
@@ -13261,6 +13434,15 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             repo, state_dir, load_json(os.path.join(state_dir, AHEAD_FILE),
                                        {}), main_tip, github, run, out,
             record)
+        if TRY_BASE_STEPS and not saved and train_base != main_tip \
+                and "red" in (main_verdict(check_state, train_base).get(
+                    "asked") or {}).values():
+            # Every train on it is red in that step, mended or not.
+            record["keep_ended"] = "%s is red in a step run there since" \
+                % train_base[:10]
+            out("TRAIN-KEEP: %s; every train is cut again on %s" % (
+                record["keep_ended"], main_tip[:10]))
+            train_base = main_tip
         if train_base != main_tip:
             record["train_base"] = train_base
     set_main_twin(main_tip if train_base != main_tip else None)
@@ -14076,8 +14258,10 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
             if not saved and TRAINS == "live" and AHEAD_BATCH > 1:
                 left_red = red_train_left(
                     last, lambda tree: None if tree_base_red(
-                        check_state, tree, main_tip) else tree_verdict(
-                            check_state, tree),
+                        check_state, tree, main_tip) or (
+                            TRY_BASE_STEPS and tree_base_red(
+                                check_state, tree, last.get("base")))
+                    else tree_verdict(check_state, tree),
                     {pr["number"]: pr["headRefOid"] for pr in ahead_queue},
                     {pr["number"]: pr["headRefOid"] for pr in prs})
                 if left_red is not None:
@@ -14092,6 +14276,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                         "merged": [], "left": sorted(gone)}
                     if BYPASS_SEARCH:
                         saved.update(base=train_base, main=main_tip)
+                    if TRY_BASE_STEPS:
+                        saved["tried"] = tried_on(
+                            check_state, saved["tree"], last.get("base"))
                     left_kept = left_red_kept(last)
                     out("TRAIN-RED #%d..#%d: its top was red when %s left "
                         "it; its %d members left are the suspects, and "
@@ -14395,6 +14582,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                         # The base its predictions are on, and the tip
                         # then (`search_base`).
                         saved.update(base=said_ahead["base"], main=main_tip)
+                    if TRY_BASE_STEPS:
+                        saved["tried"] = tried_on(
+                            check_state, saved["tree"], said_ahead["base"])
                     out("BATCH #%d..#%d: top red; its %d members are the "
                         "suspects" % (entries[0]["pr"], entries[red - 1]["pr"],
                                       red))
@@ -14413,6 +14603,9 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                     entries = entries[1:]
                 said_ahead["entries"] = entries
                 record["ahead"] = [e["pr"] for e in entries]
+            if TRY_BASE_STEPS and searching:
+                # Marked before this tick's round may name a suspect.
+                ask_base(check_state, saved, {})
             if searching and entries:
                 found = []
                 bypassed = on_base != train_base
@@ -14441,6 +14634,15 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                         state_dir, entry, green, ahead_queue, approvals,
                         reds, github, said, live, record, out, main_tip,
                         check_state)
+                    tried = named_while_asked(entry, saved, check_state,
+                                              on_base) \
+                        if TRY_BASE_STEPS and str(entry["pr"]) in reds \
+                        else None
+                    if tried:
+                        reds[str(entry["pr"])]["tried"] = tried
+                        if live:
+                            save_json(os.path.join(
+                                state_dir, RED_SUSPECT_FILE), reds)
                 if found:
                     save_json(said_path, said)
                 if found and not searching or bypassed and not searching:
@@ -14462,6 +14664,15 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
                         restacks=restacks if PREDICT_RESTACKED else None)
                     said_ahead["entries"] = entries
                     record["ahead"] = [e["pr"] for e in entries]
+            if TRY_BASE_STEPS:
+                ask = ask_base(check_state, saved if searching else None,
+                               reds)
+                if ask:
+                    said_ahead["ask"] = record["ask"] = ask
+                    if ask != (last or {}).get("ask"):
+                        out("BASE-ASKED %s: whether %s is red there too; "
+                            "its verdict left it out" % (
+                                ask["sha"][:10], ", ".join(ask["steps"])))
             if BYPASS_SEARCH:
                 # designs/0060: one train of pull requests that are not
                 # suspects, on the default branch's tip, while the

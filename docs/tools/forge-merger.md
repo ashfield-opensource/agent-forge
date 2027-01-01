@@ -361,7 +361,10 @@ it reaches it.
   released by a new head or a later green run of the same head
   (`SUSPECT-CLEARED`). Every suspect merging green logs
   `BATCH-FLAKE`. A red that is only the default branch's own logs
-  `BATCH-BASE-RED` and names nobody. Urgent pull requests are batched
+  `BATCH-BASE-RED` and names nobody. With `try_base_steps`, a scoped
+  step the base left out is run there first (`BASE-ASKED`); red there
+  too, the search ends (`SEARCH-ENDED`) and a suspect it had named is
+  released (`SUSPECT-RELEASED`). Urgent pull requests are batched
   apart.
 * **Blocked pull requests** (`blocked_by`,
   [designs/0035](../designs/0035-batches-take-stacks-run-side-by-side-and-size-themselves.md),
