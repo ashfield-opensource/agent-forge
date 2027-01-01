@@ -44,7 +44,9 @@ configuration's `agents`.
 `slots`, in submit order: it holds an flock on its own ticket file for
 its whole life, and takes a slot (an flock on `.slot-<n>` in the
 queue's directory) only when no older ticket of the queue is still
-waiting. A ticket counts as waiting while its runner holds its lock, or,
+waiting. With the queue's `slots_per_agent`, a ticket whose agent has
+that many jobs running waits as well, and those of other agents pass it.
+A ticket counts as waiting while its runner holds its lock, or,
 before a runner has started, for GRACE_S after it was queued. COMMAND
 runs at the queue's `nice`, through `forge-untimed` (designs/0020) when
 this installation has it, with `FORGE_QUEUE_TICKET`, `FORGE_AGENT` and
@@ -240,6 +242,10 @@ def jobs(sd, queue):
             if job.get("ticket") == name[:-5]:
                 found.append(job)
     return sorted(found, key=lambda j: (j.get("seq", 0), j["ticket"]))
+
+
+def with_status(sd, queue):
+    return [(job, load_status(sd, job["ticket"])) for job in jobs(sd, queue)]
 
 
 def load_status(sd, ticket):
@@ -510,14 +516,30 @@ def finish(sd, job, status, how, rc, run, clock, extra=None):
         remove_worktree(job, run)
 
 
-def older_waiting(sd, job, when):
-    """Whether a ticket submitted before `job` is still waiting."""
-    for other in jobs(sd, job["queue"]):
+def share_taken(sd, job, rows):
+    """How many jobs of `job`'s agent run, when that is all its queue lets
+    one agent run at once (`slots_per_agent`), else 0."""
+    share = job["settings"].get("slots_per_agent")
+    if not share:
+        return 0
+    running = sum(1 for other, st in rows
+                  if other.get("agent") == job["agent"]
+                  and st.get("state") == "running"
+                  and alive(sd, other["ticket"]))
+    return running if running >= share else 0
+
+
+def older_waiting(sd, job, when, rows):
+    """Whether a ticket submitted before `job` is still waiting. Another
+    agent's that only waits for its agent's share is passed."""
+    for other, st in rows:
         if other.get("seq", 0) >= job.get("seq", 0) \
                 or other["ticket"] == job["ticket"]:
             continue
-        st = load_status(sd, other["ticket"])
         if st.get("state") not in WAITING:
+            continue
+        if other.get("agent") != job["agent"] \
+                and share_taken(sd, other, rows):
             continue
         if alive(sd, other["ticket"]):
             return True
@@ -526,6 +548,27 @@ def older_waiting(sd, job, when):
                 (when - queued).total_seconds() < GRACE_S:
             return True
     return False
+
+
+def take_slot(sd, job, status, when):
+    """The slot `job` may run in now, its state set to running, or None.
+    Under the queue's lock, so that two jobs of one agent can't both take
+    the last of its share."""
+    with locks.locked(queue_lock(sd, job["queue"])):
+        rows = with_status(sd, job["queue"])
+        if older_waiting(sd, job, when, rows) or share_taken(sd, job, rows):
+            return None
+        for n in range(job["settings"]["slots"]):
+            slot = locks.try_lock(slot_path(sd, job["queue"], n),
+                                  job["ticket"])
+            if slot is not None:
+                submitted = parse_time(job.get("submitted")) or when
+                status.update(
+                    state="running", started=stamp(when),
+                    waited_s=int((when - submitted).total_seconds()))
+                save_status(sd, job["ticket"], status)
+                return slot
+    return None
 
 
 def run_ticket(sd, ticket, run, out, clock, sleep, send, spawn_job):
@@ -560,12 +603,7 @@ def run_ticket(sd, ticket, run, out, clock, sleep, send, spawn_job):
             if cancelled():
                 finish(sd, job, status, "cancelled", None, run, clock)
                 break
-            if not older_waiting(sd, job, clock()):
-                for n in range(job["settings"]["slots"]):
-                    slot = locks.try_lock(slot_path(sd, job["queue"], n),
-                                          ticket)
-                    if slot is not None:
-                        break
+            slot = take_slot(sd, job, status, clock())
             if slot is None:
                 sleep(WAIT_POLL_S)
         if slot is not None:
@@ -592,10 +630,6 @@ def run_ticket(sd, ticket, run, out, clock, sleep, send, spawn_job):
 
 def run_job(sd, job, status, cancelled, run, clock, sleep, spawn_job):
     started = clock()
-    submitted = parse_time(job.get("submitted")) or started
-    status.update(state="running", started=stamp(started),
-                  waited_s=int((started - submitted).total_seconds()))
-    save_status(sd, job["ticket"], status)
     argv = job_argv(job)
     with open(job_file(sd, job["ticket"], "log"), "ab") as log:
         try:
@@ -838,7 +872,7 @@ def list_jobs(sd, queue, done, undelivered, clock, out):
     when = clock()
     shown = 0
     for name in [queue] if queue else queues_in(sd):
-        rows = [(j, load_status(sd, j["ticket"])) for j in jobs(sd, name)]
+        rows = with_status(sd, name)
         if undelivered:
             pick = [r for r in rows if r[1].get("state") in ENDED
                     and tells(r[0]) and not r[1].get("delivered")]
@@ -850,7 +884,13 @@ def list_jobs(sd, queue, done, undelivered, clock, out):
                          (parse_time(r[1].get("ended")) or when)
                          > when - datetime.timedelta(days=1)]
         for job, status in pick:
-            out(describe(sd, job, status, when))
+            line = describe(sd, job, status, when)
+            taken = status.get("state") in WAITING and share_taken(
+                sd, job, rows)
+            if taken:
+                line += "; %d of its agent's jobs run, the most at once" \
+                    % taken
+            out(line)
             shown += 1
     if not shown:
         out("nothing %s" % ("undelivered" if undelivered else "queued"))

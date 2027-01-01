@@ -84,8 +84,8 @@ QUIET_UNTIMED = {"enabled": bool, "default_on_hold": str, "slice": str}
 # forge-queue (designs/0023): named queues of slow jobs.
 QUEUE = {"queues": dict, "state_dir": str, "retain_days": int,
          "tell": bool}
-QUEUE_ENTRY = {"slots": int, "nice": int, "timeout_minutes": int,
-               "keep_worktree": bool}
+QUEUE_ENTRY = {"slots": int, "slots_per_agent": int, "nice": int,
+               "timeout_minutes": int, "keep_worktree": bool}
 # A queue's name starts its tickets and names its directory.
 QUEUE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 # forge-stats-watch (designs/0024): a watch on forge-stats' figures.
@@ -695,7 +695,7 @@ def _check_queue(queue, problems):
                             "digits and hyphens" % where)
         if not _fields(where, entry, QUEUE_ENTRY, problems):
             continue
-        for key in ("slots", "timeout_minutes"):
+        for key in ("slots", "slots_per_agent", "timeout_minutes"):
             if _is(entry.get(key), int) and entry[key] < 1:
                 problems.append("%s.%s must be at least 1" % (where, key))
         if _is(entry.get("nice"), int) and not 0 <= entry["nice"] <= 19:

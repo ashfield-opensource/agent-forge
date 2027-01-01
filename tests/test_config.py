@@ -485,13 +485,14 @@ class Check(unittest.TestCase):
     def test_queue(self):
         self.assertEqual(self.problems(queue={}), [])
         self.assertEqual(self.problems(queue={
-            "queues": {"gate": {"slots": 2, "nice": 10,
+            "queues": {"gate": {"slots": 2, "slots_per_agent": 1, "nice": 10,
                                 "timeout_minutes": 90,
                                 "keep_worktree": True},
                        "timing": {}},
             "state_dir": "~/q", "retain_days": 3, "tell": False}), [])
         self.assertEqual(self.problems(queue={
-            "queues": {"Gate": {}, "gate": {"slots": 0, "nice": 20,
+            "queues": {"Gate": {}, "gate": {"slots": 0, "slots_per_agent": 0,
+                                            "nice": 20,
                                             "timeout_minutes": "9",
                                             "colour": "red"},
                        "x": []},
@@ -506,6 +507,7 @@ class Check(unittest.TestCase):
             "queue.queues.gate.timeout_minutes must be an integer",
             "queue.queues.gate: unknown key 'colour'",
             "queue.queues.gate.slots must be at least 1",
+            "queue.queues.gate.slots_per_agent must be at least 1",
             "queue.queues.gate.nice must be from 0 to 19",
             "queue.queues.x must be an object"])
         self.assertEqual(self.problems(queue=[]),

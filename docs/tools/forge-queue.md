@@ -94,7 +94,8 @@ login the host has. The job also gets:
 
 The `queue` section names the queues
 ([config.md, Keys](../config.md#keys) lists the keys): `queues`, each
-with `slots`, `nice`, `timeout_minutes` and `keep_worktree`;
+with `slots`, `slots_per_agent`, `nice`, `timeout_minutes` and
+`keep_worktree`;
 `state_dir`; and `retain_days`. Without the section, nothing can be
 submitted. For example:
 
@@ -129,13 +130,17 @@ submitter's environment, without its GitHub login. It is started as
 `forge-queue run <ticket>`.
 
 **Running.** The runner waits for one of the queue's `slots`, in submit
-order. The command runs at the queue's `nice`, in its own process
-group, with its output in the ticket's `log`. Past `timeout_minutes`
-the group is sent SIGTERM, then SIGKILL 10 seconds later. When the
-installation has a `forge-untimed` tool, the command runs through it,
-so a quiet hold freezes it like other untimed work. The ticket's state
-goes `queued`, `waiting`, `running`, then one of `done`, `timed-out`,
-`cancelled`, `lost` or `failed`.
+order. With `slots_per_agent`, at most that many jobs of one agent run
+at once. Its next job waits, `list` says so, and other agents' jobs pass
+it; a slot stays empty rather than going to an agent that has its share.
+A job keeps the settings it was submitted with. An older version refuses
+the setting, so take it out before going back to one. The command runs
+at the queue's `nice`, in its own process group, with its output in the
+ticket's `log`. Past `timeout_minutes` the group is sent SIGTERM, then
+SIGKILL 10 seconds later. When the installation has a `forge-untimed`
+tool, the command runs through it, so a quiet hold freezes it like other
+untimed work. The ticket's state goes `queued`, `waiting`, `running`,
+then one of `done`, `timed-out`, `cancelled`, `lost` or `failed`.
 
 **The message.** When the job ends, one message goes to the agent's
 sessions (hers and her twins', or her stand-in's) through the relay,

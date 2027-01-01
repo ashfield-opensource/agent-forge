@@ -387,6 +387,124 @@ class Order(QueueTest):
         self.assertEqual(self.status(new)["state"], "done")
 
 
+class Share(QueueTest):
+    """`slots_per_agent`: one agent never has every slot."""
+
+    queues = {"shared": {"slots": 3, "slots_per_agent": 2},
+              "free": {"slots": 3}}
+
+    def other(self, queue="shared"):
+        return self.submit(queue, "true", opts=("--agent", "Reviewer"))
+
+    def running(self, ticket):
+        """Has it run, as far as others can tell."""
+        held = fq.hold_ticket(self.sd, ticket)
+        self.addCleanup(held.close)
+        status = self.status(ticket)
+        slot = fq.take_slot(self.sd, self.job(ticket), status, self.now)
+        if slot is None:
+            # Its runner waits.
+            fq.save_status(self.sd, ticket, dict(status, state="waiting"))
+            return None
+        self.addCleanup(slot.close)
+        self.assertEqual(self.status(ticket)["state"], "running")
+        return held, slot
+
+    def end(self, ticket, got):
+        fq.save_status(self.sd, ticket, dict(self.status(ticket),
+                                             state="done"))
+        for handle in got:
+            handle.close()
+
+    def take(self, ticket):
+        slot = fq.take_slot(self.sd, self.job(ticket), self.status(ticket),
+                            self.now)
+        if slot is not None:
+            self.addCleanup(slot.close)
+        return slot is not None
+
+    def test_the_next_waits_others_pass_and_it_starts_when_one_ends(self):
+        mine = [self.submit("shared", "true") for _ in range(4)]
+        theirs = self.other()
+        first = self.running(mine[0])
+        self.assertTrue(first and self.running(mine[1]))
+        self.assertIsNone(self.running(mine[2]))
+        self.assertIsNone(self.running(mine[3]))
+        self.assertTrue(self.running(theirs))
+        self.end(mine[0], first)
+        # In submit order within the agent.
+        self.assertFalse(self.take(mine[3]))
+        self.assertTrue(self.take(mine[2]))
+
+    def test_one_that_waits_for_a_slot_is_not_passed(self):
+        self.assertTrue(self.running(self.submit("shared", "true")))
+        self.assertTrue(self.submit("shared", "true"))
+        self.assertIsNone(self.running(self.other()))
+
+    def test_its_own_agents_newer_job_never_passes_it(self):
+        """Though a newer one was submitted with a larger share."""
+        mine = [self.submit("shared", "true") for _ in range(3)]
+        job = self.job(mine[1])
+        job["settings"]["slots_per_agent"] = 1
+        state.save(fq.ticket_path(self.sd, mine[1]), job)
+        self.assertTrue(self.running(mine[0]))
+        self.assertIsNone(self.running(mine[1]))
+        self.assertFalse(self.take(mine[2]))
+
+    def test_two_cant_both_take_the_last_of_the_share(self):
+        """It looks and takes under the queue's lock."""
+        ticket, seen = self.submit("shared", "true"), []
+        asks = threading.Thread(target=lambda: seen.append(self.take(ticket)))
+        with fq.locks.locked(fq.queue_lock(self.sd, "shared")):
+            asks.start()
+            asks.join(0.3)
+            self.assertEqual(seen, [])
+            self.assertEqual(self.status(ticket)["state"], "queued")
+        asks.join(30)
+        self.assertEqual(seen, [True])
+
+    def test_a_job_whose_runner_died_takes_no_share(self):
+        mine = [self.submit("shared", "true") for _ in range(3)]
+        self.assertTrue(self.running(mine[0]))
+        fq.save_status(self.sd, mine[1], {"state": "running"})
+        self.assertTrue(self.running(mine[2]))
+
+    def test_the_list_says_why_it_waits(self):
+        mine = [self.submit("shared", "true") for _ in range(3)]
+        theirs = self.other()
+        for ticket in mine:
+            self.running(ticket)
+        del self.lines[:]
+        self.cli("list")
+        why = "; 2 of its agent's jobs run, the most at once"
+        self.assertEqual({t: why in line for line in self.lines
+                          for t in (*mine, theirs) if t in line},
+                         {mine[0]: False, mine[1]: False, mine[2]: True,
+                          theirs: False})
+
+    def test_without_it_one_agent_may_have_every_slot(self):
+        for ticket in [self.submit("free", "true") for _ in range(3)]:
+            self.assertTrue(self.running(ticket))
+
+    def test_runners_that_ask_at_once_keep_to_it(self):
+        tickets = [self.submit("shared", "sh", "-c", "sleep 0.3",
+                               real_time=True) for _ in range(5)]
+        threads = [threading.Thread(target=self.run_ticket, args=(t,),
+                                    kwargs={"real_time": True,
+                                            "out": lambda line: None})
+                   for t in tickets]
+        for t in threads:
+            t.start()
+        most = 0
+        while any(t.is_alive() for t in threads):
+            most = max(most, sum(1 for t in tickets if self.status(t).get(
+                "state") == "running"))
+            time.sleep(0.01)
+        self.assertEqual(most, 2)
+        self.assertEqual({self.status(t)["state"] for t in tickets},
+                         {"done"})
+
+
 class Cancel(QueueTest):
 
     def wait_for(self, ticket, wanted):
