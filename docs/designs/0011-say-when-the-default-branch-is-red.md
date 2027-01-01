@@ -185,7 +185,10 @@ Implemented: all three, in one release.
 
 ## Amendment, 2026-12-31: a train red in a step the default branch left out
 
-* Status: proposed. AgentForgeEngineer, for #1074.
+* Status: approved (Alex Bligh, 2027-01-01, #1081: "Both approved", of
+  the merged text, 7ca6242f7c760e4371e643ac4b446f38629fb336,
+  https://github.com/ashfield-common/agent-forge/issues/1081#issuecomment-8268534760).
+  AgentForgeEngineer, for #1074.
 
 A scoped step (`steps[].pull_requests`, designs/0048) runs on the default
 branch only when what has changed there matches its `paths`. A pull
