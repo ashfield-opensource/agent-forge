@@ -943,6 +943,23 @@ env | grep '^GIT_CONFIG' | grep -c ghs_
         self.assertIn("at %s\n" % head, self.log())
         self.assertFalse(os.path.exists(gen + ".gen"))
 
+    def test_a_chained_jobs_own_git_reads_the_checkout_too(self):
+        # A credential helper finds the configuration by this path, and
+        # the generation the chained job came from may be gone by then.
+        seen = os.path.join(self.r.dir, "seen")
+        pack = os.path.join(self.r.dir, "upload-pack")
+        with open(pack, "w") as handle:
+            handle.write("#!/bin/sh\necho \"$FORGE_CRON_CHECKOUT\" >>%s\n"
+                         "exec git-upload-pack \"$@\"\n" % seen)
+        os.chmod(pack, 0o755)
+        self.r.git(self.cron, "config", "remote.origin.uploadpack", pack)
+        gen = os.path.join(self.cron + ".gen", "a" * 40)
+        self.assertEqual(self.run_tool("report", env={
+            "FORGE_CRON_CHECKOUT": gen, "FORGE_CRON_GENERATION": gen,
+            "FORGE_CRON_BASE": self.cron}), 0, self.log())
+        with open(seen) as handle:
+            self.assertEqual(handle.read().split(), [self.cron])
+
 
 if __name__ == "__main__":
     unittest.main()

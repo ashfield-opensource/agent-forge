@@ -477,6 +477,10 @@ def main(argv=None, environ=None, mint=None, clock=time.monotonic,
         # Started from a job in a generation: the checkout is the one
         # that generation was made from.
         repo = environ[BASE]
+        # For this run's own git as well: a credential helper reads the
+        # configuration there, and the generation goes as soon as the job
+        # this was started from ends.
+        env["FORGE_CRON_CHECKOUT"] = repo
     if not repo:
         err("forge-cron-run: set FORGE_CRON_CHECKOUT to the project's cron "
             "checkout")
