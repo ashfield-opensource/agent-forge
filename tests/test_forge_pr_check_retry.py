@@ -94,7 +94,11 @@ class Spent(unittest.TestCase):
         configured(stop_spent=True, retry_red=True)
         self.assertTrue(pc.STOP_SPENT)
         self.assertTrue(pc.RETRY_RED)
+        self.assertFalse(pc.BYPASS_SEARCH)
+        configured(bypass_search=True)
+        self.assertTrue(pc.BYPASS_SEARCH)
         configured()
+        self.assertFalse(pc.BYPASS_SEARCH)
         self.assertFalse(pc.STOP_SPENT)
         self.assertFalse(pc.RETRY_RED)
 

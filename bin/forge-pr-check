@@ -572,8 +572,20 @@ merges it as a train once it is green. While the default branch is red
 and the train holds only its mends (`bypass` names them as `mends`,
 amendment of 2026-12-30), its top is started before the search's runs,
 in the next slot that frees, wherever the batch's top could start.
-Nothing is stopped for it, and a slot whose run was stopped for the
-batch's top stays that top's.
+Nothing of the search's and no pull request's own run is stopped for it,
+and a slot whose run was stopped for the batch's top stays that top's.
+
+**With `stop_spent` too, a run behind the red train is stopped when its
+slot is wanted** (designs/0060, amendment of 2027-01-01). A train cut
+behind the red one may be running when the search starts. The Merger
+still predicts its top, so it isn't spent, but its tree holds the whole
+red train. With every slot busy, and a run of the search or the
+bypassing train's top due, it is stopped, logged `STOPPED-BEHIND-RED`,
+once the red is no flake: red again when it ran once more (`retry_red`),
+or a second tree in front of it red too. Of several, the one started
+last goes, one at a time. Its slot is kept for the run it was stopped
+for, for PREEMPT_HOLD at most, and no second run is stopped for that one
+meanwhile. The stopped run isn't started again during the search.
 
 **With `merge.test_ahead.urgent_spare`, a spare train's top runs last**
 (designs/0070). The Merger marks the last of `ahead.json`'s `later`
@@ -1519,6 +1531,10 @@ LATER_FIRST = 0
 # merge.test_ahead.stop_spent (designs/0014, amendment of 2026-11-10): a
 # running prediction whose tree the Merger no longer predicts is stopped.
 STOP_SPENT = False
+# merge.test_ahead.bypass_search (designs/0060, amendment of
+# 2027-01-01): with STOP_SPENT, a run behind a red train is stopped when
+# the search or the train that bypasses it wants its slot.
+BYPASS_SEARCH = False
 # merge.test_ahead.suspects_own_first (designs/0073): a red train's
 # suspects' own heads, from the Merger's suspects.json, are queued and
 # go first among approved heads after the Merger's own.
@@ -1794,7 +1810,7 @@ def configure(project, instance=None):
     global STEP_CACHES, ENV_FILES
     global FLAKE_ISSUE
     global SUSPECTS_OWN_FIRST
-    global TEST_AHEAD, SPARE_ONLY, STOP_SPENT, LATER_FIRST, TRAIN_SLOTS, RETRY_RED, STOP_ON_RED, MATCH_MAX_AGE, DEPENDS, DEPENDS_WAIT, TRACER, ALWAYS
+    global TEST_AHEAD, SPARE_ONLY, STOP_SPENT, BYPASS_SEARCH, LATER_FIRST, TRAIN_SLOTS, RETRY_RED, STOP_ON_RED, MATCH_MAX_AGE, DEPENDS, DEPENDS_WAIT, TRACER, ALWAYS
     global FAST_LANE_S, MERGE_DEFAULT, CACHE_LIMIT, WARM_PATHS, WARM_EVERY
     global CACHE_PRUNE_EVERY, CACHE_REPLACED, CACHE_MIN_FREE, CACHE_FAULT_DAYS
     global RESULTS_MAX, PUBLISH_RESULTS
@@ -2074,6 +2090,7 @@ def configure(project, instance=None):
     TEST_AHEAD = ahead is not None
     SPARE_ONLY = bool((ahead or {}).get("spare_slots_only"))
     STOP_SPENT = (ahead or {}).get("stop_spent") is True
+    BYPASS_SEARCH = (ahead or {}).get("bypass_search") is True
     SUSPECTS_OWN_FIRST = (ahead or {}).get("suspects_own_first") is True
     LATER_FIRST = (ahead or {}).get("later_first", 0)
     TRAIN_SLOTS = (ahead or {}).get("train_slots", 0)
@@ -5562,6 +5579,138 @@ def preempt_front(state_dir, fields, batch, busy, when, checkout, run,
            since), when, out)
 
 
+def red_twice(state, entries, when):
+    """Whether the red in front is no flake (designs/0060, amendment of
+    2027-01-01): of the predictions `entries`, each holding those before
+    it, one was red in a step that was red again when it ran once more
+    (`retry_red`), or two are red. A tree that was green too, and a red
+    that is only the default branch's own, say nothing."""
+    red = set()
+    for e in entries:
+        sha = tested(state, e["tree"], when, ok=False,
+                     accept=lambda r: not r.get("base_red"))
+        if sha is None or tested(state, e["tree"], when, ok=True) is not None:
+            continue
+        record = state["results"][sha]
+        again = (record.get("retried") or {}).get("steps") or ()
+        if set(again) & set(record.get("failed") or ()):
+            return True
+        red.add(e["tree"])
+    return len(red) > 1
+
+
+def behind_red(state, fields, merger_dir, when, checkout, run=sh):
+    """The runs of trains cut behind the red one the Merger searches
+    (designs/0060, amendment of 2027-01-01), as [(slot, holder fields)],
+    the one started last first. During the search its predictions are the
+    suspects and then the rest of the queue, so such a run's tree is one
+    of the rest's and holds every suspect. Only those with a red in front
+    that is no flake (`red_twice`). The bypassing train isn't among them:
+    it stands on the default branch."""
+    suspects = {pr for pr, _ in merger_suspects(merger_dir, when)}
+    entries = [e for e in merger_ahead(merger_dir, when, checkout)
+               if not e.get("bypass")]
+    n = 0
+    while n < len(entries) and entries[n]["pr"] in suspects:
+        n += 1
+    if not n:
+        return []
+    found = []
+    for slot, got in fields.items():
+        if slot == LANE or is_quick_slot(slot) or not got or not got[4] \
+                or not got[0] or not got[3]:
+            continue
+        at = next((k for k, e in enumerate(entries) if e["sha"] == got[1]),
+                  None)
+        if at is None:
+            tree = tree_of(checkout, got[1], run)
+            at = next((k for k, e in enumerate(entries)
+                       if tree is not None and e["tree"] == tree), None)
+        if at is None or at < n or not red_twice(state, entries[:at], when):
+            continue
+        try:
+            found.append((parse(got[2]), slot, got))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return [(slot, got) for _, slot, got in sorted(
+        found, key=lambda f: f[0], reverse=True)]
+
+
+def freed_for(state, tops, busy, when, trees=()):
+    """(sha, pr) of the top among `tops` that a run behind a red train
+    was stopped for (`stop_behind_red`), while its slot is kept for it:
+    for PREEMPT_HOLD, and only while it still wants a run. Else None."""
+    kept = state.get("behind_red") or {}
+    try:
+        if not datetime.timedelta(0) <= when - parse(kept["at"]) \
+                < PREEMPT_HOLD:
+            return None
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    for top in tops:
+        if top["sha"] == kept.get("for"):
+            return next_ahead(state, [], busy, when, trees, [top])
+    return None
+
+
+def stop_behind_red(state_dir, fields, batch, busy, when, checkout, run,
+                    merger_dir, stop, out):
+    """designs/0060, amendment of 2027-01-01 (`bypass_search` with
+    `stop_spent`): with every slot busy and a run of the search, or the
+    top of the train that bypasses it, due, stop the last-started run
+    that is behind the red train (`behind_red`). Its slot is kept for
+    the run it was stopped for (`freed_for`), and until that one has
+    started no second is stopped for it. Whether the batch's top has a
+    slot coming this way, so that no head's run is stopped for it
+    (`preempt_front`)."""
+    if not batch:
+        return False
+    tops = batch[-1:] + merger_later(merger_dir, when, checkout)
+    trees = busy_trees(busy, checkout, run)
+    with state_lock(state_dir):
+        state = load(state_dir)
+        coming = freed_for(state, tops, busy, when, trees)
+        if coming is not None:
+            return coming[0] == batch[-1]["sha"]
+        if state.pop("behind_red", None) is not None:
+            save(state_dir, state)
+        due = next_ahead(state, [], busy, when, trees, batch, tops[1:])
+        if due is None:
+            return False
+        pre = state.get("preempting") or {}
+        try:
+            if pre.get("for") == due[0] \
+                    and when - parse(pre["at"]) < PREEMPT_HOLD:
+                return False
+        except (KeyError, TypeError, ValueError):
+            pass
+        found = behind_red(state, fields, merger_dir, when, checkout, run)
+        if not found:
+            return False
+        slot, (pr, sha, since, pid, _) = found[0]
+        state["behind_red"] = {"for": due[0], "victim": sha,
+                               "at": iso(when)}
+        save(state_dir, state)
+    sent = stop(pid)
+    if not sent:
+        with state_lock(state_dir):
+            state = load(state_dir)
+            if (state.get("behind_red") or {}).get("victim") == sha:
+                del state["behind_red"]
+                save(state_dir, state)
+    try:
+        ran = max(0, int((when - parse(since)).total_seconds()))
+    except (TypeError, ValueError, AttributeError):
+        ran = "?"
+    log(state_dir, "STOPPED-BEHIND-RED #%d %s: its tree holds the red train "
+        "being searched, and #%d %s waits for a slot; %s the run in %s "
+        "(pid %d), since %s; ran=%ss"
+        % (pr, sha[:10], due[1], due[0][:10],
+           "stopping" if sent else "could not stop", slot_label(slot), pid,
+           since, ran), when, out)
+    return bool(sent) and due[0] == batch[-1]["sha"]
+
+
 def is_front(merger_dir, when, sha, pr, ahead=False, repo=None):
     """designs/0031: whether sha's run is one the next merge waits on,
     as the Merger's files say at `when`: with `ahead`, the first of its
@@ -5886,7 +6035,7 @@ def become_helper(name):
     global TEST_AHEAD, MERGER_FIRST, DEPENDS, MAIN_EVERY, MAIN_NEWEST
     global WARM_PATHS, FAST_LANE_S, STEP_ALERT, MAIN_RED_ISSUE, RERUN_LABEL
     global FLAKE_ISSUE, REUSE_AGE, FRESH_WAIT, MERGER_CPU_WEIGHT
-    global MAIN_CPU_WEIGHT, DOCKER_SLICES, RETRY_RED, STOP_SPENT, QUICK_SLOTS
+    global MAIN_CPU_WEIGHT, DOCKER_SLICES, RETRY_RED, STOP_SPENT, BYPASS_SEARCH, QUICK_SLOTS
     global SUSPECTS_OWN_FIRST, HOST_LOCK
     block = (HELPERS.get("hosts") or {}).get(name) or {}
     HELPER, HOST = name, name
@@ -5900,7 +6049,7 @@ def become_helper(name):
         CACHE_MIN_FREE = size_bytes(block["cache_min_free"])
     MEMORY_MAX = block.get("memory_max", MEMORY_MAX)
     TEST_AHEAD = MERGER_FIRST = DEPENDS = MAIN_EVERY = MAIN_NEWEST = False
-    RETRY_RED = STOP_SPENT = SUSPECTS_OWN_FIRST = False
+    RETRY_RED = STOP_SPENT = BYPASS_SEARCH = SUSPECTS_OWN_FIRST = False
     WARM_PATHS = FAST_LANE_S = STEP_ALERT = MAIN_RED_ISSUE = None
     RERUN_LABEL = FLAKE_ISSUE = REUSE_AGE = FRESH_WAIT = None
     MERGER_CPU_WEIGHT = MAIN_CPU_WEIGHT = DOCKER_SLICES = None
@@ -9353,10 +9502,12 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
             and not any(stopped_now) \
             and not (QUIET_DIR and quiet.live(QUIET_DIR, when)):
         # A slot about to be free is the top's: nothing is stopped for it.
-        preempt_front(state_dir, {} if full_slot_among(closing) else fields,
-                      batch, busy, when,
-                      checkout, run,
-                      merger_dir, stop, out)
+        stoppable = {} if full_slot_among(closing) else fields
+        if not (BYPASS_SEARCH and stop_behind_red(
+                state_dir, stoppable, batch, busy, when, checkout, run,
+                merger_dir, stop, out)):
+            preempt_front(state_dir, stoppable, batch, busy, when, checkout,
+                          run, merger_dir, stop, out)
     if not free:
         spare_waits(state, spare, batch, merger_dir, when, checkout, busy,
                     run, "every full slot is busy", out)
@@ -9421,8 +9572,15 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                    "" if files == 1 else "s"))
         free[:] = ranked
 
+    # designs/0060, amendment of 2027-01-01: the runs a slot may have been
+    # freed for, by stopping one behind a red train.
+    freeable = batch[-1:] + merger_later(merger_dir, when, checkout) \
+        if batch and BYPASS_SEARCH and STOP_SPENT else []
+    owed = 1 if freeable and freed_for(
+        load(state_dir), freeable, busy, when,
+        busy_trees(busy, checkout, run)) is not None else 0
     ask = merger_ask(merger_dir, when, checkout) \
-        if free and TEST_AHEAD and merger_dir else None
+        if len(free) > owed and TEST_AHEAD and merger_dir else None
     if ask is not None:
         # The search waits for this answer, and it may end it: before
         # any run that hasn't started, but nothing is stopped for it.
@@ -9566,7 +9724,17 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                     # only when no prediction wants it.
                     quick_head = QUICK_CONTEXT is not None and (
                         pick is None or pick[1] != 0)
-                    if quick_head or front_held or preferring or own_full \
+                    # So was one behind a red train, for a run of the
+                    # search or the train that bypasses it: its slot is
+                    # that run's.
+                    trees = busy_trees(taken - set(twins), checkout, run)
+                    freed = freed_for(state, freeable, taken, when, trees)
+                    if freed is not None and not (
+                            preferring and next_ahead(
+                                state, [], taken, when, trees, batch)):
+                        predicted = freed
+                        del state["behind_red"]
+                    elif quick_head or front_held or preferring or own_full \
                             or not merger_head_waits(
                             state, first_pr, taken, when) and (
                             pick is None or not SPARE_ONLY and not (
@@ -9582,8 +9750,7 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                         # A slot whose run was stopped for the batch's
                         # top isn't a mend's: nothing is stopped for one.
                         predicted = next_ahead(
-                            state, ahead, taken, when,
-                            busy_trees(taken - set(twins), checkout, run), batch,
+                            state, ahead, taken, when, trees, batch,
                             [t for t in later_tops(merger_dir, when,
                                                    checkout, pick)
                              if not (preferring and t.get("mends"))])
@@ -9591,8 +9758,7 @@ def tick(state_dir, token, run=sh, spawn=spawn_worker, out=print, when=None,
                                 and not own_full and spare_wanted(
                                     state, spare, batch, later_tops(
                                         merger_dir, when, checkout, None),
-                                    taken, when, busy_trees(
-                                        taken - set(twins), checkout, run)):
+                                    taken, when, trees):
                             # designs/0070: every other top is placed
                             # and no head wants the slot, and it is no
                             # slot train_slots keeps: the spare's.

@@ -3885,6 +3885,201 @@ class TickAhead(Tick):
                 3: "#0 %s %s pid=4444 main" % (SHA_C, pc.iso(T0))}
         self.assertEqual(self.mending_tick(busy), ([], []))
 
+    BYPASS = "0a" * 20
+    RETRIED = {"retried": {"steps": ["test"], "ok": False}}
+
+    def red_tick(self, holders, red=None, state=None, results=None, when=T0,
+                 heads=(), slots=3, on=True, suspects=(7, 8), said=None,
+                 sent=True):
+        """A tick with `holders` in the slots during a search of #7 and
+        #8, cut at #7, with #9 predicted behind them and, as the train
+        that bypasses it, on the default branch. #8's tree is red, `red`
+        in its verdict. (What started, the pids stopped.)"""
+        merger = self.merger_says(7)
+        write_ahead(merger, [entry(7, SHA_P, TREE_1),
+                             entry(8, SHA_Q, TREE_3),
+                             entry(9, SHA_C, TREE_2)], when=when, batch=1)
+        path = os.path.join(merger, "ahead.json")
+        with open(path) as handle:
+            ahead = json.load(handle)
+        ahead["batch"]["suspects"] = True
+        ahead["bypass"] = {"base": "b" * 40, "size": 1, "trees": ["4" * 40],
+                           "entries": [entry(9, self.BYPASS, "4" * 40)]}
+        with open(path, "w") as handle:
+            json.dump(dict(ahead, **(said or {})), handle)
+        path = os.path.join(merger, "suspects.json")
+        with open(path, "w") as handle:
+            json.dump({"suspects": [{"pr": n, "head": "a" * 40}
+                                    for n in suspects]}, handle)
+        os.utime(path, (when.timestamp(),) * 2)
+        self.write_state(dict({"results": dict({SHA_Q: verdict(
+            pr=8, tree=TREE_3, ok=False, ahead=True,
+            **(self.RETRIED if red is None else red))}, **(results or {}))},
+            **(state or {})))
+        for slot, line in holders.items():
+            self.hold(slot, line)
+        spawned, stopped = [], []
+        with mock.patch.multiple(pc, STOP_SPENT=True, BYPASS_SEARCH=on):
+            pc.tick(self.state_dir, "tok", FakeRun((is_pulls, done(
+                [], 0, heads_tsv(*heads)))),
+                lambda *a, **k: spawned.append(a), self.lines.append,
+                when=when, slots=slots, merger_dir=merger,
+                stop=lambda pid: stopped.append(pid) or sent)
+        return [a[1] for a in spawned], stopped
+
+    def held_by(self, *runs):
+        """Lock lines: a run is (pr, sha) and how it is marked."""
+        return {k + 1: "#%d %s %s pid=%d %s" % (
+            pr, sha, pc.iso(T0 - datetime.timedelta(minutes=30 - k)),
+            4001 + k, mark) for k, (pr, sha, mark) in enumerate(runs)}
+
+    BEHIND = (9, SHA_C, "ahead")
+    SEARCH = (7, SHA_P, "ahead")
+    TIP = (0, "f" * 40, "main")
+
+    def test_a_run_behind_a_red_train_stops_for_the_bypass(self):
+        # designs/0060, amendment of 2027-01-01.
+        self.assertEqual(self.red_tick(self.held_by(
+            self.BEHIND, self.SEARCH, self.TIP)), ([], [4001]))
+        self.assertEqual(self.state()["behind_red"], {
+            "for": self.BYPASS, "victim": SHA_C, "at": pc.iso(T0)})
+        self.assertTrue(any(
+            "STOPPED-BEHIND-RED #9 %s: its tree holds the red train being "
+            "searched, and #9 %s waits for a slot; stopping the run in slot "
+            "1 (pid 4001)" % (SHA_C[:10], self.BYPASS[:10]) in line
+            and line.endswith("; ran=1800s") for line in self.lines),
+            self.lines)
+
+    def test_it_stops_for_a_run_of_the_search_first(self):
+        # And no head's run is stopped for it as well.
+        head = (5, SHA_A, "")
+        self.assertEqual(self.red_tick(
+            self.held_by(self.BEHIND, head, self.TIP),
+            heads=[(5, SHA_A, REPO, "false")],
+            state={"waiting": {SHA_A: {"pr": 5, "since": pc.iso(T0)}}}),
+            ([], [4001]))
+        self.assertEqual(self.state()["behind_red"]["for"], SHA_P)
+        self.assertNotIn("preempting", self.state())
+        # Nor in the next tick, while it ends.
+        self.lines.clear()
+        self.assertEqual(self.red_tick(
+            {}, heads=[(5, SHA_A, REPO, "false")],
+            when=T0 + datetime.timedelta(minutes=1), state=dict(
+                self.state(), results={})), ([], []))
+
+    def test_a_run_behind_a_red_train_goes_on(self):
+        busy = (self.BEHIND, self.SEARCH, self.TIP)
+        green = {"d" * 40: verdict(pr=8, tree=TREE_3, ahead=True)}
+        for why, runs, more in (
+                ("red once", busy, {"red": {}}),
+                ("another step was red again", busy, {"red": {
+                    "retried": {"steps": ["lint"], "ok": False}}}),
+                ("the default branch's own red", busy, {"red": dict(
+                    self.RETRIED, base_red=True)}),
+                ("green too", busy, {"results": green}),
+                ("bypass_search is off", busy, {"on": False}),
+                ("no search", busy, {"suspects": ()}),
+                ("a suspect's own run", ((8, SHA_Q, "ahead"), self.SEARCH,
+                                         self.TIP), {}),
+                ("a suspect behind the red one", busy, {
+                    "suspects": (7, 8, 9)}),
+                ("a slot is free", busy[:2], {}),
+                ("nothing waits", (self.BEHIND, self.SEARCH, (
+                    9, self.BYPASS, "ahead")), {})):
+            with self.subTest(why):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self.red_tick(
+                    self.held_by(*runs), **more)[1], [])
+                self.assertNotIn("behind_red", self.state())
+
+    def test_a_run_of_the_same_tree_is_behind_it_too(self):
+        # Predicted on other parents since.
+        with mock.patch.object(pc, "tree_of", lambda _, sha, *a: {
+                "3" * 40: TREE_2}.get(sha)):
+            self.assertEqual(self.red_tick(self.held_by(
+                (9, "3" * 40, "ahead"), self.SEARCH, self.TIP)),
+                ([], [4001]))
+
+    def test_one_that_could_not_be_stopped_keeps_no_slot(self):
+        self.assertEqual(self.red_tick(self.held_by(
+            self.BEHIND, self.SEARCH, self.TIP), sent=False), ([], [4001]))
+        self.assertNotIn("behind_red", self.state())
+        self.assertTrue(any("could not stop the run in" in line
+                            for line in self.lines), self.lines)
+
+    def test_none_stops_for_a_top_a_heads_run_was_stopped_for(self):
+        self.assertEqual(self.red_tick(self.held_by(
+            self.BEHIND, (5, SHA_A, ""), self.TIP),
+            heads=[(5, SHA_A, REPO, "false")], state={"preempting": {
+                "for": SHA_P, "victim": SHA_A, "at": pc.iso(T0)}}),
+            ([], []))
+
+    def test_a_second_red_tree_is_enough(self):
+        # #7 is red too, once: the search's next run is due then.
+        self.assertEqual(self.red_tick(
+            self.held_by(self.BEHIND, (1, "9" * 40, "main"), self.TIP),
+            red={}, results={"d" * 40: verdict(
+                pr=7, tree=TREE_1, ok=False, ahead=True)},
+            said={"batch": {"size": 2, "trees": [TREE_1, TREE_3],
+                            "suspects": True}}), ([], []))
+        state = self.state()
+        entries = [entry(7, SHA_P, TREE_1), entry(8, SHA_Q, TREE_3)]
+        self.assertTrue(pc.red_twice(state, entries, T0))
+        self.assertFalse(pc.red_twice(state, entries[1:], T0))
+        self.assertFalse(pc.red_twice(state, [entries[1]] * 2, T0))
+
+    def test_of_two_the_one_started_last_stops(self):
+        also = [entry(7, SHA_P, TREE_1), entry(8, SHA_Q, TREE_3),
+                entry(9, SHA_C, TREE_2), entry(10, SHA_B, "5" * 40)]
+        runs = self.held_by(self.BEHIND, (10, SHA_B, "ahead"), self.SEARCH)
+        self.assertEqual(self.red_tick(runs, said={"entries": also}),
+                         ([], [4002]))
+        # One at a time: the same run is still waiting for that slot.
+        later = T0 + datetime.timedelta(minutes=4)
+        kept = {"behind_red": self.state()["behind_red"]}
+        self.assertEqual(self.red_tick({}, said={"entries": also},
+                                       when=later, state=kept), ([], []))
+        # Once the hold is over, the other.
+        self.assertEqual(self.red_tick({}, said={"entries": also},
+                                       when=T0 + pc.PREEMPT_HOLD,
+                                       state=kept), ([], [4002]))
+
+    def test_the_freed_slot_is_the_runs_it_was_freed_for(self):
+        old = T0 - datetime.timedelta(days=1)
+        heads = {"heads": [(5, SHA_A, REPO, "false")]}
+        waiting = {"waiting": {SHA_A: {"pr": 5, "since": pc.iso(old)}}}
+        kept = {"behind_red": {"for": self.BYPASS, "victim": SHA_C,
+                               "at": pc.iso(T0)}}
+        runs = self.held_by(self.SEARCH, self.TIP)
+        # Before a head that waits, however long.
+        self.assertEqual(self.red_tick(runs, state=dict(
+            waiting, **kept), **heads), ([self.BYPASS], []))
+        self.assertNotIn("behind_red", self.state())
+        # Not once the hold is over, or for a top no longer there.
+        for what in ({"at": pc.iso(T0 - pc.PREEMPT_HOLD)},
+                     {"for": "8" * 40}):
+            with self.subTest(what):
+                self.assertEqual(self.red_tick({}, state=dict(
+                    waiting, behind_red=dict(kept["behind_red"], **what)),
+                    **heads), ([SHA_A], []))
+
+    def test_the_freed_slot_is_not_the_asked_steps(self):
+        kept = {"behind_red": {"for": self.BYPASS, "victim": SHA_C,
+                               "at": pc.iso(T0)}}
+        tip = "6" * 40
+        asked = {"said": {"ask": {"sha": tip, "steps": ["slow"]}},
+                 "results": {tip: verdict(pr=0, tree="7" * 40, main=True)}}
+        with mock.patch.object(pc, "SCOPED", {"slow": ((), None)}):
+            self.assertEqual(self.red_tick(self.held_by(
+                self.SEARCH, self.TIP), state=kept, **asked),
+                ([self.BYPASS], []))
+            self.assertEqual(self.red_tick({}, **asked), ([tip], []))
+
+    def test_the_stopped_run_does_not_start_again_in_the_search(self):
+        started, _ = self.red_tick({}, slots=4)
+        self.assertEqual(started, [SHA_P, self.BYPASS])
+
     def test_stop_spent_never_stops_the_default_branchs_run(self):
         # agent-forge #294: holder_fields marks main's lock line `ahead`
         # too, and a main run whose tree no prediction has was stopped

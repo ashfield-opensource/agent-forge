@@ -367,7 +367,13 @@ spent it. The line ends with what that cost (agent-forge #706):
 and, from the Merger's `ahead.json` `spent_tops`, why its train changed
 (`main-moved:<sha>`, `push:#n`, `left:#n`, `urgent`, `re-cut`) and the
 train's length; `cause=unknown`, with no length, when the Merger
-doesn't say. With `retry_red`, a prediction's red steps run once more in
+doesn't say. With `bypass_search` too, a run of a train cut behind the
+red one that is being searched is stopped (`STOPPED-BEHIND-RED`) when
+every slot is busy and a run of the search or the bypassing train's top
+is due, once the red came twice
+([designs/0060](../designs/0060-a-train-of-non-suspects-runs-during-a-search.md),
+amendment of 2027-01-01). Its slot is kept for that run, for five
+minutes at most. With `retry_red`, a prediction's red steps run once more in
 the same slot on the same tree before the red stands (`RETRIED
 AHEAD`); green the second time, the steps the red kept from running run
 (the scoped ones, and with `stop_on_red` those after it), and once they
