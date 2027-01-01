@@ -408,3 +408,133 @@ goes back to one.
 Whether a machine's settings may let `forge-place` end the running job
 that is filling the disk, and limit how many jobs of one agent run at
 once.
+
+## Amendment, 2027-01-01 (second): a job says how much disk it needs
+
+* Status: proposed. AgentForgeEngineer, for #1119.
+
+`min_free_gb` is compared with the free space at the moment a job
+starts. What the jobs already running will still write isn't counted. So
+several large jobs can each start with room enough and not have enough
+together. On 2027-01-01 three jobs of three agents filled empty folders
+at the same time, and the disk lost 90 GB in four minutes. A limit per
+agent doesn't help there, and `stop_free_gb` ends somebody's work.
+
+### Change
+
+1. **`submit --disk GB`:** how large the agent expects its kept folder to
+   be when the job is over. Not how much the job writes: a folder kept
+   from the last build is mostly full already, and the agent doesn't know
+   which one it gets. A job that doesn't say counts with `job_disk_gb`.
+2. **What a job will still write** is that number less what its folder
+   holds, and never below nothing. Each running job measures its folder
+   every five minutes, for a minute at most, and notes the size. Until
+   its first measurement the size noted at the end of the folder's last
+   job counts, and nothing for a new folder.
+3. **A job starts only if there is room for all of it:** the free space,
+   and the kept folders no job is using, less what the running jobs and
+   this one will still write, must leave `min_free_gb`.
+   - **The folder this job will get isn't counted as room,** as what it
+     holds is counted as written already. It is the one it would get
+     today: the agent's first, by number, that no job is using.
+   - Then, as today, unused folders are deleted, the longest unused
+     first, but only as many as that takes, and not the job's own.
+4. **Otherwise it waits in the queue, not in a place,** and later jobs
+   that do fit pass it. `list` says that it waits for disk space, how
+   much it needs and how much there is.
+5. **Nobody is passed for ever:** an hour after a job was first passed
+   over for want of room, no later one starts before it. That doesn't
+   hold while it also waits for its agent's share (`slots_per_agent`):
+   others pass it then, or one agent's long job could hold up everybody.
+6. **When nothing else is running, the next job starts by today's rule:**
+   it needs `min_free_gb` free, and what it will write isn't counted. If
+   not even that can be had, it ends unstarted and says so. A number the disk could never hold beside `min_free_gb` is
+   refused at submission.
+
+**How:** `forge-queue` has to ask before it gives a job its slot. So a
+queue gets one new setting, `may_start`: a command that is given the
+ticket and answers with its exit status, and with a line that says why
+not. `forge-place room` is that command here. `forge-queue` itself learns
+nothing about disks.
+
+- **It is asked under the queue's lock,** in the same step in which the
+  job takes its slot, so that two jobs can't both take the same room.
+- **So it only reads:** the free space, and the sizes and numbers noted
+  before. It measures and deletes nothing. Deleting comes after the
+  start, in the place, as today.
+- **It has five seconds.** One that takes longer is ended and counts as
+  failed.
+- **It is asked only when a slot is free** and no earlier job is in the
+  way, and after a no not again for that job for 30 seconds.
+- **If it fails, the job starts as it does today,** and its log says so.
+
+**The switch** is `job_disk_gb` in the machine's settings together with
+`may_start` in the queue's configuration. `forge-place check` fails when
+only one of them is there. Without both nothing changes, and `--disk` is
+refused.
+
+### Which number
+
+`job_disk_gb` should be what an ordinary job's folder holds, not the
+largest: with too large a number small jobs wait for nothing. An agent
+that starts a whole build says so with `--disk`. `list` shows the size of
+each kept folder, so the number can be read there after the first build.
+
+### What it doesn't do
+
+- **The number isn't a limit.** A job that writes more isn't ended for
+  it. It then counts with nothing more to write, and `stop_free_gb` is
+  what is left.
+- It doesn't count what containers write outside the kept folder, nor
+  docker's images.
+- A job whose folder takes longer than a minute to measure counts with
+  the last size known, so others may wait longer than they need to.
+- Waiting costs time. Two whole builds that used to run side by side may
+  now run one after the other.
+
+### Not done
+
+- **Waiting in the place,** as for the pause. It needs no change to
+  `forge-queue`, but a few large jobs that wait would take every place,
+  and the small ones couldn't pass.
+- **A fixed number of large jobs at once.** It needs the agents to say
+  which are large just the same, and doesn't look at the disk.
+
+### Going back
+
+An older version refuses both settings: `job_disk_gb` has to come out of
+the machine's settings and `may_start` out of the queue's configuration
+first.
+
+### Tests
+
+- Two jobs that fit one by one but not together: the second waits, a
+  third that fits passes it, and the second starts when the first has
+  written what it said, or has ended.
+- A full kept folder counts: the same job starts at once where the folder
+  already holds the build.
+- Unused folders are deleted only as far as needed, and never one in use.
+- The job's own folder isn't room: with 410 GB free, `min_free_gb` 400, a
+  job that says 100 and 80 in its folder, it waits. With a second unused
+  folder of 20 GB it starts, and that one goes, not its own.
+- After an hour nothing passes any more, and the one that waited is next.
+  One that also waits for its agent's share is still passed.
+- Alone on the machine a job starts with `min_free_gb` free, whatever it
+  says it needs, and ends unstarted with less.
+- Before a running job's first measurement the size from before counts.
+- Two asked at the same moment don't both take the same room.
+- A job that writes more than it said isn't ended, and counts with
+  nothing more to write.
+- `may_start` that fails, and one that hangs: the job starts, its log
+  says so, and the queue's other commands wait no longer than five
+  seconds.
+- After a no it isn't asked again for 30 seconds.
+- A number the disk can't hold, `--disk` without the setting, and one
+  setting without the other are refused.
+- Without the settings, everything is as today.
+
+### Decision wanted
+
+Whether a job may be made to wait until the disk has room for what it and
+the running jobs are expected to write, while later jobs that fit pass
+it, for an hour at most.
