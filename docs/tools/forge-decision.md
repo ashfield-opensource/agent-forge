@@ -57,9 +57,7 @@ App fields of `FORGE_AGENT` (see
 App. On a repository a person owns, the owner is the repository's own
 `owner.login`, read from GitHub. On one an organization owns, it is the
 configuration's [`owner`](../config.md#keys), so there the tool must run
-with a configuration that sets it, `--repo` or not. From
-[`merge.pin_decisions.repo`](../config.md#mergepin_decisions) it knows
-the repository where a decision's text is final.
+with a configuration that sets it, `--repo` or not.
 
 ## What it does
 
@@ -93,22 +91,26 @@ itself: a comment whose `updated_at` differs from its `created_at` no
 longer shows what was written. The remedy is to ask the owner for a
 fresh comment.
 
-**A decision counts only for the text it answered.** When the ask was
-edited, a comment older than that edit is left out, with a
-`BEFORE-THE-ASK-WAS-EDITED` line naming it. If no comment is newer than
-the edit, the tool exits 2, and the remedy is again a fresh comment. So
-settle an ask's wording before the owner answers. An item's body has its
-edit time only in GitHub's GraphQL API, which needs a token. So with
+**A decision counts only for the text it answered.** It must be newer
+than the ask's last edit: of the comment that asked, or with
+`--answering body` of the item's title or body. A comment older than
+that edit is left out, with a `BEFORE-THE-ASK-WAS-EDITED` line naming
+it. If no comment is newer, or the edit was made in the same second, the
+tool exits 2, and the remedy is again a fresh comment. An item's edit
+times are only in GitHub's GraphQL API, which needs a token. So with
 `--answering body` and no token, or one that couldn't be minted, a
 comment by the owner is exit 2, not a yes.
 
-**In a repository of decisions, the text is final.** That is the one
-[`merge.pin_decisions.repo`](../config.md#mergepin_decisions) names.
-Nobody edits a decision's title or body there once it is posted: an ask
-that was ever edited, before the answer or after it, has no decision,
-and the tool exits 2 with `TEXT-EDITED`. It says so before there is an
-answer, too, so that nobody answers in vain. To change the text, ask
-again in a new issue.
+**An edit before the answer is said beside it:**
+
+    EDITED-BEFORE-THE-ANSWER: the title or text was last edited at 2026-10-02T09:12:00Z, 0:03:00 before comment 5696741234
+
+The times can't show which text the owner had in front of them: whoever
+opened the page before the edit and answered after it never saw the new
+one. So read this line before you act on the answer. If the edit came
+shortly before it, or changed what is being decided, have the owner
+confirm. Better, don't edit an ask once it is posted, and ask again in a
+new issue.
 
 For each decision found, it prints:
 
@@ -126,7 +128,7 @@ writes to GitHub.
 | --- | --- |
 | 0 | A decision of record exists; each is printed. |
 | 1 | None does. |
-| 2 | It could not tell: the configuration was unreadable and there was no `--repo`, an organization owns the repository and no `owner` is configured, the API failed, the named comment is not on that item, a candidate was edited, the ask was edited after every decision, or at all in a repository of decisions (`TEXT-EDITED`), no token could read whether the body was edited, or a usage error (including an `--answering` that is neither a number nor `body`). A failure never reads as "no". |
+| 2 | It could not tell: the configuration was unreadable and there was no `--repo`, an organization owns the repository and no `owner` is configured, the API failed, the named comment is not on that item, a candidate was edited, the ask was edited after every decision, or no token could read whether it was, or a usage error (including an `--answering` that is neither a number nor `body`). A failure never reads as "no". |
 
 ## See also
 

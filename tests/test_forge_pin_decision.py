@@ -207,12 +207,21 @@ class PinDecision(unittest.TestCase):
         self.answers = [answer(777, updated="2026-10-03T00:00:00Z")]
         self.refused("was edited")
         self.answers = [answer(777)]
-        # The text is final there: an edit before the answer counts too.
-        for when in "2026-10-01T12:00:00Z", "2026-10-03T00:00:00Z":
-            self.edited, self.renamed = when, []
-            self.refused("TEXT-EDITED: the text of decision 12 was edited")
-            self.edited, self.renamed = None, [when]
-            self.refused("TEXT-EDITED")
+        for when in "2026-10-02T00:00:00Z", "2026-10-03T00:00:00Z":
+            for self.edited, self.renamed in (when, []), (None, [when]):
+                self.refused("the ask on decision 12 was edited at " + when)
+
+    def test_an_edit_before_the_answer_is_said_to_the_reviewer(self):
+        when = "2026-10-01T23:50:00Z"
+        line = ("; EDITED-BEFORE-THE-ANSWER: the title or text was last "
+                "edited at %s, 0:10:00 before comment 777" % when)
+        for self.edited, self.renamed in (when, []), (None, [when]):
+            self.reviews[0]["body"] = "Fine."
+            self.refused("quotes 777")
+            self.assertTrue(self.err[0].endswith(line), self.err)
+            self.reviews[0]["body"] = "Read 777."
+            self.assertEqual(self.run_tool(), 0, self.err)
+            self.assertTrue(self.out[0].endswith(line), self.out)
 
     def test_the_review_quotes_the_newest_answer(self):
         self.answers.append(answer(778, "2026-10-03T00:00:00Z"))

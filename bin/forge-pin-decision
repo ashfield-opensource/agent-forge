@@ -18,8 +18,8 @@ verdict of the configuration's `owner` there is an approval.
    an issue in that repository;
 2. the issue's body names the new commit in full;
 3. the owner answered it, by forge-decision's rules: a comment of
-   their own, not edited, newer than the issue, whose title and body
-   were never edited;
+   their own, not edited, newer than the issue and than the last edit
+   of its title and body;
 4. a reviewer whose newest verdict approves this change quotes, in
    that review, the id of the owner's newest such comment. Whether its
    words are a yes is the reviewer's to read, never this tool's;
@@ -174,7 +174,7 @@ def check_decision(project, setting, pull, reviews, pins, args, old, new,
     notes = []
     try:
         found = decision.decisions(repo, number, "body", token, call,
-                                   project.owner, notes, final=True)
+                                   project.owner, notes)
     except decision.Unreadable as err:
         raise Unknown(err) from None
     except decision.DecisionError as err:
@@ -191,9 +191,10 @@ def check_decision(project, setting, pull, reviews, pins, args, old, new,
                              review.get("body") or "")
                and about_this(review, pins, args.base, args.head)]
     if not readers:
-        raise No("no reviewer's approval of this change quotes %d, the id "
-                 "of the owner's newest comment on decision %d"
-                 % (answer, number))
+        # With what the reviewer is to know before they approve.
+        raise No("; ".join(["no reviewer's approval of this change quotes "
+                            "%d, the id of the owner's newest comment on "
+                            "decision %d" % (answer, number)] + notes))
     install = load_tool("forge-install")
     try:
         install.try_move(ROOT, setting.get("url", install.DEFAULT_URL), new,

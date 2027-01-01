@@ -61,8 +61,8 @@ to go back to an older version, or to a commit no decision names.
 1. The description has one `Decision: <number>` line, outside code.
 2. That issue's body names the new commit, all 40 characters of it.
 3. The owner answered, by [forge-decision](forge-decision.md)'s rules: a
-   comment of their own, not edited, newer than the issue. The issue's
-   title and body were never edited: a change takes a new issue.
+   comment of their own, not edited, newer than the issue and than the
+   last edit of its title and body.
 4. A reviewer whose newest verdict approves the change quotes the id of
    the owner's **newest** such comment in that review. A later "stop"
    thus undoes an earlier yes, and after any later comment the reviewer
@@ -86,8 +86,13 @@ that host with its output thrown away, says why.
 
 **When the pin may merge,** the line it prints also carries what
 forge-decision says beside its answer: `UNVERIFIED-ORG-ROLE` when the
-App can't read whether the owner is an admin of the organization, and
-`BEFORE-THE-ASK-WAS-EDITED` when an older answer was left out.
+App can't read whether the owner is an admin of the organization,
+`BEFORE-THE-ASK-WAS-EDITED` when an older answer was left out, and
+`EDITED-BEFORE-THE-ANSWER` when the issue's title or body was edited
+before the answer that counts. The refusal for want of a reviewer's
+approval (4) carries them too, since the last one is the reviewer's to
+weigh: if the edit came shortly before the answer, or changed what is
+being decided, they have the owner confirm before they approve.
 
 ## What it doesn't do
 

@@ -51,15 +51,18 @@ answer, so one whose text no longer matches what was written makes the
 set untrustworthy. The remedy is one fresh comment.
 
 **An ask edited after the decision isn't what was decided.** A comment
-older than the ask's last edit is left out, with a
-`BEFORE-THE-ASK-WAS-EDITED` line; if none is newer, exit 2. A comment's
-edit time is in its `updated_at`. A body's is only in GraphQL, which
-needs a token, so with none a decision on `body` is exit 2.
+counts if it is newer than the last edit of the ask: of the comment that
+asked, or for `body` of the item's title or body. An older one is left
+out, with a `BEFORE-THE-ASK-WAS-EDITED` line; if none is newer, or an
+edit was made in the same second, exit 2. A comment's edit time is in
+its `updated_at`. An item's is only in GraphQL, which needs a token, so
+with none a decision on `body` is exit 2.
 
-**In the repository `merge.pin_decisions.repo` names, a decision's text
-is final.** There an ask that was ever edited, its title included, has
-no decision: exit 2, `TEXT-EDITED`, whether or not it was answered. A
-change of the text takes a new issue.
+**An edit before the decision is said**, in an
+`EDITED-BEFORE-THE-ANSWER` line: when it was, and how long before. The
+times can't show which text the owner had in front of them. So whoever
+acts on the answer has the owner confirm it, if the edit came shortly
+before or changed what is being decided.
 
 **Reads only**, as $FORGE_AGENT's App if set, else $GH_TOKEN, else
 anonymously, which can't answer for `body`. `--repo` defaults to the
@@ -67,11 +70,12 @@ project's.
 
 Exit 0 a decision of record exists (printed); 1 none does; 2 it could
 not tell: the API failed, the named ask isn't on that item, a candidate
-was edited, the ask was edited after every decision (or at all, where
-its text is final), or no token could read whether it was. A check never answers "don't know" with "no", nor
+was edited, the ask was edited after every decision, or no token could
+read whether it was. A check never answers "don't know" with "no", nor
 with "yes".
 """
 import argparse
+import datetime
 import os
 import sys
 
@@ -114,12 +118,7 @@ def edited(comment):
     return comment.get("updated_at") != comment.get("created_at")
 
 
-BODY_EDITED_QUERY = """query($o:String!,$n:String!,$i:Int!){
-  repository(owner:$o,name:$n){issueOrPullRequest(number:$i){
-    ... on Issue{lastEditedAt} ... on PullRequest{lastEditedAt}}}}"""
-
-
-# With the item's newest change of title, for a text that is final.
+# The body's last edit, and the item's newest change of title.
 TEXT_EDITED_QUERY = """query($o:String!,$n:String!,$i:Int!){
   repository(owner:$o,name:$n){issueOrPullRequest(number:$i){
     ... on Issue{lastEditedAt %s} ... on PullRequest{lastEditedAt %s}}}}
@@ -127,17 +126,11 @@ TEXT_EDITED_QUERY = """query($o:String!,$n:String!,$i:Int!){
         "{nodes{... on RenamedTitleEvent{createdAt}}}",) * 2)
 
 
-def body_edited_at(repo, issue, token, call):
-    """When the item's body was last edited, None if it never was. REST
-    has no such field: an issue's `updated_at` moves with every comment."""
-    return edited_item(repo, issue, token, call,
-                       BODY_EDITED_QUERY)["lastEditedAt"]
-
-
 def text_edited_at(repo, issue, token, call):
     """When the item's title or body was last edited, None if neither
-    ever was."""
-    item = edited_item(repo, issue, token, call, TEXT_EDITED_QUERY)
+    ever was. REST has no such field: an issue's `updated_at` moves with
+    every comment."""
+    item = edited_item(repo, issue, token, call)
     renames = (item.get("timelineItems") or {}).get("nodes")
     if renames is None or not all(n and n.get("createdAt") for n in renames):
         raise Unreadable("cannot read whether the title of %s#%d was edited"
@@ -146,11 +139,11 @@ def text_edited_at(repo, issue, token, call):
                + [n["createdAt"] for n in renames]) or None
 
 
-def edited_item(repo, issue, token, call, query):
-    """What `query` says of the item's edits; Unreadable when GitHub
-    doesn't say."""
+def edited_item(repo, issue, token, call):
+    """What GitHub says of the item's edits; Unreadable when it doesn't
+    say."""
     owner, name = repo.split("/", 1)
-    status, doc = github.graphql(token, query,
+    status, doc = github.graphql(token, TEXT_EDITED_QUERY,
                                  {"o": owner, "n": name, "i": issue}, call)
     doc = doc if isinstance(doc, dict) else {}
     item = ((doc.get("data") or {}).get("repository")
@@ -172,23 +165,13 @@ def refusal(doc):
     return " ".join("; ".join(filter(None, said)).split())[:200]
 
 
-def text_is_final(project, repo):
-    """Whether `repo` is the project's repository of decisions, where a
-    text isn't edited once it is posted."""
-    setting = project.section("merge").get("pin_decisions") if project \
-        else None
-    return bool(setting) and \
-        (setting.get("repo") or "").lower() == repo.lower()
-
-
 def decisions(repo, issue, answering, token=None, call=github.api_call,
-              configured=None, notes=None, final=False):
+              configured=None, notes=None):
     """Owner comments on `issue` newer than the ask `answering` names (a
     comment id, or "body"). `configured` is the configuration's `owner`,
     who decides on an organization's repository; `notes` collects what
     the answer must say beside it (UNVERIFIED-ORG-ROLE,
-    BEFORE-THE-ASK-WAS-EDITED). With `final`, an ask that was ever
-    edited has none (`text_is_final`)."""
+    BEFORE-THE-ASK-WAS-EDITED, EDITED-BEFORE-THE-ANSWER)."""
     notes = [] if notes is None else notes
     status, info = github.rest(token, "GET", "/repos/%s" % repo, call=call)
     owner = (info.get("owner") or {}).get("login") if status == 200 else None
@@ -234,18 +217,6 @@ def decisions(repo, issue, answering, token=None, call=github.api_call,
             raise Unreadable("cannot read whether comment %d was edited"
                              % answering)
         ask_edited = ask["updated_at"] if edited(ask) else None
-    if final:
-        if answering == "body":
-            if not token:
-                raise DecisionError(
-                    "reading whether the text of %s#%d was edited needs a "
-                    "token: set FORGE_AGENT or GH_TOKEN" % (repo, issue))
-            ask_edited = text_edited_at(repo, issue, token, call)
-        if ask_edited:
-            raise DecisionError(
-                "TEXT-EDITED: the text of %s#%d was edited at %s, and there "
-                "a decision's text is final: ask again in a new issue"
-                % (repo, issue, ask_edited))
     found = [c for c in all_comments
              if is_owner_comment(c, owner, organization)
              and c.get("created_at", "") > asked_at]
@@ -258,27 +229,41 @@ def decisions(repo, issue, answering, token=None, call=github.api_call,
                stale[0].get("created_at")))
     if not found:
         return found
-    if answering == "body" and not final:
+    if answering == "body":
         if not token:
             raise DecisionError(
                 "%s#%d has a comment by the owner, but reading whether the "
-                "body was edited since needs a token: set FORGE_AGENT or "
+                "text was edited since needs a token: set FORGE_AGENT or "
                 "GH_TOKEN" % (repo, issue))
-        ask_edited = body_edited_at(repo, issue, token, call)
+        ask_edited = text_edited_at(repo, issue, token, call)
     if not ask_edited:
         return found
     current = [c for c in found if c.get("created_at", "") > ask_edited]
     if not current:
         raise DecisionError(
-            "the ask on %s#%d was edited at %s, after every decision on it, "
-            "so none is about the text that stands now: ask for a fresh one"
+            "the ask on %s#%d was edited at %s, and no decision on it is "
+            "newer, so none is about the text that stands now: ask for a "
+            "fresh one"
             % (repo, issue, ask_edited))
     for c in found:
         if c not in current:
-            notes.append("BEFORE-THE-ASK-WAS-EDITED: comment %d is older "
+            notes.append("BEFORE-THE-ASK-WAS-EDITED: comment %d is no newer "
                          "than the edit at %s, so it is left out"
                          % (c["id"], ask_edited))
+        else:
+            notes.append("EDITED-BEFORE-THE-ANSWER: the %s was last edited "
+                         "at %s, %s before comment %d"
+                         % ("title or text" if answering == "body"
+                            else "comment that asked", ask_edited,
+                            apart(ask_edited, c["created_at"]), c["id"]))
     return current
+
+
+def apart(earlier, later):
+    """The time between two of GitHub's, as in `2 days, 3:04:05`."""
+    one, two = (datetime.datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ")
+                for t in (earlier, later))
+    return str(two - one)
 
 
 def ask_id(text):
@@ -317,8 +302,7 @@ def main(argv=None, out=print, err=None, call=github.api_call,
     notes = []
     try:
         found = decisions(repo, args.issue, args.answering, token, call,
-                          getattr(project, "owner", None), notes,
-                          text_is_final(project, repo))
+                          getattr(project, "owner", None), notes)
     except DecisionError as e:
         err("forge-decision: %s" % e)
         return 2
