@@ -4965,23 +4965,34 @@ def bypass_entries(said):
     return [dict(e, bypass=True, **mends) for e in entries]
 
 
-def merger_ahead(merger_dir, when, repo=None):
-    """The Merger's predicted commits from its ahead.json, or [] when
-    there are none, it can't be read, it is older than MERGER_FRESH, or
-    it was written in a checkout other than `repo`, whose object store
-    this tool's worktrees would not share. Malformed entries are
-    dropped. A train bypassing a red train's search (`bypass_entries`)
-    comes last."""
+def merger_says(merger_dir, when, repo=None):
+    """The Merger's ahead.json, or None when it can't be read, is older
+    than MERGER_FRESH, or was written in a checkout other than `repo`,
+    whose object store this tool's worktrees would not share."""
     if not merger_dir:
-        return []
+        return None
     try:
         with open(os.path.join(merger_dir, "ahead.json")) as handle:
             said = json.load(handle)
         if when - parse(said["at"]) > MERGER_FRESH:
-            return []
+            return None
         if repo is not None and git_store(said["repo"]) \
                 != git_store(repo):
-            return []
+            return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return said
+
+
+def merger_ahead(merger_dir, when, repo=None):
+    """The Merger's predicted commits from its ahead.json, or [] when
+    there are none or it isn't to be read (`merger_says`). Malformed
+    entries are dropped. A train bypassing a red train's search
+    (`bypass_entries`) comes last."""
+    said = merger_says(merger_dir, when, repo)
+    if said is None:
+        return []
+    try:
         entries = well_formed(said["entries"])
         return entries + bypass_entries(said) if entries else entries
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -4991,15 +5002,13 @@ def merger_ahead(merger_dir, when, repo=None):
 def merger_ask(merger_dir, when, repo=None):
     """(sha, steps) of ahead.json's `ask`: a default-branch commit and
     the scoped steps the Merger wants run on it (designs/0011, amendment
-    of 2026-12-31), or None when there is none or ahead.json can't be
-    read as merger_ahead reads it."""
-    if not merger_ahead(merger_dir, when, repo):
-        return None
+    of 2026-12-31), or None when there is none or ahead.json isn't to
+    be read (`merger_says`). It may predict nothing: a suspect named
+    while the queue is empty waits for the answer too."""
     try:
-        with open(os.path.join(merger_dir, "ahead.json")) as handle:
-            ask = json.load(handle).get("ask")
+        ask = merger_says(merger_dir, when, repo)["ask"]
         sha, steps = ask["sha"], ask["steps"]
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (KeyError, TypeError):
         return None
     if not isinstance(sha, str) or len(sha) != 40 \
             or not isinstance(steps, list):

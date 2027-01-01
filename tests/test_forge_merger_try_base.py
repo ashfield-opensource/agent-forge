@@ -163,6 +163,19 @@ class TryBase(tfm.RepoCase):
         self.assertIn(5, self.ahead_numbers())
         self.assertEqual(self.said(self.go(), "SUSPECT-RELEASED"), [])
 
+    def test_one_named_with_nothing_else_queued_is_released_too(self):
+        self.name_five()
+        del self.prs[1:]
+        self.go()
+        self.assertEqual(self.ahead["entries"], [])
+        self.assertEqual(self.ahead["ask"]["sha"], self.base)
+        self.assertEqual(tpc.pc.merger_says(
+            self.state, m.parse_time(self.ahead["at"]),
+            self.repo.path)["ask"], self.ahead["ask"])
+        self.answer("red")
+        self.go()
+        self.assertEqual(self.reds(), [])
+
     def ahead_numbers(self):
         return [e["pr"] for e in self.ahead["entries"]]
 

@@ -392,6 +392,18 @@ class TickAsked(tpc.StateCase):
             self.write_state(dict(tpc.empty(), results=results))
             self.assertEqual(self.started()[0][0], SHA_P)
 
+    def test_it_is_asked_with_nothing_predicted(self):
+        path = os.path.join(self.merger, "ahead.json")
+        with open(path) as handle:
+            said = json.load(handle)
+        for how, asked in (({}, True), ({"at": "2020-01-01T00:00:00Z"},
+                                        False)):
+            self.main()
+            with open(path, "w") as handle:
+                json.dump(dict(said, entries=[], **how), handle)
+            self.assertEqual(self.started(), [(SHA_A, 0, 1, ["slow"])]
+                             if asked else [])
+
     def test_what_is_malformed_asks_nothing(self):
         for ask in (None, [], {"sha": SHA_A}, {"sha": "x", "steps": ["slow"]},
                     {"sha": SHA_A, "steps": "slow"},

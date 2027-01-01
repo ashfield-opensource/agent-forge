@@ -13437,7 +13437,7 @@ def tick(repo, state_dir, github, run=sh, out=print, now=now_utc,
         if TRY_BASE_STEPS and not saved and train_base != main_tip \
                 and "red" in (main_verdict(check_state, train_base).get(
                     "asked") or {}).values():
-            # Every train on it is red in that step, mended or not.
+            # A train on it that runs that step is red, mended or not.
             record["keep_ended"] = "%s is red in a step run there since" \
                 % train_base[:10]
             out("TRAIN-KEEP: %s; every train is cut again on %s" % (
