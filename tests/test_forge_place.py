@@ -2263,10 +2263,41 @@ class Clear(Place):
         held.close()
         self.assertEqual((folder, os.listdir(folder)), (old, []))
         # It is no folder to `list`, and goes first, room or no room.
-        self.assertEqual(len(fp.folder_lines(self.load(), ())), 3)
+        said = fp.folder_lines(self.load(), ())
+        self.assertEqual(len(said), 4)
+        name = os.path.relpath(aside[0], os.path.join(self.state, "kept"))
+        self.assertEqual(said[2], "left       %s  being deleted, or what "
+                         "couldn't be" % name)
+        # What can't be deleted is said each time.
+        for _ in range(2):
+            del self.lines[:]
+            with mock.patch.object(fp, "remove_tree", return_value=False):
+                self.assertEqual(self.clear(1, 1), 0)
+            self.assertEqual(self.lines[0], "forge-place: %s can't be deleted "
+                             "whole, and still takes room" % name)
+        del self.lines[:]
         self.assertEqual(self.clear(1, 1), 0)
+        self.assertEqual(self.lines, ["forge-place: 1 GB free"])
         self.assertFalse(os.path.exists(aside[0]))
         self.assertTrue(os.path.exists(kept))
+
+    def test_a_full_disk_that_takes_no_log_line_is_cleared(self):
+        one, two = self.folder("One", 0, 1), self.folder("Two", 0, 2)
+        left = one + ".gone-0123abcd"
+        os.rename(one, left)
+        three, said, real = self.folder("One", 1, 3), [], fp.remove_tree
+
+        def full(text):
+            said.append(text)
+            raise OSError(28, "No space left on device")
+        room = iter((0.5, 0.5, 1.5))
+        with mock.patch.object(fp, "remove_tree", lambda path: (
+                path != left and real(path))):
+            self.assertTrue(fp.clear_disk(self.load(), full,
+                                          lambda path: next(room)))
+        self.assertEqual(len(said), 3)
+        self.assertEqual([os.path.exists(p) for p in (left, two, three)],
+                         [True, False, False])
 
     def test_with_enough_free_nothing_goes(self):
         kept = self.folder("One", 0, 1)

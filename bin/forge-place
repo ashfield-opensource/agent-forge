@@ -1039,10 +1039,13 @@ def folder_lines(settings, running, free=free_gb):
     on top, and of the disk; nothing when there is no folder. It takes
     no lock: a job that starts just then would find the folder in use."""
     base, found = os.path.join(settings["state_dir"], "kept"), []
+    left = []
     with contextlib.suppress(OSError):
         for agent in os.listdir(base):
             with contextlib.suppress(OSError):
                 for name in os.listdir(os.path.join(base, agent)):
+                    if GONE_RE.fullmatch(name):
+                        left.append(agent + "/" + name)
                     folder = os.path.join(base, agent, name)
                     if not (re.fullmatch("[0-9]+", name)
                             and os.path.isdir(folder)):
@@ -1064,6 +1067,8 @@ def folder_lines(settings, running, free=free_gb):
             "kept", name, size, time_text(used),
             "".join("; in use by " + t for t in running
                     if t == note.get("ticket"))))
+    lines += ["%-10s %s  being deleted, or what couldn't be" % ("left", name)
+              for name in sorted(left)]
     if lines:
         lines.append("%-10s %.0f GB free; under %s GB the kept folders go, "
                      "the longest unused first" % (
@@ -1100,7 +1105,12 @@ def clear_disk(settings, out, free=free_gb):
     """Delete kept folders nobody is using, the longest unused first,
     until min_free_gb are free; whether they are. Each is renamed first:
     whoever deletes may be ended in the middle, and no job is to start in
-    what is left. The next one to clear deletes that before all else."""
+    what is left. The next one to clear deletes that before all else.
+    Nothing it says keeps it from deleting: on a full disk the log it
+    goes to takes nothing until there is room."""
+    def tell(text):
+        with contextlib.suppress(OSError):
+            out("%s: %s" % (PROG, text))
     need(whole(settings.get("min_free_gb"), 1), "no 'min_free_gb'")
     state, least = settings["state_dir"], settings["min_free_gb"]
     base = os.path.join(state, "kept")
@@ -1108,8 +1118,10 @@ def clear_disk(settings, out, free=free_gb):
         found = []
         for agent in sorted(os.listdir(base)):
             for name in sorted(os.listdir(os.path.join(base, agent))):
-                if GONE_RE.fullmatch(name):
-                    remove_tree(os.path.join(base, agent, name))
+                if GONE_RE.fullmatch(name) and not remove_tree(
+                        os.path.join(base, agent, name)):
+                    tell("%s/%s can't be deleted whole, and still takes "
+                         "room" % (agent, name))
                 if re.fullmatch(r"[0-9]+\.lock", name):
                     path = os.path.join(base, agent, name)
                     found.append((os.stat(path).st_mtime, path))
@@ -1132,8 +1144,8 @@ def clear_disk(settings, out, free=free_gb):
                     mark(held, "")
                     os.utime(held.fileno(),
                              ns=(was.st_atime_ns, was.st_mtime_ns))
-            out("%s: deleted the kept folder %s to make room%s" % (
-                PROG, os.path.relpath(folder, base),
+            tell("deleted the kept folder %s to make room%s" % (
+                os.path.relpath(folder, base),
                 "" if gone else ", but not all of it could be"))
             if free(state) >= least:
                 return True

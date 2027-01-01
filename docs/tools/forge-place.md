@@ -154,7 +154,13 @@ is using it, and then the disk's free space:
     disk       935 GB free; under 200 GB the kept folders go, the longest
         unused first
 
-(Each is one line.) A job adds up its folder's size as it ends, for 20
+(Each is one line.) A folder is renamed before it is deleted, to a name
+like `One/0.gone-1a2b3c4d`, and `list` shows it as `left` until it has
+gone. One that stays holds something the jobs' user can't delete, mostly
+files a container made as root, and somebody has to delete it as root.
+`clear`, and each job as it starts, says so too.
+
+A job adds up its folder's size as it ends, for 20
 seconds at most. Until then the job keeps its place, and `wait` returns
 that much later. When the time was too short, or a part couldn't be
 read, `list` says `at least`. A job that is
