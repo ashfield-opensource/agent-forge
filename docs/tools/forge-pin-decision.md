@@ -94,6 +94,23 @@ approval (4) carries them too, since the last one is the reviewer's to
 weigh: if the edit came shortly before the answer, or changed what is
 being decided, they have the owner confirm before they approve.
 
+## For the reviewer, before you quote an answer
+
+Quoting the id is what lets the pin merge, so read these first. Once an
+approval quotes it, nobody is shown the line any more: this tool still
+prints it, but the Merger shows a gate's words only when it refuses.
+
+1. Run `forge-decision --repo <decisions> --issue <number> --answering
+   body`, and read all it prints, not only the comment.
+2. With `EDITED-BEFORE-THE-ANSWER`, the owner may have answered a text
+   they never saw: whoever opened the page before the edit sees the old
+   one. If the edit came shortly before the answer, or changed what is
+   being decided, don't quote the id. Have the owner confirm the text as
+   it stands, in a new comment on the same issue, and quote that one. If
+   the text has to change, it takes a new issue.
+3. Read the text as it stands now, and whether the owner's words are a
+   yes to it.
+
 ## What it doesn't do
 
 * **It doesn't notice a deleted comment.** If the owner's newest comment
