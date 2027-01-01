@@ -84,6 +84,7 @@ the jobs didn't drain in time (nothing changed); 2 refused.
 """
 
 import argparse
+import contextlib
 import datetime
 import fcntl
 import os
@@ -337,28 +338,52 @@ def check_move(install, url, pin, was, run=git, older=False):
                   "--allow-older")
 
 
-def try_move(install, url, pin, was, run=git, older=False):
-    """--dry-run: `check_move`'s answer (`fetch_pin`'s, when `was` is
-    None: nothing is installed) without touching `install`. The default
-    branch is fetched into a temporary repository that reads the
-    installation's objects beside its own."""
+@contextlib.contextmanager
+def beside(install, url, run=git):
+    """A temporary repository whose origin is `url`, and which reads the
+    objects of `install` (None: of none) beside its own, so that nothing
+    fetched touches the installation."""
     with tempfile.TemporaryDirectory(prefix="forge-install.") as temp:
         for args in (["init", "-q", "--bare", temp],
                      ["-C", temp, "remote", "add", "origin", url]):
             got = run(args)
             if got.returncode != 0:
                 raise Failed("git %s: %s" % (args[0], got.stderr.strip()))
+        if install is not None:
+            got = run(["-C", install, "rev-parse", "--path-format=absolute",
+                       "--git-path", "objects"])
+            if got.returncode != 0:
+                raise Failed("git rev-parse in %s: %s"
+                             % (install, got.stderr.strip()))
+            with open(os.path.join(temp, "objects", "info", "alternates"),
+                      "w") as handle:
+                handle.write(got.stdout.strip() + "\n")
+        yield temp
+
+
+def try_move(install, url, pin, was, run=git, older=False):
+    """--dry-run: `check_move`'s answer (`fetch_pin`'s, when `was` is
+    None: nothing is installed) without touching `install`."""
+    with beside(None if was is None else install, url, run) as temp:
         if was is None:
             return fetch_pin(temp, url, pin, run)
-        got = run(["-C", install, "rev-parse", "--path-format=absolute",
-                   "--git-path", "objects"])
-        if got.returncode != 0:
-            raise Failed("git rev-parse in %s: %s"
-                         % (install, got.stderr.strip()))
-        with open(os.path.join(temp, "objects", "info", "alternates"),
-                  "w") as handle:
-            handle.write(got.stdout.strip() + "\n")
         check_move(temp, url, pin, was, run, older)
+
+
+def try_back(install, url, now, back, before, run=git):
+    """For forge-pin-decision: refuse a pin that goes from `now` back to
+    `back`, unless the default branch of `url` holds `now`, whose history
+    has `back`, and has `before` too, the pin before `now`: it was itself
+    reached by a move forward (designs/0079). `install` is only read."""
+    with beside(install, url, run) as temp:
+        fetch_pin(temp, url, now, run)
+        for commit, why in (
+                (back, "%s isn't in the present pin's history"),
+                (before, "the present pin was itself reached by going back: "
+                         "%s, the one before it, isn't in its history")):
+            if not (has_commit(temp, commit, run)
+                    and holds(temp, commit, now, run)):
+                raise Refused(why % commit[:12])
 
 
 def checkout(repo, pin, run=git):

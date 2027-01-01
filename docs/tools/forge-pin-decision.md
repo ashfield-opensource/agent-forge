@@ -54,7 +54,8 @@ pull request lets a changed pin merge.
 without asking GitHub anything.
 
 **The owner's approval on the pull request is enough.** That is the way
-to go back to an older version, or to a commit no decision names.
+to a commit no decision names, and to any older version but the one in
+[Going back](#going-back).
 
 **Otherwise all of these must hold:**
 
@@ -75,6 +76,46 @@ to go back to an older version, or to a commit no decision names.
 **An approval at an earlier commit still counts** while the pin there is
 the head's and the default branch's pin hasn't moved since, so a clean
 merge of the default branch needs no new one.
+
+### Going back
+
+A decision may name one older version that a project can go back to
+without asking the owner again. Its issue then has one line, by itself
+and outside code:
+
+    May go back to: 0123456789abcdef0123456789abcdef01234567
+
+A pull request that pins that commit passes with points 1, 3 and 4 as
+above, for the same decision, if all of these hold as well:
+
+* **The present pin is the commit the decision is for:** the issue's body
+  names it in full outside that line.
+* **The commit it goes back to is in the present pin's history,** and the
+  present pin is on agent-forge's default branch.
+* **It's the first step back.** The pin the default branch had before the
+  present one is in the present pin's history too. After a step back it
+  isn't, so an earlier decision's line doesn't open another one. A change
+  of the other words in the pin file isn't a step. With no pin before, or
+  one that names no commit, the owner is needed.
+
+**The line must be one the owner could see and read:** one in code, in an
+HTML comment, in a quotation, with a short commit, or with anything else
+on it doesn't count, and neither do two that differ. A commit named only
+on a line that speaks of going back is never the one the decision is for.
+
+**What else going back takes:**
+
+* Run the older version's `forge-config check` on the configuration
+  first. It refuses a setting it doesn't know, and taking that out is a
+  change under the project's own rules.
+* After the merge, each host needs one run by hand with `--allow-older`
+  ([forge-install](forge-install.md#going-back)). Until then none of its
+  jobs run, the Merger included.
+* The pull request is merged by the version that is to be left. If its
+  Merger doesn't merge any more, this way is closed.
+
+The same decision still allows the way forward again. If that isn't
+wanted, the owner says so in a comment on it, as the newest one counts.
 
 **Other files keep their own rules:** the tool looks only at the pin.
 

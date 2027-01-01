@@ -1,6 +1,7 @@
 """Tests for bin/forge-pin-decision, with GitHub faked and git real."""
 import os
 import re
+import subprocess
 import unittest
 from unittest import mock
 
@@ -26,7 +27,7 @@ def answer(cid, at="2026-10-02T00:00:00Z", login=OWNER, kind="User",
             "user": {"login": login, "type": kind}}
 
 
-class PinDecision(unittest.TestCase):
+class PinCase(unittest.TestCase):
     """agent-forge's history is old - new, with `side` on neither; the
     project's default branch pins `old` and pull request 5 pins `new`."""
 
@@ -136,6 +137,9 @@ class PinDecision(unittest.TestCase):
     def refused(self, why, code=1):
         self.assertEqual(self.run_tool(), code, self.out)
         self.assertIn(why, self.err[0])
+
+
+class PinDecision(PinCase):
 
     def test_a_decided_and_read_pin_passes(self):
         self.assertEqual(self.run_tool(), 0, self.err)
@@ -394,6 +398,178 @@ class PinDecision(unittest.TestCase):
                     dict(good, more=1)):
             self.assertEqual(len(problems(pin_decisions=bad)), 1, bad)
         self.assertEqual(len(problems(gate=[["forge-commit-identity"]])), 1)
+
+
+
+class GoBack(PinCase):
+    """designs/0079, amendment of 2027-01-01. agent-forge's history is
+    old - new - newest. The default branch went from `old` to `new` under
+    decision 12, which may go back to `old`, and pull request 5 does."""
+
+    def setUp(self):
+        super().setUp()
+        self.newest = self.commit(self.forge, "f", "4")
+        self.forward = self.issue["body"]
+        self.line = "May go back to: "
+        self.issue["body"] = self.decision(self.new, self.old)
+        self.git(self.repo, "checkout", "-q", "main")
+        self.start = self.base
+        self.base = self.pin(self.new + " v2\n")
+        self.turn(self.old)
+
+    def decision(self, to, back):
+        return "May %s go in?\n\n%s%s\n\nThanks.\n" % (to, self.line, back)
+
+    def turn(self, commit, words=""):
+        """Pull request 5 pins `commit`, approved, from the base."""
+        self.git(self.repo, "checkout", "-q", "-B", "bump", self.base)
+        self.head = self.pin(commit + words + "\n")
+        self.reviews = [review(1, REVIEWER, self.head, body="Read 777.")]
+
+    def land(self):
+        """Pull request 5 is merged, as one commit on the default branch."""
+        text = self.git(self.repo, "show", "%s:%s" % (self.head, tool.PIN))
+        self.git(self.repo, "checkout", "-q", "-B", "main", self.base)
+        self.base = self.pin(text + "\n")
+
+    def test_back_to_the_commit_in_the_line(self):
+        self.assertEqual(self.run_tool(), 0, self.err)
+        self.assertIn("back to %s by decision 12, comment 777, read by "
+                      "Reviewer" % self.old[:12], self.out[0])
+        self.issue["body"] = self.issue["body"].replace("\n", "\r\n").upper()
+        self.assertEqual(self.run_tool(), 0, self.err)
+        # The installation was only read.
+        self.assertEqual(self.git(self.install, "rev-parse", "HEAD"), self.old)
+
+    def test_without_the_line_it_needs_the_owner(self):
+        self.issue["body"] = self.forward
+        self.refused("doesn't name %s in full" % self.old)
+        self.issue["body"] = "From %s to %s?" % (self.old, self.new)
+        self.refused("NOT-NEWER")
+        self.reviews = [review(1, OWNER, self.head)]
+        self.assertEqual(self.run_tool(), 0)
+
+    def test_a_line_nobody_sees_or_that_is_not_whole_does_not_count(self):
+        good = self.line + self.old
+        for line in ("```\n%s\n```" % good, "<!--\n%s\n-->" % good,
+                     "<!-- open\n" + good, "    " + good, "> " + good,
+                     self.line + "`%s`" % self.old, self.line + self.old[:12],
+                     good + " or so", good + "\n" + self.line + self.side):
+            self.issue["body"] = "May %s go in?\n\n%s\n" % (self.new, line)
+            self.assertEqual(self.run_tool(), 1, line)
+            self.assertIsNone(tool.go_back(self.issue["body"])[0], line)
+            self.assertIn("doesn't name", self.err[0], line)
+        self.issue["body"] = "May %s go in?\n%s\n%s\n" % (self.new, good, good)
+        self.assertEqual(self.run_tool(), 0, self.err)
+
+    def test_only_from_the_decisions_own_commit(self):
+        self.issue["body"] = self.decision(self.newest, self.old)
+        self.refused("isn't the decision for the present pin")
+
+    def test_only_to_a_commit_in_the_present_pins_history(self):
+        # On agent-forge's default branch, but newer; and on none of it.
+        for commit in self.newest, self.side:
+            self.turn(commit)
+            self.issue["body"] = self.decision(self.new, commit)
+            self.refused("%s isn't in the present pin's history" % commit[:12])
+
+    def test_only_from_a_commit_on_agent_forges_default_branch(self):
+        self.base = self.start
+        self.turn(self.side)
+        self.land()
+        self.turn(self.old)
+        self.issue["body"] = self.decision(self.side, self.old)
+        self.refused("isn't on the default branch")
+
+    def test_the_line_opens_no_way_forward(self):
+        self.base = self.start
+        self.turn(self.new)
+        self.issue["body"] = self.decision(self.newest, self.new)
+        self.refused("names %s only as the one to go back to" % self.new)
+        # Nor does one that isn't written as it should be.
+        self.issue["body"] = "May %s go in? It may go back to %s." % (
+            self.newest, self.new)
+        self.refused("doesn't name %s in full" % self.new)
+
+    def test_the_way_forward_of_a_decision_with_the_line(self):
+        self.base = self.start
+        self.turn(self.new)
+        self.assertEqual(self.run_tool(), 0, self.err)
+        self.assertNotIn("back to", self.out[0])
+
+    def test_one_step_back_and_no_chain(self):
+        # To newest under another decision, and back to new under that one.
+        self.turn(self.newest)
+        self.land()
+        self.turn(self.new)
+        self.issue["body"] = self.decision(self.newest, self.new)
+        self.assertEqual(self.run_tool(), 0, self.err)
+        self.land()
+        # The first decision's line would now open the next step.
+        self.turn(self.old)
+        self.issue["body"] = self.decision(self.new, self.old)
+        self.refused("was itself reached by going back")
+        # New words for the same commit are no move.
+        self.turn(self.new, " the same")
+        self.land()
+        self.turn(self.old)
+        self.refused("was itself reached by going back")
+        # Forward again, the way back is open again.
+        self.turn(self.newest)
+        self.land()
+        self.turn(self.new)
+        self.issue["body"] = self.decision(self.newest, self.new)
+        self.assertEqual(self.run_tool(), 0, self.err)
+
+    def test_the_pin_before_is_the_default_branchs(self):
+        # A merge commit brings in a branch on which the pin went another way.
+        self.git(self.repo, "checkout", "-q", "-B", "side", self.start)
+        self.pin(self.newest + "\n")
+        self.pin(self.new + "\n")
+        self.git(self.repo, "checkout", "-q", "-B", "main", self.start)
+        self.git(self.repo, "merge", "-q", "--no-ff", "--no-edit", "side")
+        self.base = self.git(self.repo, "rev-parse", "HEAD")
+        self.turn(self.old)
+        self.assertEqual(self.run_tool(), 0, self.err)
+
+    def test_no_pin_before_needs_the_owner(self):
+        self.git(self.repo, "checkout", "-q", "--orphan", "bare")
+        self.base = self.pin(self.new + "\n")
+        self.turn(self.old)
+        self.refused("the pin before the present one can't be told")
+        # Nor one that names no commit, or one agent-forge doesn't have.
+        self.git(self.repo, "checkout", "-q", "-B", "main", self.start)
+        self.pin("main\n")
+        self.base = self.pin(self.new + "\n")
+        self.turn(self.old)
+        self.refused("the pin before the present one can't be told")
+        self.git(self.repo, "checkout", "-q", "-B", "main", self.start)
+        self.pin("e" * 40 + "\n")
+        self.base = self.pin(self.new + "\n")
+        self.turn(self.old)
+        self.refused("was itself reached by going back: eeeeeeeeeeee")
+
+    def test_a_history_git_cannot_read_waits(self):
+        real = self.r.run(self.repo)
+
+        def run(args, **kw):
+            if args[1] == "log":
+                return subprocess.CompletedProcess(args, 128, "", "broken")
+            return real(args, **kw)
+        self.r.run = lambda repo: run
+        self.refused("can't read the pin's history", 3)
+
+    def test_the_answer_and_the_approval_as_for_the_way_forward(self):
+        self.reviews[0]["body"] = "Fine."
+        self.refused("quotes 777")
+        self.reviews[0]["body"] = "Read 777."
+        self.answers.append(answer(778, "2026-10-03T00:00:00Z"))
+        self.refused("quotes 778")
+        self.answers = [answer(777)]
+        self.edited = "2026-10-03T00:00:00Z"
+        self.refused("was edited at")
+        self.edited, self.answers = None, []
+        self.refused("hasn't answered")
 
 
 if __name__ == "__main__":

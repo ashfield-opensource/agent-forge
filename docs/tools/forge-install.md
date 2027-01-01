@@ -107,10 +107,11 @@ without the change. To go back to an older release at once, both of
 these are needed, since `forge-cron-run` runs nothing while the
 installation isn't at the pin:
 
-1. Move `.agent-forge/pin` back to the older commit, and have each
-   host's cron checkout at that change. Until step 2 is done on a host,
-   the cron line's own runs there exit 2 with `NOT-NEWER`, and its jobs
-   stop with `PIN-MISMATCH`.
+1. Move `.agent-forge/pin` back to the older commit (where
+   [forge-pin-decision](forge-pin-decision.md#going-back) is a gate, it
+   says what that needs), and have each host's cron checkout at that
+   change. Until step 2 is done on a host, the cron line's own runs
+   there exit 2 with `NOT-NEWER`, and its jobs stop with `PIN-MISMATCH`.
 2. On every host, run the cron line's command once by hand with
    `--allow-older`:
 
