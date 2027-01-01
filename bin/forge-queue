@@ -46,6 +46,12 @@ its whole life, and takes a slot (an flock on `.slot-<n>` in the
 queue's directory) only when no older ticket of the queue is still
 waiting. With the queue's `slots_per_agent`, a ticket whose agent has
 that many jobs running waits as well, and those of other agents pass it.
+With the queue's `may_start`, a command, a ticket whose turn it is starts
+only when that command, given the ticket, says so (designs/0084). It is
+run under the queue's lock, for ASK_S at most, and says no by exit status
+NOT_YET (75) and one line, the reason. Then others pass the ticket, for
+PASSED_S from the first no, and it is asked again after ASK_AGAIN_S. Any
+other exit status but 0 is a failure: the job starts, and its log says so.
 A ticket counts as waiting while its runner holds its lock, or,
 before a runner has started, for GRACE_S after it was queued. COMMAND
 runs at the queue's `nice`, through `forge-untimed` (designs/0020) when
@@ -110,6 +116,7 @@ Exit status:
 """
 
 import argparse
+import contextlib
 import datetime
 import fcntl
 import importlib.machinery
@@ -140,6 +147,12 @@ JOB_POLL_S = 1
 # How long a submitted ticket whose runner hasn't taken its lock yet
 # still holds its place, and isn't started again by `recover`.
 GRACE_S = 120
+# `may_start`: its exit status for no, how long it may take, how long a no
+# holds, and how long after a job's first one others may still pass it.
+NOT_YET = 75
+ASK_S = 5
+ASK_AGAIN_S = 30
+PASSED_S = 3600
 # After SIGTERM, how long a job's group has before SIGKILL.
 KILL_WAIT_S = 10
 # Seconds in a minute of `timeout_minutes` (tests shorten it).
@@ -529,9 +542,51 @@ def share_taken(sd, job, rows):
     return running if running >= share else 0
 
 
+def told_no(status, when):
+    """Whether `may_start` said no to the job just now."""
+    at = parse_time((status.get("not_yet") or {}).get("at"))
+    return at is not None and \
+        0 <= (when - at).total_seconds() < ASK_AGAIN_S
+
+
+def passed(status, when):
+    """Whether later jobs may start before this one, as `may_start` said
+    no to it. When the no is old it is asked again first."""
+    since = parse_time((status.get("not_yet") or {}).get("since"))
+    return told_no(status, when) and since is not None and \
+        (when - since).total_seconds() < PASSED_S
+
+
+def may_start(command, ticket):
+    """(whether the job may start now, why not or what went wrong)."""
+    try:
+        child = subprocess.Popen(
+            [*command, ticket], cwd="/", stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            errors="replace", start_new_session=True)
+    except (OSError, ValueError) as err:
+        return True, "it doesn't start: %s" % err
+    try:
+        said = child.communicate(timeout=ASK_S)[0]
+    except subprocess.TimeoutExpired:
+        # With all it started, which could hold the pipe open.
+        with contextlib.suppress(OSError):
+            os.killpg(child.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            child.wait(1)
+        child.stdout.close()
+        return True, "no answer within %d seconds" % ASK_S
+    said = " ".join(said.split())[:SUMMARY_MAX]
+    if child.returncode == NOT_YET:
+        return False, said or "the queue's may_start says not yet"
+    return True, None if child.returncode == 0 else "exit %d: %s" % (
+        child.returncode, said)
+
+
 def older_waiting(sd, job, when, rows):
     """Whether a ticket submitted before `job` is still waiting. Another
-    agent's that only waits for its agent's share is passed."""
+    agent's that only waits for its agent's share is passed, and so is one
+    that `may_start` holds back."""
     for other, st in rows:
         if other.get("seq", 0) >= job.get("seq", 0) \
                 or other["ticket"] == job["ticket"]:
@@ -540,6 +595,8 @@ def older_waiting(sd, job, when, rows):
             continue
         if other.get("agent") != job["agent"] \
                 and share_taken(sd, other, rows):
+            continue
+        if passed(st, when):
             continue
         if alive(sd, other["ticket"]):
             return True
@@ -553,15 +610,35 @@ def older_waiting(sd, job, when, rows):
 def take_slot(sd, job, status, when):
     """The slot `job` may run in now, its state set to running, or None.
     Under the queue's lock, so that two jobs of one agent can't both take
-    the last of its share."""
+    the last of its share, nor two jobs what `may_start` gives once."""
     with locks.locked(queue_lock(sd, job["queue"])):
         rows = with_status(sd, job["queue"])
-        if older_waiting(sd, job, when, rows) or share_taken(sd, job, rows):
+        if older_waiting(sd, job, when, rows) or \
+                share_taken(sd, job, rows) or told_no(status, when):
             return None
         for n in range(job["settings"]["slots"]):
             slot = locks.try_lock(slot_path(sd, job["queue"], n),
                                   job["ticket"])
             if slot is not None:
+                command, why = job["settings"].get("may_start"), None
+                if command:
+                    yes, why = may_start(command, job["ticket"])
+                    if not yes:
+                        slot.close()
+                        since = (status.get("not_yet") or {}).get("since")
+                        status["not_yet"] = {
+                            "since": since or stamp(when), "at": stamp(when),
+                            "why": why}
+                        # A full disk mustn't end the one who waits for it.
+                        with contextlib.suppress(OSError):
+                            save_status(sd, job["ticket"], status)
+                        return None
+                status.pop("not_yet", None)
+                if why:
+                    with contextlib.suppress(OSError), open(job_file(
+                            sd, job["ticket"], "log"), "a") as log:
+                        log.write("%s: may_start failed, so the job starts "
+                                  "without it: %s\n" % (PROG, why))
                 submitted = parse_time(job.get("submitted")) or when
                 status.update(
                     state="running", started=stamp(when),
@@ -890,6 +967,8 @@ def list_jobs(sd, queue, done, undelivered, clock, out):
             if taken:
                 line += "; %d of its agent's jobs run, the most at once" \
                     % taken
+            elif status.get("state") in WAITING and status.get("not_yet"):
+                line += "; %s" % status["not_yet"].get("why")
             out(line)
             shown += 1
     if not shown:

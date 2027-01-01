@@ -1891,6 +1891,334 @@ class Disk(Job):
         self.assertIn("its folder had grown most", said["Two"][0])
 
 
+class Room(Job):
+    """`job_disk_gb`: a job starts only if the disk has room for what it
+    and the running ones will still write."""
+
+    def setUp(self):
+        super().setUp()
+        self.free, self.count = 410, 0
+        for name, value in (("free_gb", lambda _: self.free),
+                            ("NOTE_WAIT_S", 0)):
+            patch = mock.patch.object(fp, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.queue["queue"]["queues"]["build"]["may_start"] = [
+            "/bin/forge-place", "room"]
+        self.save(min_free_gb=400, job_disk_gb=100)
+
+    def kept(self, agent, n, gb=None, ticket=None):
+        folder = self.folder(agent, n, n + 1)
+        with open(folder + ".lock", "w") as handle:
+            json.dump({k: v for k, v in (
+                ("ticket", ticket), ("bytes", gb and int(gb * 1e9)))
+                if v is not None}, handle)
+        return folder
+
+    def job(self, agent, disk=None, state="running", lives=True):
+        """A job as forge-queue's files show it."""
+        self.count += 1
+        ticket = "build-20261231T080000Z-%04d" % self.count
+        base = os.path.join(self.state, "queue", "build", ticket)
+        os.makedirs(base)
+        fp.write_json(base + ".json", {
+            "ticket": ticket, "agent": agent, "command": [
+                "forge-place", "run",
+                *(["--disk", str(disk)] if disk else []), "--", "x",
+                "--disk", "7"]})
+        fp.write_json(base + "/status.json", {
+            "state": state, "started": "%04d" % self.count})
+        if lives:
+            self.addCleanup(fp.lock(base + ".json").close)
+        return ticket
+
+    def room(self, ticket):
+        del self.lines[:]
+        return fp.room(self.load(), ticket, self.lines.append)
+
+    def test_two_that_fit_one_by_one_but_not_together(self):
+        self.free = 510
+        first = self.job("One")
+        second = self.job("Two", state="waiting")
+        self.assertEqual(self.room(second), fp.NOT_YET)
+        self.assertEqual(self.lines, [
+            "waits for disk space: it may write 100.0 GB more, and 10.0 GB "
+            "are there for it"])
+        # One that fits starts, and the second once the first has written.
+        self.assertEqual(self.room(self.job("Two", 10, "waiting")), 0)
+        self.assertEqual(self.room(self.job("Two", 11, "waiting")),
+                         fp.NOT_YET)
+        self.kept("One", 0, 100, first)
+        self.assertEqual(self.room(second), 0)
+
+    def test_what_its_folder_holds_counts_as_written(self):
+        self.job("Two", 1)
+        mine = self.job("One", state="waiting")
+        self.assertEqual(self.room(mine), fp.NOT_YET)
+        self.kept("One", 0, 95)
+        self.assertEqual(self.room(mine), 0)
+
+    def test_its_own_folder_isnt_room_another_unused_one_is(self):
+        self.kept("Two", 0, 1, self.job("Two", 1))
+        mine = self.job("One", state="waiting")
+        self.kept("One", 0, 80)
+        self.assertEqual(self.room(mine), fp.NOT_YET)
+        self.kept("One", 1, 20)
+        self.assertEqual(self.room(mine), 0)
+
+    def test_it_gets_its_agents_first_folder_that_is_free(self):
+        self.kept("One", 0, 50, self.job("One", 50))
+        self.kept("One", 1, 95)
+        self.assertEqual(self.room(self.job("One", state="waiting")), 0)
+        # One that has only just started has noted none yet, and gets it.
+        self.free = 420
+        self.job("One", 10)
+        self.assertEqual(self.room(self.job("One", state="waiting")),
+                         fp.NOT_YET)
+
+    def test_a_running_jobs_folder_is_no_room(self):
+        self.kept("Two", 0, 500, self.job("Two", 1))
+        mine = self.job("One", state="waiting")
+        self.assertEqual(self.room(mine), fp.NOT_YET)
+
+    def test_one_that_writes_more_than_it_said_writes_nothing_more(self):
+        self.kept("Two", 0, 300, self.job("Two", 1))
+        self.assertEqual(self.room(self.job("One", 10, "waiting")), 0)
+        self.assertEqual(self.room(self.job("One", 11, "waiting")),
+                         fp.NOT_YET)
+
+    def test_alone_on_the_machine_it_may_start(self):
+        self.free = 1
+        for state, lives in (("done", True), ("waiting", True),
+                             ("running", False)):
+            self.job("Two", state=state, lives=lives)
+        mine = self.job("One", 999, "waiting")
+        self.assertEqual(self.room(mine), 0)
+        self.job("Two")
+        self.assertEqual(self.room(mine), fp.NOT_YET)
+        self.assertIn(", and 0.0 GB are there", self.lines[0])
+
+    def test_it_only_reads(self):
+        self.job("Two")
+        self.kept("Two", 0, 20)
+        mine = self.job("One", state="waiting")
+
+        def tree():
+            return sorted((p, os.stat(p).st_mtime_ns) for p in (
+                os.path.join(d, n) for d, ds, fs in os.walk(self.state)
+                for n in ds + fs))
+        before = tree()
+        self.room(mine)
+        self.assertEqual(tree(), before)
+
+    def test_a_note_just_being_written_is_read_again(self):
+        """Cut short, it has no size, and an empty file is no note."""
+        folder = self.kept("One", 0, 95)
+        good = self.text("state/kept/One/0.lock")
+        with open(folder + ".lock", "w"):
+            pass
+
+        def written(_):
+            with open(folder + ".lock", "w") as handle:
+                handle.write(good)
+        with mock.patch.object(fp.time, "sleep", written):
+            self.assertEqual(fp.kept_sizes(self.load()),
+                             {("One", 0): (95, None)})
+
+    def test_a_ticket_there_is_none_of_is_a_failure_not_a_no(self):
+        self.job("Two")
+        with self.assertRaisesRegex(fp.Broken, "no ticket"):
+            self.room(TICKET)
+
+    def test_folders_go_only_as_far_as_needed(self):
+        self.job("Two", 30)
+        mine = self.job("One", 50)
+        gone = [self.kept("Two", 1, 40), self.kept("Two", 2, 40),
+                self.kept("Two", 3, 40)]
+        sizes, real = {path: 40 for path in gone}, fp.clear_disk
+
+        def clear(settings, out):
+            return real(settings, out, lambda _: self.free + sum(
+                gb for path, gb in sizes.items() if not os.path.exists(path)))
+        with mock.patch.object(fp, "clear_disk", clear):
+            self.assertTrue(fp.make_room(self.load(), mine,
+                                         self.lines.append))
+        # 410 and two of them are 490: 400, and 80 that will be written.
+        self.assertEqual([os.path.exists(path) for path in gone],
+                         [False, False, True])
+
+    def test_what_cant_be_had_and_alone_it_is_min_free_gb_as_today(self):
+        mine, wanted = self.job("One", 50), []
+
+        def clear(settings, out):
+            wanted.append(settings["min_free_gb"])
+            return True
+        with mock.patch.object(fp, "clear_disk", clear):
+            self.free = 480
+            fp.make_room(self.load(), mine, self.lines.append)
+            self.free = 410
+            self.job("Two", 30)
+            fp.make_room(self.load(), mine, self.lines.append)
+            self.free = 480
+            fp.make_room(self.load(), mine, self.lines.append)
+        self.assertEqual(wanted, [400, 400, 480, 400])
+
+    def test_alone_with_less_than_min_free_gb_it_ends_unstarted(self):
+        fp.write_json(os.path.join(self.state, "queue", "build",
+                                   TICKET + ".json"),
+                      {"agent": "One", "command": ["run", "--", "x"]})
+        with mock.patch.object(fp, "clear_disk", return_value=False):
+            self.assertEqual(self.go("echo", "ran"), fp.NOT_STARTED)
+        self.assertEqual(self.sunk, b"")
+        self.assertIn("less than 400 GB are free", self.note()["text"])
+
+    def test_a_running_job_notes_its_folders_size(self):
+        lock = os.path.join(self.state, "kept", "One", "0.lock")
+        script = ("import json, os, sys, time\n"
+                  "with open(os.environ['FORGE_PLACE_CACHE'] + '/f', 'wb')"
+                  " as f: f.write(b'x' * 3000000)\n"
+                  "for _ in range(400):\n"
+                  "    try: note = json.load(open(%r))\n"
+                  "    except ValueError: note = {}\n"
+                  "    if note.get('bytes', 0) >= 3000000: sys.exit(5)\n"
+                  "    time.sleep(0.02)\n" % lock)
+        with mock.patch.object(fp, "SIZE_EVERY_S", 0.02), \
+                mock.patch.object(fp, "clear_disk", return_value=True):
+            self.assertEqual(self.go(sys.executable, "-c", script), 5)
+            self.assertEqual(json.loads(self.text("state/kept/One/0.lock"))[
+                "ticket"], TICKET)
+            # Without the setting only the end is noted.
+            del self.settings["job_disk_gb"]
+            del self.queue["queue"]["queues"]["build"]["may_start"]
+            self.save()
+            fp.remove_tree(os.path.join(self.state, "kept"))
+            self.assertEqual(self.go(sys.executable, "-c", script.replace(
+                "400", "20")), 0)
+
+    def test_a_size_cut_short_doesnt_replace_a_larger_one(self):
+        with fp.lock(os.path.join(self.state, "x")) as held:
+            for size, cut, wanted in (
+                    (5, True, 5), (3, True, 5), (3, False, 3), (9, True, 9)):
+                fp.note_size(held, size, not cut, cut, self.now)
+                self.assertEqual(fp.folder_note(held)["bytes"], wanted)
+
+    def test_nothing_is_noted_once_it_has_been_stopped(self):
+        measuring, go_on = threading.Event(), threading.Event()
+
+        def size(*_):
+            measuring.set()
+            go_on.wait(10)
+            return 5, True
+        with fp.lock(os.path.join(self.state, "x")) as held, \
+                mock.patch.object(fp, "SIZE_EVERY_S", 0), \
+                mock.patch.object(fp, "folder_size", size):
+            before = threading.active_count()
+            notes = fp.SizeNotes(held, self.state, lambda: self.now)
+            self.assertTrue(measuring.wait(10))
+            notes.stop()
+            go_on.set()
+            while threading.active_count() > before:
+                time.sleep(0.01)
+            self.assertEqual(fp.folder_note(held), {})
+
+    def test_one_setting_without_the_other_is_refused(self):
+        self.load()
+        build = self.queue["queue"]["queues"]["build"]
+        for words, gb, why in ((None, 100, "go together"),
+                               (["/x", "room"], None, "go together"),
+                               (["/x", "true"], 100, "isn't this program's"),
+                               ("room", 100, "isn't this program's")):
+            self.settings.pop("job_disk_gb", None)
+            build.pop("may_start", None)
+            if words:
+                build["may_start"] = words
+            self.save(**({"job_disk_gb": gb} if gb else {}))
+            with self.subTest(words=words, gb=gb), \
+                    self.assertRaisesRegex(fp.Broken, why):
+                self.load()
+
+    def test_a_usual_size_the_disk_cant_hold_fails_the_check(self):
+        most = fp.most_disk(dict(self.settings, min_free_gb=1))
+        for gb, wanted in ((most, 0), (most + 1, fp.BROKEN)):
+            self.save(min_free_gb=1, job_disk_gb=gb)
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(fp.main(["--settings", self.path, "check"]),
+                                 wanted, err.getvalue())
+        self.assertIn("more than the disk can ever", err.getvalue())
+
+
+class RoomGate(Gate):
+    """The same through the gate, with forge-queue and `room` as they
+    are, on this host's own disk."""
+
+    def setUp(self):
+        super().setUp()
+        self.queue["queue"]["queues"]["build"]["may_start"] = [
+            str(ROOT / "bin" / "forge-place"), "--settings", self.path,
+            "room"]
+        self.save(job_disk_gb=1)
+
+    def test_a_job_waits_for_the_disk_and_a_running_one_makes_it(self):
+        most = fp.most_disk(self.settings)
+        go = os.path.join(self.dir, "go")
+        script = ("while ! [ -e %s ]; do sleep 0.05; done" % go)
+        first = self.submit("sh", "-c", script, disk=most)
+        second = self.submit("true", agent="Two")
+        queue = [sys.executable, self.settings["queue_program"],
+                 "--state-dir", os.path.join(self.state, "queue"), "run"]
+        for ticket in (first, second):
+            child = subprocess.Popen([*queue, ticket], env=self.environ,
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+            self.addCleanup(child.wait)
+            self.addCleanup(child.kill)
+            for _ in range(600):
+                got = json.loads(self.gate("log " + ticket)[0])
+                if got["state"] == "running" or got.get("note"):
+                    break
+                time.sleep(0.05)
+        self.assertEqual((got["state"], got["note"]), (
+            "waiting", "waits for disk space; `list` says how much"))
+        line = next(l for l in self.gate("list") if second in l)
+        self.assertRegex(line, r"; waits for disk space: it may write 1\.0 "
+                         r"GB more, and 0\.0 GB are there for it$")
+        with open(go, "w"):
+            pass
+        self.assertEqual(json.loads(self.gate("log " + first)[0])["agent"],
+                         "One")
+
+    def test_what_it_said_goes_with_the_job(self):
+        ticket = self.submit("true", "--disk", "9", disk=2)
+        with open(os.path.join(self.state, "queue", "build",
+                               ticket + ".json")) as handle:
+            command = json.load(handle)["command"]
+        self.assertEqual(command[5:], ["run", "--disk", "2", "--", "true",
+                                       "--disk", "9"])
+        self.assertEqual(self.run_queued(ticket)["exit"], 0)
+
+    def test_a_number_that_is_none_or_too_large_is_refused(self):
+        good = {"repo": "widget", "commit": self.head, "command": ["true"]}
+        for gb in (0, -1, 1.5, True, "5", None):
+            self.refused("whole number of GB", "submit", dict(good, disk=gb))
+        most = fp.most_disk(self.settings)
+        self.refused("more than the disk", "submit", dict(
+            good, disk=most + 1))
+        self.submit(disk=most)
+        self.save(job_disk_gb=most + 1)
+        with self.assertRaisesRegex(fp.Refused, "more than the disk"):
+            self.submit()
+
+    def test_without_the_setting_it_is_refused(self):
+        del self.settings["job_disk_gb"]
+        del self.queue["queue"]["queues"]["build"]["may_start"]
+        self.save()
+        self.refused("takes no --disk", "submit", {
+            "repo": "widget", "commit": self.head, "command": ["true"],
+            "disk": 5})
+        self.submit()
+
+
 class Memory(Run):
     """A job with a memory limit; systemd is a stand-in. Every test of a
     job without one is run again, as nothing else may change."""
@@ -2434,8 +2762,8 @@ class Client(unittest.TestCase):
         here = os.getcwd()
         self.addCleanup(os.chdir, here)
         os.chdir(repo)
-        code, out, _ = self.main("submit", "widget", "--name", "n", "--",
-                                 "make", "--", "-k", "a b")
+        code, out, _ = self.main("submit", "widget", "--name", "n", "--disk",
+                                 "40", "--", "make", "--", "-k", "a b")
         self.assertEqual((code, out), (0, TICKET + "\n"))
         (argv, body), = self.asked()
         self.assertEqual(argv[-3:], ["--", "builds", "submit"])
@@ -2444,7 +2772,7 @@ class Client(unittest.TestCase):
                        "ServerAliveCountMax="):
             self.assertRegex(" ".join(argv), "-o %s[0-9]+ " % option)
         self.assertEqual(json.loads(body), {
-            "repo": "widget", "commit": head, "name": "n",
+            "repo": "widget", "commit": head, "name": "n", "disk": 40,
             "command": ["make", "--", "-k", "a b"]})
         for argv in (("submit", "widget"),
                      ("submit", "widget", "--at", "nope", "--", "x")):

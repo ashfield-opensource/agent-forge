@@ -5,10 +5,13 @@ jobs themselves are real, in temporary directories."""
 import datetime
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from agent_forge import state
 from tests.helpers import Repo, done, example, load_tool
@@ -385,6 +388,222 @@ class Order(QueueTest):
                    {"state": "waiting", "queued_at": fq.stamp(fq.now_utc())})
         self.run_ticket(new, real_time=True)
         self.assertEqual(self.status(new)["state"], "done")
+
+
+class MayStart(QueueTest):
+    """`may_start`: another program says whether a job may start now."""
+
+    def setUp(self):
+        # A "no" is a file named for the ticket, holding the reason.
+        self.answers = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.answers)
+        self.may = os.path.join(self.answers, "may")
+        self.queues = {"asked": {"slots": 2, "may_start": [
+            self.may, self.answers]}, "shared": {
+                "slots": 3, "slots_per_agent": 1,
+                "may_start": [self.may, self.answers]}}
+        self.program('echo "$2" >> "$1/asked"; [ -e "$1/$2" ] || exit 0; '
+                     'cat "$1/$2"; exit 75')
+        super().setUp()
+
+    def program(self, text):
+        with open(self.may, "w") as handle:
+            handle.write("#!/bin/sh\n" + text + "\n")
+        os.chmod(self.may, 0o755)
+
+    def no(self, ticket, why="no room"):
+        with open(os.path.join(self.answers, ticket), "w") as handle:
+            handle.write(why + "\n")
+
+    def yes(self, ticket):
+        os.unlink(os.path.join(self.answers, ticket))
+
+    def asked(self):
+        """The tickets asked about since the last look."""
+        try:
+            with open(os.path.join(self.answers, "asked")) as handle:
+                got = handle.read().split()
+        except FileNotFoundError:
+            return []
+        os.unlink(os.path.join(self.answers, "asked"))
+        return got
+
+    def waits(self, *tickets):
+        """Their runners live, and wait."""
+        for ticket in tickets:
+            held = fq.hold_ticket(self.sd, ticket)
+            self.addCleanup(held.close)
+            fq.save_status(self.sd, ticket, dict(self.status(ticket),
+                                                 state="waiting"))
+
+    def take(self, ticket):
+        slot = fq.take_slot(self.sd, self.job(ticket), self.status(ticket),
+                            self.now)
+        if slot is not None:
+            self.addCleanup(slot.close)
+        return slot
+
+    def later(self, seconds):
+        self.now += datetime.timedelta(seconds=seconds)
+
+    def test_a_no_holds_it_back_and_a_later_one_passes(self):
+        one, two = (self.submit("asked", "true") for _ in range(2))
+        self.waits(one, two)
+        self.no(one)
+        self.assertIsNone(self.take(one))
+        self.assertEqual(self.status(one)["state"], "waiting")
+        self.assertTrue(self.take(two))
+        self.assertEqual(self.asked(), [one, two])
+        del self.lines[:]
+        self.cli("list")
+        self.assertEqual([line.endswith("; no room") for line in self.lines],
+                         [False, True])
+        self.later(fq.ASK_AGAIN_S)
+        self.yes(one)
+        self.assertTrue(self.take(one))
+        self.assertNotIn("not_yet", self.status(one))
+
+    def test_after_a_no_it_isnt_asked_for_30_seconds(self):
+        one = self.submit("asked", "true")
+        self.waits(one)
+        self.no(one)
+        self.take(one)
+        self.later(29)
+        self.assertIsNone(self.take(one))
+        self.assertEqual(self.asked(), [one])
+        self.later(1)
+        self.take(one)
+        self.assertEqual(self.asked(), [one])
+
+    def test_when_its_no_is_old_it_is_asked_before_a_later_one(self):
+        """Else the later one takes the room that has just come free."""
+        one, two = (self.submit("asked", "true") for _ in range(2))
+        self.waits(one, two)
+        self.no(one)
+        self.take(one)
+        self.later(30)
+        self.assertIsNone(self.take(two))
+        self.assertEqual(self.asked(), [one])
+        self.take(one)
+        self.assertTrue(self.take(two))
+
+    def test_after_an_hour_nothing_passes_any_more(self):
+        one, two, three = (self.submit("asked", "true") for _ in range(3))
+        self.waits(one, two, three)
+        self.no(one)
+        self.take(one)
+        self.later(3599)
+        self.take(one)
+        self.assertTrue(self.take(two))
+        self.later(30)
+        self.take(one)
+        self.assertIsNone(self.take(three))
+        self.later(30)
+        self.yes(one)
+        # `two` has one of the slots.
+        self.assertTrue(self.take(one))
+
+    def test_one_that_waits_for_its_share_too_is_passed_all_the_same(self):
+        first, one = (self.submit("shared", "true") for _ in range(2))
+        two = self.submit("shared", "true", opts=("--agent", "Reviewer"))
+        self.waits(first, one, two)
+        self.no(one)
+        fq.save_status(self.sd, one, dict(self.status(one), not_yet={
+            "since": fq.stamp(self.now - datetime.timedelta(hours=2)),
+            "at": fq.stamp(self.now), "why": "x"}))
+        self.assertIsNone(self.take(two))
+        self.assertTrue(self.take(first))
+        self.assertTrue(self.take(two))
+
+    def test_it_is_asked_only_when_its_turn_has_come(self):
+        one, two, three = (self.submit("asked", "true") for _ in range(3))
+        self.waits(one, two, three)
+        self.assertIsNone(self.take(two))
+        self.assertEqual(self.asked(), [])
+        self.assertTrue(self.take(one) and self.take(two))
+        self.asked()
+        self.assertIsNone(self.take(three))
+        self.assertEqual(self.asked(), [])
+
+    def test_a_no_leaves_the_slot_free(self):
+        one = self.submit("asked", "true")
+        self.waits(one)
+        self.no(one)
+        self.take(one)
+        for n in range(2):
+            slot = fq.locks.try_lock(fq.slot_path(self.sd, "asked", n))
+            self.assertIsNotNone(slot)
+            slot.close()
+
+    def test_it_is_asked_under_the_queues_lock(self):
+        one = self.submit("asked", "true")
+        self.waits(one)
+        self.program('flock -n "%s" true && exit 75; exit 0'
+                     % fq.queue_lock(self.sd, "asked"))
+        self.assertTrue(self.take(one))
+
+    def test_when_it_fails_the_job_starts_and_its_log_says_so(self):
+        for text, why in (("echo broken >&2; exit 1", "exit 1: broken"),
+                          ("kill -9 $$", "exit -9")):
+            self.program(text)
+            with self.subTest(text=text):
+                one = self.submit("asked", "echo", "ran")
+                self.run_ticket(one)
+                self.assertEqual(self.status(one)["state"], "done")
+                self.assertRegex(self.log(one), "^forge-queue: may_start "
+                                 "failed, .*: %s.*\nran\n$" % why)
+        os.unlink(self.may)
+        one = self.submit("asked", "echo", "ran")
+        self.run_ticket(one)
+        self.assertRegex(self.log(one), "it doesn't start: .*\nran\n$")
+
+    def test_one_that_hangs_is_ended_with_all_it_started(self):
+        pids = os.path.join(self.answers, "pids")
+        self.program('sleep 60 & echo $! > "%s"; wait' % pids)
+        one, began = self.submit("asked", "true"), time.monotonic()
+        self.waits(one)
+        with mock.patch.object(fq, "ASK_S", 0.5):
+            self.assertTrue(self.take(one))
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertIn("no answer within", self.log(one))
+        with open(pids) as handle:
+            pid = int(handle.read())
+        for _ in range(200):
+            try:
+                with open("/proc/%d/stat" % pid) as handle:
+                    if handle.read().rpartition(")")[2].split()[0] == "Z":
+                        break
+            except OSError:
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("what it started runs on")
+
+    def test_a_full_disk_doesnt_end_the_one_that_waits_for_it(self):
+        one = self.submit("asked", "true")
+        self.waits(one)
+        self.no(one)
+        job, status = self.job(one), self.status(one)
+        with mock.patch.object(fq, "save_status", side_effect=OSError(28)):
+            self.assertIsNone(fq.take_slot(self.sd, job, status, self.now))
+        # It still isn't asked at every look.
+        self.asked()
+        self.assertIsNone(fq.take_slot(self.sd, job, status, self.now))
+        self.assertEqual(self.asked(), [])
+
+    def test_a_job_waits_and_then_runs(self):
+        one = self.submit("asked", "echo", "ran")
+        self.no(one)
+        slept = self.fake_sleep
+
+        def sleep(seconds):
+            slept(fq.ASK_AGAIN_S)
+            if os.path.exists(os.path.join(self.answers, one)):
+                self.yes(one)
+        self.fake_sleep = sleep
+        self.run_ticket(one)
+        self.assertEqual(self.asked(), [one, one])
+        self.assertEqual(self.log(one), "ran\n")
 
 
 class Share(QueueTest):

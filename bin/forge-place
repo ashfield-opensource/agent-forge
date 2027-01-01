@@ -3,7 +3,7 @@
 
 On an agent's own host:
 
-    forge-place submit --to HOST REPO [--at REF] -- make test
+    forge-place submit --to HOST REPO [--at REF] [--disk GB] -- make test
     forge-place wait --to HOST TICKET
     forge-place list --to HOST [--done]
     forge-place log --to HOST TICKET [--tail N]
@@ -13,6 +13,7 @@ On the build machine, none of them typed by an agent:
 
     forge-place gate --agent NAME     an ssh key's forced command
     forge-place run -- COMMAND...     what a job runs in its place
+    forge-place room TICKET           whether the disk has room for a job
     forge-place close                 a timer's, at the pause's second time
     forge-place clear [--free GB]     a timer's, every few minutes
     forge-place check                 whether the settings hold together
@@ -27,7 +28,8 @@ from loading anything a build left in its home.
 `list --done`, `log TICKET [N]` or `cancel TICKET`, in exactly that form.
 Nothing in it is ever given to a shell. `submit` reads one JSON object on
 standard input: `repo`, a name in the settings; `commit`, a full commit
-id; `command`, a list of words; and `name`, optional. The commit must be
+id; `command`, a list of words; and, optional, `name` and `disk`, how many
+GB the job's kept folder will hold at its end. The commit must be
 on a branch of the repository as it is now, and it is that id which is
 checked out. The key says who is asking, and only the agent that
 submitted a job can cancel it.
@@ -50,6 +52,12 @@ every container with its label.
 **clear** makes the same room on the disk while no job starts. Without it
 a disk that running jobs fill, or one nobody submits to any more, isn't
 looked at. It fails when it can't make the room.
+
+**room** is the queue's `may_start`, with `job_disk_gb`. It says whether
+the disk has room for what the running jobs and this one will still
+write: what each said with `--disk`, or `job_disk_gb`, less what its
+folder holds. It only reads, as it is run under the queue's lock; every
+running job notes its folder's size from time to time.
 
 With `stop_free_gb` every running job also looks at the disk, twice a
 minute. Below that, one of them deletes kept folders as `clear` does; if
@@ -77,6 +85,7 @@ import datetime
 import errno
 import fcntl
 import json
+import math
 import os
 import pwd
 import re
@@ -135,12 +144,14 @@ QUEUES_GIT = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_COUNT": "1",
               "GIT_NO_REPLACE_OBJECTS": "1"}
 # What a job is not given of the environment its forge-queue gets.
 NOT_THE_JOBS = {"FORGE_CONFIG", *QUEUES_GIT}
-REQUEST_KEYS = {"repo", "commit", "command", "name"}
+REQUEST_KEYS = {"repo", "commit", "command", "name", "disk"}
 WAITING = ("queued", "waiting")
 ENDED = ("done", "timed-out", "cancelled", "lost", "failed")
 STATES = (*WAITING, "running", *ENDED)
 REFUSED, BROKEN, ENDED_EARLY, NOT_STARTED = 2, 3, 124, 125
 NO_MEMORY, NO_DISK = 123, 122
+# What forge-queue takes from its `may_start` as a no.
+NOT_YET = 75
 # What the queue's own time limit needs beyond the pause and the
 # command's limit: for clearing the disk and for ending a job.
 SPARE_MINUTES = 30
@@ -163,6 +174,11 @@ MEASURE_S = 20
 LOOK_S, APART_S, MEASURE_RUNNING_S = 30, 60, 60
 CRAMPED_GB = 5
 PEEK_S = 1
+# With `job_disk_gb`: how often a running job measures its own folder, for
+# MEASURE_RUNNING_S at most, and how long a folder's note that is just
+# being written may take.
+SIZE_EVERY_S = 300
+NOTE_WAIT_S = 0.05
 GB = 1e9
 # The size of the file the jobs tell each other about the disk in. It
 # keeps that size, so that a full disk still takes what is written.
@@ -229,7 +245,7 @@ def clock_minutes(text):
 REQUIRED = ("state_dir", "queue_program", "queue_config", "repos", "cpus",
             "limit_minutes", "min_free_gb", "max_log_mb", "max_request_kb",
             "max_waiting", "docker_host", "keep_containers", "pause")
-OPTIONAL = ("docker", "job_memory_gb", "stop_free_gb")
+OPTIONAL = ("docker", "job_memory_gb", "stop_free_gb", "job_disk_gb")
 
 
 def read_json(path, what):
@@ -264,7 +280,7 @@ def load_settings(path):
                 "max_request_kb", "max_waiting"):
         need(whole(data[key], 1), "%s: %r isn't a whole number above 0",
              path, key)
-    for key in ("job_memory_gb", "stop_free_gb"):
+    for key in ("job_memory_gb", "stop_free_gb", "job_disk_gb"):
         need(key not in data or whole(data[key], 1),
              "%s: %r isn't a whole number above 0", path, key)
     need(data.get("stop_free_gb", 0) < data["min_free_gb"],
@@ -333,6 +349,12 @@ def check_queue(settings):
     need(whole(limit, 1) and limit >= least,
          "%s: timeout_minutes is %r, and must be %d or more: the pause, "
          "limit_minutes and %d to spare", path, limit, least, SPARE_MINUTES)
+    words = queue.get("may_start")
+    need((words is None) == ("job_disk_gb" not in settings),
+         "%s: 'may_start' there and 'job_disk_gb' in the settings go "
+         "together, and only one of them is set", path)
+    need(words is None or isinstance(words, list) and words[-1:] == ["room"],
+         "%s: 'may_start' isn't this program's `room`", path)
 
 
 def check_keys(settings, path, out):
@@ -666,7 +688,7 @@ def read_request(stream, most):
     if not isinstance(asked, dict) or not {"repo", "commit", "command"} <= \
             set(asked) or not set(asked) <= REQUEST_KEYS:
         raise Refused("the request needs repo, commit and command, may have "
-                      "a name, and nothing else")
+                      "a name and a disk, and nothing else")
     command = asked["command"]
     if not isinstance(command, list) or not command \
             or not all(isinstance(word, str) for word in command) \
@@ -683,6 +705,8 @@ def read_request(stream, most):
         raise Refused("the commit isn't a full commit id")
     if not isinstance(asked["repo"], str):
         raise Refused("the repo isn't a name")
+    if "disk" in asked and not whole(asked["disk"], 1):
+        raise Refused("the disk isn't a whole number of GB above 0")
     name = asked.get("name")
     if name is not None and not isinstance(name, str):
         raise Refused("the name isn't text")
@@ -800,6 +824,15 @@ def do_submit(settings, path, agent, env, stream, out):
     signal.alarm(REQUEST_WAIT_S)
     asked = read_request(stream, settings["max_request_kb"] * 1024)
     signal.alarm(0)
+    said = asked.get("disk")
+    if said is not None and "job_disk_gb" not in settings:
+        raise Refused("this machine has no `job_disk_gb`, so it takes no "
+                      "--disk")
+    if "job_disk_gb" in settings:
+        gb, most = said or settings["job_disk_gb"], most_disk(settings)
+        if gb > most:
+            raise Refused("%d GB is more than the disk can ever have room "
+                          "for, which is %d GB" % (gb, most))
     with contextlib.closing(lock(os.path.join(settings["state_dir"],
                                               "submit.lock"))):
         waiting = sum(1 for state, _, who, _ in rows(settings, env)
@@ -812,7 +845,8 @@ def do_submit(settings, path, agent, env, stream, out):
             settings, env, "submit", QUEUE, "--at", asked["commit"],
             "--agent", agent, "--name=" + asked["name"], "--",
             sys.executable, "-I", os.path.realpath(__file__), "--settings",
-            path, "run", "--", *asked["command"], cwd=clone)
+            path, "run", *(["--disk", str(said)] if said else []), "--",
+            *asked["command"], cwd=clone)
     ticket = got.stdout.strip().splitlines()[-1:] or [""]
     need(got.returncode == 0 and TICKET_RE.fullmatch(ticket[0]),
          "forge-queue submit: %s", (got.stderr + got.stdout).strip()[-300:])
@@ -821,13 +855,8 @@ def do_submit(settings, path, agent, env, stream, out):
 
 def place_note(settings, ticket):
     """What `run` last said of the job, {} when nothing."""
-    try:
-        with open(os.path.join(queue_dir(settings), QUEUE, ticket,
-                               "place.json"), encoding="utf-8") as handle:
-            note = json.load(handle)
-    except (OSError, ValueError):
-        return {}
-    return note if isinstance(note, dict) else {}
+    return read_note(os.path.join(queue_dir(settings), QUEUE, ticket,
+                                  "place.json"))
 
 
 def do_list(settings, env, done, out):
@@ -873,6 +902,9 @@ def do_log(settings, env, ticket, tail, out):
         shown["state"] = "waiting"
     if note.get("text"):
         shown["note"] = str(note["text"])
+    elif shown["state"] in WAITING and status.get("not_yet"):
+        # Without the numbers, or `wait` would print each new one.
+        shown["note"] = "waits for disk space; `list` says how much"
     shown["over"] = shown["state"] in ENDED
     out(json.dumps(shown, sort_keys=True))
     if tail == 0:
@@ -964,6 +996,12 @@ def free_gb(path):
     return shutil.disk_usage(path).free / 1e9
 
 
+def most_disk(settings):
+    """How many GB a job's folder could ever hold beside min_free_gb."""
+    return int(shutil.disk_usage(settings["state_dir"]).total / 1e9
+               - settings["min_free_gb"])
+
+
 def remove_tree(path):
     """Delete `path`, folders a build made read-only included. What
     can't be deleted, as a file a container made as root, is left."""
@@ -1032,6 +1070,148 @@ def note_folder(handle, **said):
     a disk that is full doesn't fail the job."""
     with contextlib.suppress(OSError):
         mark(handle, json.dumps(dict(folder_note(handle), **said)))
+
+
+def note_size(handle, size, all_of_it, cut, when):
+    """Note a folder's size. Of two that are too small, as adding up a cut
+    short one is, the larger is the better."""
+    known = folder_note(handle).get("bytes")
+    if not (cut and whole(known, size)):
+        note_folder(handle, bytes=size, all=all_of_it,
+                    at=time_text(when.timestamp()))
+
+
+class SizeNotes:
+    """With `job_disk_gb`: notes the size of a running job's folder in its
+    lock file, in a thread of its own, for `room` to read."""
+
+    def __init__(self, kept, folder, clock):
+        self.kept, self.folder, self.clock = kept, folder, clock
+        self.over, self.noting = threading.Event(), threading.Lock()
+        with contextlib.suppress(RuntimeError):
+            threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while not self.over.wait(SIZE_EVERY_S):
+            until = time.monotonic() + MEASURE_RUNNING_S
+            size, all_of_it = folder_size(self.folder, until, self.over)
+            with self.noting:
+                if not self.over.is_set():
+                    note_size(self.kept, size, all_of_it,
+                              time.monotonic() >= until, self.clock())
+
+    def stop(self):
+        """Nothing is noted once this returns."""
+        with self.noting:
+            self.over.set()
+
+
+def read_note(path):
+    """The JSON object in `path`, or {}."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            note = json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return note if isinstance(note, dict) else {}
+
+
+def running_jobs(settings):
+    """The tickets forge-queue has as running, in the order they started.
+    One whose runner has died, by its ticket's lock, isn't. Read from
+    forge-queue's files: it can't be asked while it asks `room`."""
+    base, found = os.path.join(queue_dir(settings), QUEUE), []
+    for ticket in filter(TICKET_RE.fullmatch, os.listdir(base)):
+        status = read_note(os.path.join(base, ticket, "status.json"))
+        if status.get("state") != "running":
+            continue
+        with contextlib.suppress(FileNotFoundError), \
+                open(os.path.join(base, ticket + ".json")) as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:
+                found.append((str(status.get("started")), ticket))
+    return [ticket for _, ticket in sorted(found)]
+
+
+def kept_sizes(settings):
+    """{(agent, number): (GB it holds, its last job's ticket)} of the kept
+    folders, as their notes say; 0 for one that has no size noted."""
+    base, found = os.path.join(settings["state_dir"], "kept"), {}
+    for agent in os.listdir(base) if os.path.isdir(base) else ():
+        for name in os.listdir(os.path.join(base, agent)):
+            folder = os.path.join(base, agent, name)
+            if not (re.fullmatch("[0-9]+", name) and os.path.isdir(folder)):
+                continue
+            note = read_note(folder + ".lock")
+            if not note:
+                # Its job may be writing it just now.
+                time.sleep(NOTE_WAIT_S)
+                note = read_note(folder + ".lock")
+            size = note.get("bytes")
+            found[agent, int(name)] = (
+                size / GB if whole(size, 0) else 0, note.get("ticket"))
+    return found
+
+
+def disk_room(settings, ticket):
+    """(what `ticket` will still write, what the other running jobs will,
+    how much is there for it, whether others run), in GB. What is there
+    counts the kept folders no job is using, but not the one this job
+    gets, and is less than nothing when the others want it all."""
+    others = [t for t in running_jobs(settings) if t != ticket]
+    sizes, folder = kept_sizes(settings), {}
+    for key, (_, last) in sizes.items():
+        if last in (*others, ticket):
+            folder[last] = key
+
+    def writes(one):
+        job = read_note(os.path.join(queue_dir(settings), QUEUE,
+                                     one + ".json"))
+        need(job.get("command") and job.get("agent"), "no ticket %s", one)
+        # A job just started hasn't noted its folder yet, and this one has
+        # none: `kept_folder` gives it its agent's first that is free.
+        if one not in folder:
+            folder[one] = next(
+                key for key in ((job["agent"], n) for n in range(
+                    len(others) + 1)) if key not in folder.values())
+        words = job["command"]
+        # One the operator queued by hand has no `run --` in front.
+        words = words[:words.index("--")] if "--" in words else []
+        said = int(words[words.index("--disk") + 1]) if "--disk" in words \
+            else settings["job_disk_gb"]
+        return max(0, said - sizes.get(folder[one], (0,))[0])
+    theirs = sum([writes(one) for one in others])
+    own = writes(ticket)
+    unused = sum(size for key, (size, _) in sizes.items()
+                 if key not in folder.values())
+    return own, theirs, free_gb(settings["state_dir"]) + unused \
+        - settings["min_free_gb"] - theirs, bool(others)
+
+
+def room(settings, ticket, out):
+    """Whether `ticket` may start: 0 or NOT_YET. Alone on the machine it
+    may, and its own start sees to min_free_gb."""
+    need("job_disk_gb" in settings, "no 'job_disk_gb' in the settings")
+    own, _, there, beside = disk_room(settings, ticket)
+    if not beside or own <= there:
+        return 0
+    out("waits for disk space: it may write %.1f GB more, and %.1f GB are "
+        "there for it" % (own, max(0, there)))
+    return NOT_YET
+
+
+def make_room(settings, ticket, out):
+    """Delete kept folders for a job that starts; whether min_free_gb are
+    free then. With `job_disk_gb`, and other jobs running, as many as it
+    takes for what all of them will write, where that can be had."""
+    if "job_disk_gb" in settings:
+        with contextlib.suppress(Broken, OSError):
+            own, theirs, there, beside = disk_room(settings, ticket)
+            if beside and own <= there:
+                clear_disk(dict(settings, min_free_gb=math.ceil(
+                    settings["min_free_gb"] + own + theirs)), out)
+    return clear_disk(settings, out)
 
 
 def folder_lines(settings, running, free=free_gb):
@@ -1588,6 +1768,7 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0,
                                             0)
     started, place, kept, watch, full = False, None, None, None, None
+    sizes = None
     kills = memory_kills()
     try:
         number, place = take_place(settings, sleep)
@@ -1611,7 +1792,7 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
                     note(text, waits=True)
                     while paused(settings, clock()):
                         sleep(OPEN_POLL_S)
-                if not clear_disk(settings, out):
+                if not make_room(settings, ticket, out):
                     return unstarted(
                         "less than %d GB are free, and no kept folder is "
                         "left to delete" % settings["min_free_gb"])
@@ -1633,6 +1814,8 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
         started = True
         if watch:
             watch.start()
+        if "job_disk_gb" in settings:
+            sizes = SizeNotes(kept, folder, clock)
         try:
             code, why = supervise(
                 settings, command, env, sink, clock, sleep, ticket,
@@ -1644,11 +1827,13 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
                     "of %d GB, or the machine had none left" % limit)
         except Broken as err:
             return unstarted(str(err))
+        if sizes:
+            sizes.stop()
         if not why:
-            size, all_of_it = folder_size(folder,
-                                          time.monotonic() + MEASURE_S)
-            note_folder(kept, bytes=size, all=all_of_it,
-                        at=time_text(clock().timestamp()))
+            until = time.monotonic() + MEASURE_S
+            size, all_of_it = folder_size(folder, until)
+            note_size(kept, size, all_of_it, sizes is not None
+                      and time.monotonic() >= until, clock())
         os.utime(kept.fileno())
         if why and code == NO_DISK:
             # Said at the end: there may be no room for it now.
@@ -1675,6 +1860,8 @@ def run_job(path, command, environ, out, sink, clock=now_utc,
             out("%s: %s" % (PROG, text))
         return 128 + signal.SIGTERM
     finally:
+        if sizes:
+            sizes.stop()
         if watch:
             watch.stop()
         if started:
@@ -1765,6 +1952,8 @@ def client_submit(args, out):
     asked = {"repo": args.repo, "commit": commit[0], "command": args.command}
     if args.name:
         asked["name"] = args.name
+    if args.disk is not None:
+        asked["disk"] = args.disk
     code, text = ask_machine(args, "submit", json.dumps(asked).encode())
     if text.strip():
         out(visible(text).rstrip("\n"))
@@ -1840,6 +2029,9 @@ def parse(argv):
     p.add_argument("--at", metavar="REF", default="HEAD", help="the commit "
                    "(default HEAD); a branch there must contain it")
     p.add_argument("--name", help="what the job is called in lists")
+    p.add_argument("--disk", type=count, metavar="GB", help="how much the "
+                   "job's kept folder will hold at its end (default: the "
+                   "machine's job_disk_gb)")
     p = sub.add_parser("wait", parents=[host], help="wait for a job's end; "
                        "its exit status is the job's")
     p.add_argument("ticket", type=ticket)
@@ -1860,7 +2052,11 @@ def parse(argv):
     p.add_argument("ticket", type=ticket)
     p = sub.add_parser("gate", help="an ssh key's forced command")
     p.add_argument("--agent", required=True, help="whose key it is")
-    sub.add_parser("run", help="what a job runs in its place")
+    p = sub.add_parser("run", help="what a job runs in its place")
+    p.add_argument("--disk", type=count, metavar="GB", help="what `submit` "
+                   "was given; only `room` reads it")
+    p = sub.add_parser("room", help="whether the disk has room for a job")
+    p.add_argument("ticket", type=ticket)
     p = sub.add_parser("inside", help="the first step in a job's scope")
     p.add_argument("limit", type=int, help="the bytes it may take")
     p.add_argument("ready", type=int, help="the descriptor to write to")
@@ -1917,8 +2113,16 @@ def main(argv=None):
             return close(args.settings, say)
         if args.cmd == "clear":
             return clear(args.settings, args.free, say)
+        if args.cmd == "room":
+            return room(load_settings(args.settings), args.ticket, say)
         if args.cmd == "check":
             settings = load_settings(args.settings)
+            if "job_disk_gb" in settings and os.path.isdir(
+                    settings["state_dir"]):
+                need(settings["job_disk_gb"] <= most_disk(settings),
+                     "%s: 'job_disk_gb' is more than the disk can ever have "
+                     "room for, which is %d GB", args.settings,
+                     most_disk(settings))
             if args.keys is not None:
                 check_keys(settings, args.keys, say)
             if args.memory is not None:

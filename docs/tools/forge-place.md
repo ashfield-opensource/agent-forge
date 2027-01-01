@@ -15,7 +15,8 @@ can take it by itself, by its commit and checksum.
 
 On the agent's own host:
 
-    forge-place submit --to HOST REPO [--at REF] [--name TEXT] -- COMMAND...
+    forge-place submit --to HOST REPO [--at REF] [--name TEXT]
+                       [--disk GB] -- COMMAND...
     forge-place wait --to HOST TICKET [--every S] [--tail N]
     forge-place list --to HOST [--done]
     forge-place log --to HOST TICKET [--tail N]
@@ -43,13 +44,15 @@ own status, so its end is the message that the job is over.
 On the build machine, none of it typed by an agent:
 
     forge-place [--settings FILE] gate --agent NAME
-    forge-place [--settings FILE] run -- COMMAND...
+    forge-place [--settings FILE] run [--disk GB] -- COMMAND...
+    forge-place [--settings FILE] room TICKET
     forge-place [--settings FILE] close
     forge-place [--settings FILE] clear [--free GB]
     forge-place [--settings FILE] check [--keys FILE]
 
 `gate` is an ssh key's forced command, `run` is what a job runs in its
-place, `close` and `clear` are for timers, and `check` says whether the
+place, `room` tells the queue whether the disk has room for a job,
+`close` and `clear` are for timers, and `check` says whether the
 settings hold together.
 
 ## Options
@@ -62,6 +65,7 @@ settings hold together.
 | `REPO` | `submit` | required | The repository, by its name in the settings. |
 | `--at REF` | `submit` | `HEAD` | The commit, read in the working directory. A branch of the repository on the server must contain it. |
 | `--name TEXT` | `submit` | the command | What the job is called in lists, 60 characters at most. |
+| `--disk GB` | `submit` | the machine's `job_disk_gb` | How large the job's kept folder will be when it is over, a whole number. Refused on a machine without `job_disk_gb`. |
 | `-- COMMAND...` | `submit`, `run` | required | The command, as a list of words. |
 | `TICKET` | `wait`, `log`, `cancel` | required | The job. |
 | `--every S` | `wait` | 30 | Seconds between two looks. |
@@ -167,6 +171,17 @@ read, `list` says `at least`. A job that is
 cancelled, or ended by its time limit or the pause, leaves the size from
 before.
 
+**Room on the disk.** Where the machine has `job_disk_gb`, a job starts
+only when there is room for what it and the running jobs will still
+write. Until then it waits in the queue, `list` says how much it needs,
+and later jobs that do fit pass it, for an hour at most.
+
+Say with `--disk` how large the kept folder will be at the end, not how
+much the job writes: what the folder holds already is taken off. Say it
+for a job that is much larger than usual, as a whole build, or much
+smaller. `list` shows each folder's size, so the last build's tells.
+It is no limit: a job that writes more isn't ended for it.
+
 **The pause.** From `from` on no job starts, at `stop` those still
 running are ended, and so is every container but those in
 `keep_containers`; at `open` the places open again. A job whose turn
@@ -219,6 +234,7 @@ Three files, all of them root's, as in
 | `limit_minutes` | How long a command may run. |
 | `min_free_gb` | How much disk must be free before a job starts, and how much `clear` makes free. |
 | `stop_free_gb` | Optional: below this much free disk, a running job may be ended; smaller than `min_free_gb`. Without it no job is ended for the disk. |
+| `job_disk_gb` | Optional: how large an ordinary job's kept folder is when the job is over. With it a job waits until the disk has room for it. It needs `may_start` in the queue's configuration, and the other way round. |
 | `job_memory_gb` | Optional: the most memory one job may take, in GB of 1024³ bytes. Without it nothing is limited. |
 | `max_log_mb`, `max_request_kb` | The largest log and request. What a job prints after its log is full is dropped, and the log says so. |
 | `max_waiting` | How many jobs one agent may have waiting. |
@@ -275,7 +291,36 @@ running when the setting went in neither look nor are ended.
 `slots_per_agent` in the queue's configuration
 ([forge-queue](forge-queue.md)) ends nobody's work: it keeps one agent
 from taking every place. **Before the machine goes back to an older
-version,** take both settings out, as it refuses them.
+version,** take these settings out, and the two below, as it refuses
+them.
+
+**Room before the start.** `min_free_gb` is compared with what is free at
+that moment, so several large jobs can start one after the other and not
+have room together. Two settings that go together make them wait:
+`job_disk_gb` here, and in the queue's configuration
+
+    "may_start": ["/usr/local/bin/forge-place", "room"]
+
+with `"--settings", "FILE"` before `"room"` where the settings aren't in
+their usual place. `check`, and every other command, fails when only one
+of the two is there.
+
+* **What a job will still write** is its `--disk`, or `job_disk_gb`, less
+  what its folder holds. Each running job measures its folder every five
+  minutes, for a minute at most. Until then the size from the folder's
+  last job counts.
+* **It starts when** the free space and the unused kept folders, but not
+  the one it will get itself, are enough for all that and `min_free_gb`.
+  Of the unused folders only as many are deleted as that takes.
+* **When no other job is running,** it starts with `min_free_gb` free, as
+  without the setting.
+* **If the disk can't be looked at,** the job starts as without the
+  setting, and its log says so.
+
+`job_disk_gb` should be the size of an ordinary job's folder, not of the
+largest, or small jobs wait for nothing. `list` shows the sizes. It
+doesn't count what containers write elsewhere, nor docker's images, so
+`stop_free_gb` is still needed.
 
 **A timer at the pause's second time** runs `forge-place close` as that
 user. A job that is running then ends the containers as well, but

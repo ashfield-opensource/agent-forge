@@ -94,8 +94,8 @@ login the host has. The job also gets:
 
 The `queue` section names the queues
 ([config.md, Keys](../config.md#keys) lists the keys): `queues`, each
-with `slots`, `slots_per_agent`, `nice`, `timeout_minutes` and
-`keep_worktree`;
+with `slots`, `slots_per_agent`, `may_start`, `nice`, `timeout_minutes`
+and `keep_worktree`;
 `state_dir`; and `retain_days`. Without the section, nothing can be
 submitted. For example:
 
@@ -134,7 +134,30 @@ order. With `slots_per_agent`, at most that many jobs of one agent run
 at once. Its next job waits, `list` says so, and other agents' jobs pass
 it; a slot stays empty rather than going to an agent that has its share.
 A job keeps the settings it was submitted with. An older version refuses
-the setting, so take it out before going back to one. The command runs
+the setting, so take it out before going back to one.
+
+With `may_start`, a command, the runner asks before it starts a job whose
+turn it is and for which a slot is free. The command gets the ticket as
+its last word and answers by its exit status:
+
+| Status | Meaning |
+| --- | --- |
+| 0 | The job starts. |
+| 75 | Not yet. The first 300 characters it printed are the reason, which `list` shows. |
+| anything else | It failed. The job starts as if there were no `may_start`, and its log says so. |
+
+* It is run under the queue's lock, so that two jobs are never told yes
+  for the same thing. So it must be quick, must not call `forge-queue`,
+  and is ended after 5 seconds, which counts as a failure.
+* After a no the job isn't asked about again for 30 seconds, and later
+  jobs that may start pass it. An hour after its first no they don't any
+  more, unless it waits for its agent's share as well.
+* It runs as the queue's user, in `/`, with the runner's environment.
+
+[`forge-place`](forge-place.md) uses it for room on the disk. Take it out
+too before going back to an older version.
+
+The command runs
 at the queue's `nice`, in its own process group, with its output in the
 ticket's `log`. Past `timeout_minutes` the group is sent SIGTERM, then
 SIGKILL 10 seconds later. When the installation has a `forge-untimed`

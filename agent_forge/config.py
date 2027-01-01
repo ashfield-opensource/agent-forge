@@ -84,7 +84,8 @@ QUIET_UNTIMED = {"enabled": bool, "default_on_hold": str, "slice": str}
 # forge-queue (designs/0023): named queues of slow jobs.
 QUEUE = {"queues": dict, "state_dir": str, "retain_days": int,
          "tell": bool}
-QUEUE_ENTRY = {"slots": int, "slots_per_agent": int, "nice": int,
+QUEUE_ENTRY = {"slots": int, "slots_per_agent": int, "may_start": list,
+               "nice": int,
                "timeout_minutes": int, "keep_worktree": bool}
 # A queue's name starts its tickets and names its directory.
 QUEUE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -703,6 +704,12 @@ def _check_queue(queue, problems):
         for key in ("slots", "slots_per_agent", "timeout_minutes"):
             if _is(entry.get(key), int) and entry[key] < 1:
                 problems.append("%s.%s must be at least 1" % (where, key))
+        words = entry.get("may_start")
+        if isinstance(words, list) and not (
+                words and all(isinstance(w, str) and w and "\0" not in w
+                              for w in words) and words[0].startswith("/")):
+            problems.append("%s.may_start must be a command: a list of "
+                            "words, the first an absolute path" % where)
         if _is(entry.get("nice"), int) and not 0 <= entry["nice"] <= 19:
             problems.append("%s.nice must be from 0 to 19" % where)
 

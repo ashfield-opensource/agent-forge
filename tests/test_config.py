@@ -504,6 +504,7 @@ class Check(unittest.TestCase):
         self.assertEqual(self.problems(queue={}), [])
         self.assertEqual(self.problems(queue={
             "queues": {"gate": {"slots": 2, "slots_per_agent": 1, "nice": 10,
+                                "may_start": ["/bin/may", "start"],
                                 "timeout_minutes": 90,
                                 "keep_worktree": True},
                        "timing": {}},
@@ -530,6 +531,18 @@ class Check(unittest.TestCase):
             "queue.queues.x must be an object"])
         self.assertEqual(self.problems(queue=[]),
                          ["'queue' must be an object"])
+
+    def test_a_queues_may_start_is_a_command(self):
+        for words in ([], ["may"], ["/bin/may", ""], ["/bin/may", 1],
+                      ["/bin/may\0"]):
+            with self.subTest(words=words):
+                self.assertEqual(self.problems(queue={"queues": {
+                    "gate": {"may_start": words}}}), [
+                    "queue.queues.gate.may_start must be a command: a list "
+                    "of words, the first an absolute path"])
+        self.assertEqual(self.problems(queue={"queues": {
+            "gate": {"may_start": "/bin/may"}}}), [
+            "queue.queues.gate.may_start must be a list"])
 
     def test_stats_watch(self):
         self.assertEqual(self.problems(stats_watch={"owner": "LeadDev"}), [])
