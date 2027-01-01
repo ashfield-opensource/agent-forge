@@ -1371,6 +1371,9 @@ class Memory(Run):
             code, _, said, _ = self.check("--memory", "5")
         self.assertEqual(code, fp.BROKEN)
         self.assertIn("didn't run: exit 9", said)
+        code, out, said, _ = self.check("--memory", "0")
+        self.assertEqual((code, out), (fp.BROKEN, ""))
+        self.assertIn("above 0", said)
         # Without the option nothing is tried, as where an image is made.
         self.assertEqual(self.check()[0], 0)
 

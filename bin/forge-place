@@ -353,6 +353,7 @@ def check_keys(settings, path, out):
 def check_memory(settings, limit, sink):
     """Whether a job could be held to `limit` GB here: `true` is run as
     a job's command would be, with a ticket of its own."""
+    need(limit > 0, "--memory takes a number above 0")
     ticket = "%s-%s-%s" % (QUEUE, now_utc().strftime("%Y%m%dT%H%M%SZ"),
                            os.urandom(2).hex())
     try:
