@@ -350,6 +350,21 @@ def check_keys(settings, path, out):
         out("%s: no key line for %s" % (PROG, ", ".join(missing)))
 
 
+def check_memory(settings, limit, sink):
+    """Whether a job could be held to `limit` GB here: `true` is run as
+    a job's command would be, with a ticket of its own."""
+    ticket = "%s-%s-%s" % (QUEUE, now_utc().strftime("%Y%m%dT%H%M%SZ"),
+                           os.urandom(2).hex())
+    try:
+        code, why = supervise(
+            dict(settings, job_memory_gb=limit), ["true"], dict(os.environ),
+            sink, ticket=ticket)
+    finally:
+        systemctl("reset-failed", scope_of(ticket))
+    need(code == 0, "a command held to %d GB didn't run: %s", limit,
+         why or "exit %d" % code)
+
+
 # The pause.
 
 def minute_of(when):
@@ -1554,6 +1569,9 @@ def parse(argv):
     p = sub.add_parser("check", help="whether the settings hold together")
     p.add_argument("--keys", metavar="FILE", help="the key lines too, "
                    "against the agents in the queue's configuration")
+    p.add_argument("--memory", type=count, metavar="GB", help="whether a "
+                   "job can be held to this much memory here, as the "
+                   "user the jobs run as")
     # Everything after the first `--` is the command, never options.
     cut = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:cut])
@@ -1600,6 +1618,11 @@ def main(argv=None):
             settings = load_settings(args.settings)
             if args.keys is not None:
                 check_keys(settings, args.keys, say)
+            if args.memory is not None:
+                check_memory(settings, args.memory,
+                             lambda data: os.write(2, data))
+                say("%s: a job can be held to %d GB here"
+                    % (PROG, args.memory))
             say("%s: %s holds together" % (PROG, args.settings))
             return 0
         if args.cmd == "submit":

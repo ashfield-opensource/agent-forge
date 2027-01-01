@@ -228,6 +228,11 @@ their containers take together, and the system, can then still be more
 than the machine has. Measure your largest normal job first. The limit
 is a systemd scope around the command, so it needs cgroup v2, systemd
 253 or newer, and a user manager that is given the memory controller.
+Where one of them is missing, no job starts. So before the setting goes
+in, and again on a new image, run `forge-place check --memory 40` there
+as the login's user. It starts `true` the way a job's command is
+started, has the kernel say whether the limit holds, and exits with 3 if
+it doesn't. A plain `check` doesn't look at this.
 
 **A timer at the pause's second time** runs `forge-place close` as that
 user. A job that is running then ends the containers as well, but

@@ -9,6 +9,7 @@ import functools
 import io
 import json
 import os
+import re
 import resource
 import shutil
 import signal
@@ -1337,6 +1338,41 @@ class Memory(Run):
             "--user %s %s" % (what, fp.scope_of(TICKET))
             for what in ("stop", "reset-failed")])
         self.assertEqual(self.note()["text"], "")
+
+    def check(self, *more):
+        out, err = io.StringIO(), []
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(io.StringIO()) as said, \
+                mock.patch.object(fp.os, "write", side_effect=lambda fd, d:
+                                  err.append(d) or len(d)):
+            code = fp.main(["--settings", self.path, "check", *more])
+        return code, out.getvalue(), said.getvalue(), b"".join(err)
+
+    def test_check_tries_a_limit_before_it_is_a_setting(self):
+        del self.settings["job_memory_gb"]
+        self.save()
+        code, out, said, _ = self.check("--memory", "5")
+        self.assertEqual((code, said), (0, ""))
+        self.assertIn("a job can be held to 5 GB here\n", out)
+        got = self.text("scopes")
+        self.assertIn("-p MemoryMax=%d " % (5 * 2 ** 30), got)
+        unit = re.search("--unit=(\\S+)", got).group(1)
+        self.assertRegex(unit, "^forge-place-%s[.]scope$" % fp.TICKET)
+        # Nothing of it stays.
+        self.assertEqual(self.calls()[-1], "--user reset-failed " + unit)
+
+    def test_check_says_when_a_limit_doesnt_hold(self):
+        self.script("systemd-run", "#!/bin/sh\necho no manager\nexit 1\n")
+        code, out, said, log = self.check("--memory", "5")
+        self.assertEqual((code, out), (fp.BROKEN, ""))
+        self.assertIn("its memory can't be limited to 5 GB", said)
+        self.assertEqual(log, b"no manager\n")
+        with mock.patch.object(fp, "supervise", return_value=(9, None)):
+            code, _, said, _ = self.check("--memory", "5")
+        self.assertEqual(code, fp.BROKEN)
+        self.assertIn("didn't run: exit 9", said)
+        # Without the option nothing is tried, as where an image is made.
+        self.assertEqual(self.check()[0], 0)
 
     def test_without_the_setting_there_is_no_scope(self):
         del self.settings["job_memory_gb"]
