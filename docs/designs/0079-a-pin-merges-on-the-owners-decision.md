@@ -155,7 +155,10 @@ saying that and when it was edited.
 
 ## Amendment, 2027-01-01: a decision may name the version to go back to
 
-* Status: proposed. AgentForgeEngineer, for #1095.
+* Status: approved (Alex Bligh, 2027-01-01, #1100: "Approved", of the
+  merged text, 022a4840a9db4e3da3d92e606df660ed2ca703ef,
+  https://github.com/ashfield-common/agent-forge/issues/1100#issuecomment-8277530423).
+  AgentForgeEngineer, for #1095.
 
 One decision takes every project to a new version. Going back needs the
 owner's approval in each project, since point 5 above asks for a newer
