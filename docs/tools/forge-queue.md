@@ -60,7 +60,7 @@ that directory exists.
 | `--done` | `list` | off | Add the jobs that ended in the last day. |
 | `--undelivered` | `list` | off | List only ended jobs whose message hasn't landed. |
 | `TICKET` | `status` | required | Print the job's details and status as JSON, then the last 20 lines of its log. |
-| `TICKET` | `cancel` | required | Stop a waiting or running job. Its agent is still told. |
+| `TICKET` | `cancel` | required | Stop a waiting or running job. Its agent is still told, unless `queue.tell` is `false`. |
 | `--agent NAME` | `cancel` | `$FORGE_AGENT`, else the worktree's stamped identity | Who is asking. Only the job's own agent may cancel it. |
 | `--operator` | `cancel` | off | Cancel another agent's job. |
 | (none) | `recover` | | Mark lost, start again, send messages due, and prune old tickets, over every queue. |
@@ -167,7 +167,8 @@ hasn't landed says `NOT TOLD: <why>`. With nothing to show, it prints
 
 **Cancelling.** `cancel` marks the ticket cancelled. A running job's
 runner stops it within seconds (`cancelling <ticket>: …`); a waiting
-one ends at once (`cancelled <ticket>`). Either way the agent is told.
+one ends at once (`cancelled <ticket>`). Either way the agent is told,
+unless `queue.tell` is `false`.
 
 **Recovering.** Every subcommand but `run` first does what `recover`
 does:

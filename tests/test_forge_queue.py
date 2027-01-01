@@ -412,6 +412,18 @@ class Cancel(QueueTest):
         self.assertIn("running.", self.sent[0][1].splitlines()[0])
         self.assertEqual(self.cli("cancel", ticket), 1)
 
+    def test_cancel_promises_a_message_only_when_there_is_one(self):
+        ticket = self.submit("gate", "true")
+        job = self.job(ticket)
+        for tell, said in ((True, "within seconds, and tells LeadDev"),
+                           (False, "within seconds")):
+            state.save(fq.ticket_path(self.sd, ticket), dict(job, tell=tell))
+            # A runner's hold, on the file just saved.
+            runner = fq.hold_ticket(self.sd, ticket)
+            self.addCleanup(runner.close)
+            self.assertEqual(self.cli("cancel", ticket), 0)
+            self.assertTrue(self.lines[-1].endswith(said), self.lines[-1])
+
     def test_cancel_a_waiting_job(self):
         first = self.submit("gate", "sleep", "30", real_time=True)
         second = self.submit("gate", "true", real_time=True)

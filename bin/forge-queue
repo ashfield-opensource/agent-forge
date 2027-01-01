@@ -79,8 +79,9 @@ else stay for most of a day (agent-forge #1093).
 adds those that ended in the last day, and `--undelivered` lists only
 ended ones whose message never landed. **status TICKET** prints one
 job's status and its log's last lines. **cancel TICKET** stops a
-waiting or running job, which its agent is still told of; only the
-submitting agent may, or the operator with `--operator`.
+waiting or running job, which its agent is still told of (unless
+`queue.tell` is false); only the submitting agent may, or the operator
+with `--operator`.
 
 **recover** sweeps every queue, and every other command does the same
 first: a ticket left running with no runner holding its lock (the host
@@ -896,8 +897,9 @@ def cancel(args, sd, environ, run, clock, out, send, cwd):
         with open(job_file(sd, ticket, "cancel"), "w") as mark:
             mark.write("%s %s\n" % (stamp(clock()), who or "operator"))
         if alive(sd, ticket):
-            out("cancelling %s: its runner stops it within seconds, and "
-                "tells %s" % (ticket, job["agent"]))
+            out("cancelling %s: its runner stops it within seconds%s"
+                % (ticket, ", and tells " + job["agent"] if tells(job)
+                   else ""))
             return 0
         # A runner that starts later finds it ended, and stops.
         finish(sd, job, status, "cancelled", None, run, clock)
