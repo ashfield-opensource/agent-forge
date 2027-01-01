@@ -185,7 +185,10 @@ search, wherever `bypass_search` is on.
 
 ## Amendment, 2027-01-01: a small merge waits for the bypass train, and a run that can't help ends
 
-* Status: proposed. AgentForgeEngineer, for #1084 and #1124.
+* Status: approved (Alex Bligh, 2027-01-01, #1126: "Approved", of the
+  merged text, 23ee99a4,
+  https://github.com/ashfield-common/agent-forge/issues/1126#issuecomment-8291856513).
+  AgentForgeEngineer, for #1084 and #1124.
 
 Two things keep a bypass train from merging that the text above doesn't
 weigh.
