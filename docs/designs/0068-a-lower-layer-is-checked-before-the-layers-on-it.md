@@ -108,3 +108,71 @@ count per day, before and after. No new figure.
 1. `open_heads` reads the refs; depth on waiting heads;
    `checks.lower_layers_first` and its config check; the order keys
    above; the docs. One release.
+
+## Amendment, 2027-01-01: an instance runs a layer's own changes first
+
+* Status: proposed. AgentForgeEngineer, for #1108.
+
+An instance's `pull_requests.paths` are compared with what a head
+changes against the default branch. So a layer that changes none of them
+itself is in scope while a layer below it that does is still open. Once
+that one has merged, the upper layer is out of scope and its queued run
+lapses (#1034).
+
+One project has two instances that take about 35 minutes a head. On
+2027-01-01 it counted such layers among the heads queued or running: 6 of
+14 on one, 6 of 21 on the other. If the layer below merges first, such a
+run isn't needed, and until then heads that do need theirs can wait
+behind it.
+
+### Change
+
+1. **A setting for an instance's block, `own_changes_first`** (default
+   `false`). It needs `pull_requests.paths`. It is refused in `checks`,
+   and with `tier` `"train"`, where heads run only on request.
+2. **A waiting head is borrowed** when its pull request is based on
+   another open one's branch, and it has no change of its own to the
+   paths.
+   - **A change of its own** is a path that counts both against the
+     default branch and against the head of the branch it is based on,
+     each listed by the rule the scope itself uses (designs/0080).
+     Against the lower branch alone, a layer that has merged a newer
+     default branch would count that branch's changes as its own.
+   - **One commit can be the head of several pull requests,** and the
+     queue keeps one entry for it. It is borrowed only if that holds for
+     every open one it is the head of.
+   - **A head that carries `pull_requests.label`** is never borrowed:
+     somebody asked for it.
+3. **A borrowed head starts only when no other waiting head could.** That
+   holds for approved and overdue heads too. An urgent one
+   (`labels.urgent`) and the default branch's runs keep their places.
+4. **When git can't say, a head isn't borrowed,** and keeps the place it
+   has today.
+5. **It is judged again each tick.** A layer whose base changes, closes
+   or merges, or that gets such a change of its own, takes its ordinary
+   place again, by the time it has waited.
+
+It only orders. Which heads are in scope doesn't change, a free slot is
+never kept empty, and a run that has started isn't stopped.
+
+### What it means for merging
+
+Nothing changes in what the Merger asks. Where the instance is a gate, a
+layer boards together with the one below only with the instance's green
+on its own head, as today. With this setting that green comes later, or
+not at all while the queue is never empty. The lower layer then merges
+first, and the layer follows in a later train, out of scope.
+
+So a stack can take one train more. In return, heads that need the
+instance wait less. A project where the instance has time to spare gains
+nothing and should leave it off.
+
+### Not done
+
+- **Boarding with the layer below without the instance's green.** That
+  would loosen a gate. The train's own run doesn't replace it, since it
+  is the build check's and not on the instance's platform.
+- **Holding such a head back altogether.** An instance with nothing else
+  to do may as well run it, and the stack can then go in one train.
+- **Depth in an instance's block.** A layer that does change the paths
+  needs its run whatever its depth.
