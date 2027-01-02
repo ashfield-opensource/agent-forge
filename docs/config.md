@@ -238,6 +238,25 @@ notice what is missing from its output, and so does one that can't be
 told for certain. Caches that hold both layouts are pruned by both
 rules.
 
+Once a project has moved to cargo 1.100 or newer, no build reads the
+old `.fingerprint` and `deps` directories again. Before the passes, a
+run deletes them from each profile where all of this holds:
+
+- units in the new layout were written there after everything in the
+  two directories;
+- no file in them was written for two days;
+- no file in `.fingerprint` was read for two days. An old cargo that
+  finds nothing to build writes nothing, but it reads these, so a
+  project that builds with both versions keeps both layouts.
+
+The log says so once, as `CACHE-OLD-LAYOUT`. Somebody who goes back to
+the old cargo has one cold build. On a disk mounted with `noatime`
+reads leave no trace: there, a project that builds with both versions
+and changes nothing for two days gets such a cold build too. A job that
+reads every file of the caches, such as a backup, keeps the old layout
+for as long as it runs every day. The old layout's
+`build/<package>-<hash>` directories are small and stay.
+
 A file with two names, such as an object file that both `deps` and an
 incremental directory hold, counts once towards `cache_limit`, and
 deleting one of its names takes nothing off the total.

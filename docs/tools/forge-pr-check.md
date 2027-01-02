@@ -283,9 +283,10 @@ less `keep_ignored`), merged with the default branch's tip under
   first parent
   ([A merge-only head](../config.md#a-merge-only-head)).
 * With `cache_limit`, the slot's caches are pruned as the run ends
-  (`CACHE-PRUNED`, `CACHE-OVER-LIMIT`). With `cache_replaced`, the test
-  programs it replaced go first (`CACHE-REPLACED`), and with
-  `cache_fault_days` old evidence of cache faults (`CACHE-EVIDENCE`).
+  (`CACHE-PRUNED`, `CACHE-OLD-LAYOUT`, `CACHE-OVER-LIMIT`). With
+  `cache_replaced`, the test programs it replaced go first
+  (`CACHE-REPLACED`), and with `cache_fault_days` old evidence of cache
+  faults (`CACHE-EVIDENCE`).
   With `cache_min_free`, a run makes room on the caches' disk before its
   first step (`CACHE-ROOM`).
 

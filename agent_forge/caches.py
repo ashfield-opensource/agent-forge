@@ -30,6 +30,9 @@ SLACK = 2.0
 # Where a directory goes, in its own cache, before it is deleted, so
 # that a run cut off in the middle leaves no half a cache to build on.
 GONE = ".forge-gone"
+# How long nothing may have used the layout cargo had before 1.100 in a
+# profile built in the new one, before it goes.
+OLD_LAYOUT_STAYS = datetime.timedelta(days=2)
 EVIDENCE = re.compile(r"(\d{8}T\d{6}Z)-.")
 EVIDENCE_STAYS = datetime.timedelta(days=1)
 
@@ -212,6 +215,103 @@ def clear_aside(roots):
         gone = os.path.join(root, GONE)
         if not os.path.islink(gone):
             shutil.rmtree(gone, ignore_errors=True)
+
+
+def built_since(profile, when):
+    """Whether cargo wrote a unit of the new layout in `profile` after
+    `when` (epoch seconds), by the units' fingerprints."""
+    build = os.path.join(profile, "build")
+    try:
+        dirs = [] if os.path.islink(build) else os.listdir(build)
+    except OSError:
+        return False
+    for units in cargo.take_packages(build, dirs).values():
+        for unit in units:
+            names = os.path.join(unit, "fingerprint")
+            if os.path.islink(names):
+                continue
+            with contextlib.suppress(OSError), os.scandir(names) as entries:
+                if any(e.stat(follow_symlinks=False).st_mtime > when
+                       for e in entries):
+                    return True
+    return False
+
+
+def unused_layout(profile, now):
+    """The directories of `profile` that only cargo before 1.100 uses, in
+    the order they may go, when it is certain that no build does any
+    more; else none. Certain is: none of their files was written for
+    OLD_LAYOUT_STAYS before `now` (epoch seconds), no fingerprint was
+    read either, and units in the new layout were written since the last
+    of them. An old cargo that finds nothing to build writes nothing, but
+    reads every fingerprint; the new one touches neither directory."""
+    found = [os.path.join(profile, name) for name in (".fingerprint", "deps")]
+    found = [path for path in found if os.path.lexists(path)]
+    if not found or any(os.path.islink(p) or not os.path.isdir(p)
+                        for p in found):
+        return []
+    limit = now - OLD_LAYOUT_STAYS.total_seconds()
+    # Before the walk, which can be of a million files.
+    if not built_since(profile, 0):
+        return []
+    last = 0.0
+    for path in found:
+        for top, _, names in os.walk(path):
+            for name in names:
+                try:
+                    st = os.lstat(os.path.join(top, name))
+                except OSError:
+                    return []
+                last = max(last, st.st_mtime)
+                used = st.st_mtime
+                if os.path.basename(path) == ".fingerprint":
+                    used = max(used, st.st_atime)
+                if used > limit:
+                    return []
+    return found if built_since(profile, last) else []
+
+
+def drop_old_layout(root, now):
+    """Delete from the cache `root` what cargo before 1.100 left in the
+    profiles that only a newer one builds in (agent-forge #1133). How
+    many profiles it went from and the bytes that freed. Only while the
+    cache's slot is held."""
+    count = freed = 0
+    for profile in list(profiles(root)):
+        went = False
+        for path in unused_layout(profile, now):
+            # The fingerprints first, and each moved before it is
+            # deleted: cut off at any point, this leaves nothing that an
+            # old cargo would take for fresh.
+            aside = put_aside(root, path)
+            if aside is None:
+                break
+            size = alone(aside)
+            shutil.rmtree(aside, ignore_errors=True)
+            freed += size - alone(aside)
+            went = True
+        count += went
+    clear_aside([root])
+    return count, freed
+
+
+def alone(path):
+    """The bytes that deleting the directory `path` gives back: those of
+    its files that have no name outside it."""
+    total, names = 0, {}
+    for top, _, files in os.walk(path):
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(top, name))
+            except OSError:
+                continue
+            seen = 1
+            if st.st_nlink > 1:
+                key = (st.st_dev, st.st_ino)
+                seen = names[key] = names.get(key, 0) + 1
+            if seen == st.st_nlink and not stat.S_ISLNK(st.st_mode):
+                total += st.st_size
+    return total
 
 
 def make_room(roots, need, evidence, now, sessions, free=free_bytes):

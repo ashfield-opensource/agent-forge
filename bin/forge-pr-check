@@ -11204,8 +11204,12 @@ def newest_mtime(path):
 def prune_caches(roots, limit, now, main_since=None, main_until=None):
     """Prune a slot's build caches, `roots`, in three passes, and return
     what went: {"executables", "dwo", "objects", "incremental", "units",
-    "freed", "left", "over"}, and "entries": the most any `deps`
-    directory holds after pruning.
+    "old_layout", "freed", "left", "over"}, and "entries": the most any
+    `deps` directory holds after pruning.
+
+    Before them goes what cargo's old layout left in a profile that only
+    a newer cargo builds in (caches.drop_old_layout); "old_layout" is
+    (the number of such profiles, the bytes that freed).
 
     1. Executables (no extension) directly in any `deps` directory older
        than STALE_EXECUTABLE that the default branch's last green run in
@@ -11241,7 +11245,8 @@ def prune_caches(roots, limit, now, main_since=None, main_until=None):
     `now`, `main_since` and `main_until` are epoch seconds. A root that
     is a link, or isn't there, is left alone."""
     gone = {"executables": 0, "dwo": 0, "objects": 0, "incremental": 0,
-            "units": 0, "freed": 0, "over": 0, "entries": 0}
+            "units": 0, "freed": 0, "over": 0, "entries": 0,
+            "old_layout": (0, 0)}
     roots = [r for r in roots if os.path.isdir(r) and not os.path.islink(r)]
     stale = now - STALE_EXECUTABLE.total_seconds()
     if main_since is not None and main_until is None:
@@ -11263,6 +11268,12 @@ def prune_caches(roots, limit, now, main_since=None, main_until=None):
         gone[kind] += 1
         gone["freed"] += size
         return True
+
+    for root in roots:
+        count, freed = caches.drop_old_layout(root, now)
+        gone["old_layout"] = (gone["old_layout"][0] + count,
+                              gone["old_layout"][1] + freed)
+        gone["freed"] += freed
 
     # A file with several names counts once (designs/0081). The total is
     # taken in the same walk, after each directory's own pruning, one
@@ -11539,6 +11550,11 @@ def prune_slot_caches(state_dir, slot, out=print, clock=time.time):
         log(state_dir, "CACHE-PRUNE-FAILED %s: %s: %s"
             % (slot_label(slot), type(err).__name__, err), now_utc(), out)
         return None
+    profiles, freed = gone.get("old_layout", (0, 0))
+    if profiles:
+        log(state_dir, "CACHE-OLD-LAYOUT %s: %d profiles no cargo before "
+            "1.100 builds in any more; freed %d bytes of what it left there"
+            % (slot_label(slot), profiles, freed), now_utc(), out)
     if gone["freed"]:
         log(state_dir, "CACHE-PRUNED %s: freed %d bytes (%d executables, %d "
             "incremental directories, %d directories over the limit); %d "

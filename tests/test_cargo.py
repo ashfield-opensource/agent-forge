@@ -6,8 +6,9 @@ import os
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
-from agent_forge import cargo, config
+from agent_forge import caches, cargo, config
 from tests import test_forge_pr_check as base
 from tests import test_forge_prune_builds as pruning
 from tests.helpers import example
@@ -160,6 +161,160 @@ class Prune(unittest.TestCase):
             pc.prune_caches([self.root], None, NOW)
             self.assertEqual(left(made), SCRIPTS | {"lib"}, name)
             self.assertEqual(pc.incremental_sessions([self.root]), [], name)
+
+
+class OldLayout(unittest.TestCase):
+    """What cargo before 1.100 left in a profile goes once only a newer
+    one builds there (agent-forge #1133)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = os.path.join(tmp.name, "cargo-target")
+        self.profile = os.path.join(self.root, "debug")
+
+    def old(self, age, read=None, profile=None):
+        """The old layout, written `age` and read `read` seconds ago."""
+        profile = profile or self.profile
+        unit = "small-thing-" + "b" * 16
+        made = [write(os.path.join(profile, *path), age) for path in (
+            (".fingerprint", unit, "lib-small_thing"),
+            ("deps", "libsmall_thing-" + "b" * 16 + ".rlib"))]
+        write(os.path.join(profile, "build", unit, "out", "made.txt"), age)
+        if read is not None:
+            os.utime(made[0], (NOW - read, NOW - age))
+        return made
+
+    def drop(self):
+        return caches.drop_old_layout(self.root, NOW)
+
+    def there(self, *names, profile=None):
+        return [os.path.exists(os.path.join(profile or self.profile, name))
+                for name in names]
+
+    def test_it_goes_and_the_new_layout_stays(self):
+        made = build(self.profile, 0)
+        self.old(3 * DAY)
+        session = write(os.path.join(self.profile, "incremental", "x-1",
+                                     "s", "a"), 3 * DAY)
+        self.assertEqual(self.drop(), (1, 20))
+        self.assertEqual(self.there(".fingerprint", "deps"), [False] * 2)
+        self.assertEqual(left(made), set(UNITS))
+        self.assertTrue(os.path.exists(session))
+        self.assertEqual(self.there("build/small-thing-" + "b" * 16), [True])
+        self.assertEqual(os.listdir(self.root), ["debug"])
+        self.assertEqual(self.drop(), (0, 0))
+
+    def test_one_written_or_read_lately_stays(self):
+        build(self.profile, 0)
+        for age, read in ((DAY, None), (9 * DAY, DAY)):
+            self.old(age, read)
+            self.assertEqual(self.drop(), (0, 0), (age, read))
+            self.assertEqual(self.there(".fingerprint", "deps"), [True] * 2)
+
+    def test_deps_written_lately_alone_keep_both(self):
+        build(self.profile, 0)
+        _, lib = self.old(9 * DAY)
+        os.utime(lib, (NOW - DAY, NOW - DAY))
+        self.assertEqual(self.drop(), (0, 0))
+
+    def test_deps_only_read_lately_go(self):
+        # Our own tools read the `.d` there.
+        build(self.profile, 0)
+        _, lib = self.old(9 * DAY)
+        os.utime(lib, (NOW, NOW - 9 * DAY))
+        self.assertEqual(self.drop()[0], 1)
+
+    def test_a_profile_without_newer_units_keeps_it(self):
+        self.old(9 * DAY)
+        self.assertEqual(self.drop(), (0, 0))
+        build(self.profile, 10 * DAY)
+        self.assertEqual(self.drop(), (0, 0))
+        self.assertEqual(self.there(".fingerprint", "deps"), [True] * 2)
+
+    def test_each_profile_by_itself(self):
+        build(self.profile, 0)
+        self.old(9 * DAY)
+        wasm = os.path.join(self.root, "wasm32-unknown-unknown", "release")
+        self.old(9 * DAY, profile=wasm)
+        self.assertEqual(self.drop(), (1, 20))
+        self.assertEqual(self.there(".fingerprint", "deps", profile=wasm),
+                         [True] * 2)
+
+    def test_links_are_left_alone(self):
+        build(self.profile, 0)
+        self.old(9 * DAY)
+        away = os.path.join(os.path.dirname(self.root), "away")
+        os.rename(os.path.join(self.profile, "deps"), away)
+        os.symlink(away, os.path.join(self.profile, "deps"))
+        self.assertEqual(self.drop(), (0, 0))
+        self.assertEqual(self.there(".fingerprint", "deps"), [True] * 2)
+
+    def test_the_fingerprints_go_first(self):
+        build(self.profile, 0)
+        self.old(9 * DAY)
+        real, moved = caches.put_aside, []
+
+        def cut_off(root, path):
+            moved.append(os.path.basename(path))
+            if len(moved) == 2:
+                raise KeyboardInterrupt
+            return real(root, path)
+        with mock.patch.object(caches, "put_aside", cut_off), \
+                self.assertRaises(KeyboardInterrupt):
+            self.drop()
+        self.assertEqual(moved, [".fingerprint", "deps"])
+        self.assertEqual(self.there(".fingerprint", "deps"), [False, True])
+        # The next run takes the rest.
+        self.assertEqual(self.drop(), (1, 10))
+        self.assertEqual(self.there("deps"), [False])
+
+    def test_deps_stay_when_the_fingerprints_cannot_move(self):
+        build(self.profile, 0)
+        self.old(9 * DAY)
+        real = caches.put_aside
+
+        def stuck(root, path):
+            return None if path.endswith("fingerprint") else real(root, path)
+        with mock.patch.object(caches, "put_aside", stuck):
+            self.assertEqual(self.drop(), (0, 0))
+        self.assertEqual(self.there(".fingerprint", "deps"), [True] * 2)
+
+    def test_what_a_run_cut_off_had_put_aside_goes(self):
+        write(os.path.join(self.root, caches.GONE, "1", "a"), 0)
+        self.drop()
+        self.assertFalse(os.path.exists(os.path.join(self.root, caches.GONE)))
+
+    def test_a_file_with_a_name_elsewhere_frees_nothing(self):
+        build(self.profile, 0)
+        _, lib = self.old(9 * DAY)
+        os.link(lib, os.path.join(self.profile, "libsmall_thing.rlib"))
+        twice = write(os.path.join(self.profile, "deps", "two"), 9 * DAY)
+        os.link(twice, twice + "-again")
+        self.assertEqual(self.drop(), (1, 20))
+
+    def test_a_prune_does_it_and_counts_it(self):
+        build(self.profile, 0)
+        self.old(9 * DAY)
+        gone = pc.prune_caches([self.root], None, NOW)
+        self.assertEqual((gone["old_layout"], gone["freed"]), ((1, 20), 20))
+        self.assertEqual(gone["left"], sum(
+            st.st_size for _, st in pc.files_under(self.root)))
+
+
+class OldLayoutLogged(base.StateCase):
+
+    def test_the_log_says_so(self):
+        for name, value in (("CACHE_LIMIT", 1000),
+                            ("CACHES", {"CARGO_TARGET_DIR": "target"})):
+            patch = mock.patch.object(pc, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        with mock.patch.object(pc, "prune_caches", return_value={
+                "freed": 0, "over": 0, "left": 0, "old_layout": (2, 30)}):
+            pc.prune_slot_caches(self.state_dir, 1, self.lines.append)
+        self.assertIn("CACHE-OLD-LAYOUT slot 1: 2 profiles", self.lines[-1])
+        self.assertIn("freed 30 bytes", self.lines[-1])
 
 
 class Clear(base.StateCase):
