@@ -254,7 +254,7 @@ def unused_layout(profile, now):
     # Before the walk, which can be of a million files.
     if not built_since(profile, 0):
         return []
-    last = 0.0
+    last = None
     for path in found:
         for top, _, names in os.walk(path):
             for name in names:
@@ -262,12 +262,14 @@ def unused_layout(profile, now):
                     st = os.lstat(os.path.join(top, name))
                 except OSError:
                     return []
-                last = max(last, st.st_mtime)
+                last = max(last or 0.0, st.st_mtime)
                 used = st.st_mtime
                 if os.path.basename(path) == ".fingerprint":
                     used = max(used, st.st_atime)
                 if used > limit:
                     return []
+    if last is None:
+        return []  # no file there: nothing to free, and nothing to log
     return found if built_since(profile, last) else []
 
 

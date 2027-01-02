@@ -232,6 +232,31 @@ class OldLayout(unittest.TestCase):
         self.assertEqual(self.drop(), (0, 0))
         self.assertEqual(self.there(".fingerprint", "deps"), [True] * 2)
 
+    def test_units_older_than_the_last_fingerprint_keep_it(self):
+        # Though they are newer than what was looked at last, `deps`.
+        build(self.profile, 5 * DAY)
+        _, lib = self.old(3 * DAY)
+        os.utime(lib, (NOW - 9 * DAY, NOW - 9 * DAY))
+        self.assertEqual(self.drop(), (0, 0))
+
+    def test_empty_directories_are_not_reported(self):
+        build(self.profile, 0)
+        os.makedirs(os.path.join(self.profile, "deps"))
+        self.assertEqual(self.drop(), (0, 0))
+
+    def test_what_could_not_be_deleted_is_not_counted(self):
+        build(self.profile, 0)
+        self.old(9 * DAY)
+
+        def half(path, **_):
+            for name in os.listdir(path):
+                if name.startswith("small-thing"):
+                    for top, _, names in os.walk(path):
+                        for each in names:
+                            os.unlink(os.path.join(top, each))
+        with mock.patch.object(caches.shutil, "rmtree", half):
+            self.assertEqual(self.drop(), (1, 10))
+
     def test_each_profile_by_itself(self):
         build(self.profile, 0)
         self.old(9 * DAY)

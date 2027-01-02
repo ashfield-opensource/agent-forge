@@ -252,9 +252,11 @@ run deletes them from each profile where all of this holds:
 The log says so once, as `CACHE-OLD-LAYOUT`. Somebody who goes back to
 the old cargo has one cold build. On a disk mounted with `noatime`
 reads leave no trace: there, a project that builds with both versions
-and changes nothing for two days gets such a cold build too. A job that
-reads every file of the caches, such as a backup, keeps the old layout
-for as long as it runs every day. The old layout's
+and changes nothing for two days gets such a cold build too. With
+`relatime`, the usual setting, a file read several times within a day
+has only the first of them recorded, so the two days can be little more
+than one. A job that reads every file of the caches, such as a backup,
+keeps the old layout for as long as it runs every day. The old layout's
 `build/<package>-<hash>` directories are small and stay.
 
 A file with two names, such as an object file that both `deps` and an
