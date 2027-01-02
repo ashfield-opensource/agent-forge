@@ -220,3 +220,156 @@ in the clean-up are logged and never turn a run red.
 
 Whether the tool may do these three things in projects that turn them
 on, and whether files with two names may count once everywhere.
+
+## Amendment, 2027-01-02: what no build uses any more goes
+
+* Status: proposed. AgentForgeEngineer, for #1135 and #1136.
+
+Two kinds of thing stay in a slot's caches although no build uses them:
+
+- **Units.** From cargo 1.100 on, each unit has a directory of its own.
+  Other features, flags or versions make new units, and the old ones
+  stay with their libraries and debug information. In one project split
+  debug information held 81 to 90 GB a slot, nearly half of it two days
+  old or older.
+- **Whole profiles.** Of 206 profiles in the slots of two hosts, 59 held
+  only the layout cargo had before 1.100, and no build had moved them to
+  the new one. Some are in a build folder a step no longer uses, others
+  in slots taken out of use.
+
+Below one and a half times `cache_limit` nothing clears either.
+
+### How to tell
+
+The time a file was written isn't enough: a library nobody has changed
+for a month is old, and every build uses it. What tells them apart is
+reading. Cargo reads the fingerprint of every unit a build needs, also
+when there is nothing to build. Tried with cargo 1.101.0 on a small
+package:
+
+| Build | Units it needs | Other units |
+|---|---|---|
+| Nothing changed | fingerprint read, nothing written | none |
+| Other compiler flags | new ones written | neither read nor written |
+| One package only | fingerprint read | neither read nor written |
+
+Then the units nobody had read were deleted. The next build with the
+same flags found everything fresh. A build with the earlier flags made
+them again and passed.
+
+### Change
+
+Two settings in `checks`, each a number of days, both off by default:
+
+1. **`cache_unit_days`:** a unit goes whole if no file in it was written
+   or read since its slot's last so many build days began. At least 2.
+   The units of build scripts stay, as they do today, and so does any
+   unit that can't be told for certain.
+2. **`cache_profile_days`:** the same for a whole build profile. At least
+   7; 21 is what we'd suggest. This is for both of cargo's layouts.
+
+- **A build day** is a day on which a run in that slot ended green after
+  running every step that such a slot runs. Days on which nothing ran
+  don't count, nor do runs that were stopped, went red or ran only some
+  of the steps: on those, a unit nobody read may still be needed. So the
+  first run after a quiet weekend deletes nothing that Friday's used.
+  The check notes each slot's build days in `state.json`. If that is
+  lost, counting starts again and nothing goes meanwhile.
+- **When:** once on each build day of a slot, after the run that makes
+  it one, whatever `cache_prune_minutes` says. Both settings work
+  without `cache_limit`; then nothing else is pruned, as today.
+- **Reading a `.d` file doesn't count,** writing one does. Cargo's list
+  of a program's sources is also read by tools that only tidy up:
+  `cache_replaced` does it, and so can a project's own clean-up before
+  every check. Otherwise no unit with a test program would ever look
+  unused. Cargo's own reads show in the fingerprint.
+- **Only while the slot is held,** like all pruning.
+- **Slots taken out of use** have no run that could prune them, and no
+  build days either, so there `cache_profile_days` counts days of the
+  calendar. These are caches of a slot above the configured number, and
+  of the fast lane or a quick slot that is turned off. Once a day the
+  tick looks for them by name and starts a process of its own for the
+  first one due, as it does for a run, and goes on. That process takes
+  the slot's lock, holds it until it has finished, and lets go of it
+  when it ends in any way. If the lock is taken, nothing happens until
+  the next day. Should the slot be turned on again meanwhile, it counts
+  as busy until the process has ended.
+- **Only where reading leaves a trace.** A disk can be mounted so that
+  reads aren't recorded (`noatime`), and then everything unchanged would
+  look unused. So each time it first writes a small file in the cache,
+  dates it back, reads it, and looks. If the date hasn't moved, neither
+  rule does anything, and the log says so once.
+- **Each is moved aside before it is deleted,** so that a run cut off in
+  the middle leaves nothing half deleted.
+- **The log says** how many went and what that freed, as `CACHE-UNUSED`.
+
+### What it costs
+
+If something goes that is needed after all, cargo builds it again. For a
+unit that is one crate and what depends on it, for a profile a cold
+build. No verdict, approval, hold or gate changes.
+
+A whole profile holds nothing that a build doesn't make again, as far as
+the check is concerned: `cache_limit` and `cache_min_free` delete whole
+profiles already. A project must not keep anything else there.
+
+Debug information goes only with a unit that no build uses, never to
+save space in one that is used.
+
+### Limits
+
+- A program that reads every file in the caches, such as a daily backup,
+  makes everything look used. Then nothing goes, as today.
+- With `relatime`, the usual way to mount a disk, a read may not be
+  recorded if the last recorded one is less than a day old. So a number
+  of days can be up to one day less. That is why 1 isn't allowed.
+- A cache folder that `caches` no longer names isn't found, and has to
+  be deleted by hand.
+- A slot that seldom has a green run of every step has few build days, so
+  there things go later.
+- A unit that only a red or a partial run needs looks unused, and is
+  built again the next time.
+
+### Alternatives
+
+- **Count days of the calendar in every slot.** Simpler, but after a
+  holiday the first run in each slot would delete nearly everything.
+- **Compare with the newest read in the same profile.** It needs no
+  notes, but a run that stops after one crate makes that one the newest,
+  and all others look old beside it.
+- **Delete debug information sooner.** It would also go from units that
+  are in use, and a failing test would then say less. The owner doesn't
+  want that.
+- **A lower `cache_limit`.** It takes the incremental state first, which
+  builds do use, and the limit never looks at single units.
+- **On without a setting,** like the removal of cargo's old layout
+  (#1133). That one goes only when a newer build stands beside it. Here
+  the only sign is that nobody reads something, so each project should
+  choose it.
+
+### Tests
+
+- With both of cargo's layouts: a profile with one file read or written
+  lately stays.
+- A unit whose fingerprint alone was read lately stays; one where only
+  the `.d` file was read goes; a build script's unit always stays.
+- On a disk that doesn't record reads, nothing goes and the log says so.
+- Nothing ran from Friday to Monday, and Monday's first run fails at its
+  first step: nothing goes. Nor does it after Monday's first green run.
+- Red, stopped and partial runs add no build day, and two green runs on
+  one day add one.
+- Without `cache_limit`, both rules work and nothing else is pruned.
+- While a slot taken out of use is cleared, the tick goes on starting
+  runs. If that process is killed, the slot's lock is free again.
+- The caches of a fast lane and of a quick slot that are turned off are
+  found too.
+- A slot above the configured number: its old profiles go, recent ones
+  stay, and a slot whose lock is taken is left alone.
+- With real cargo, skipped where there is none: after the unused units
+  have gone, the same build finds everything fresh.
+
+### Decision wanted
+
+Whether the check may delete units and whole build profiles that nobody
+has read or written for a set number of build days, in projects that
+turn it on.
